@@ -8,8 +8,8 @@
 #include "user_abi.h"
 #include <string.h>
 
-_Static_assert(FILE_COUNT * NAME_SIZE < SOLIN_CWD_MAX, "absolute cwd buffer size");
-_Static_assert(NAME_SIZE == SOLIN_NAME_MAX, "directory entry name size");
+_Static_assert(offsetof(struct solin_file_info, name) == offsetof(struct solin_file_info_long, name),
+               "legacy file info prefix");
 _Static_assert(SOLIN_FILE_COMPARE_LIMIT <= PROGRAM_MAX, "atomic rename comparison buffer size");
 
 static long user_path_lookup(uintptr_t address, bool directory_suffix, bool follow,
@@ -29,7 +29,7 @@ static long user_path_lookup(uintptr_t address, bool directory_suffix, bool foll
                 return SOLIN_FILE_PARENT_MISSING;
             if (strcmp(reason, "Not a directory.") == 0)
                 return SOLIN_FILE_NOT_DIRECTORY;
-            if (strcmp(reason, "Path component exceeds 31 characters.") == 0)
+            if (strcmp(reason, STORE_NAME_TOO_LONG) == 0)
                 return SOLIN_FILE_NAME_TOO_LONG;
             return SOLIN_FILE_INVALID;
         }
@@ -173,7 +173,7 @@ static long dir_entry_call(unsigned directory, unsigned index, uintptr_t buffer,
     return length;
 }
 
-static long file_stat_call(unsigned slot, uintptr_t buffer, unsigned index)
+static long file_stat_call(unsigned slot, uintptr_t buffer, unsigned index, bool long_name)
 {
     if (index != SOLIN_FILE_SELF) {
         if (!store_directory(slot))
@@ -182,17 +182,23 @@ static long file_stat_call(unsigned slot, uintptr_t buffer, unsigned index)
         if (slot == NO_SLOT)
             return 0;
     }
-    struct solin_file_info info = {
+    struct solin_file_info_long info = {
         .size = store_file_size(slot),
         .modified = store_modified(slot),
         .kind = store_directory(slot) ? SOLIN_FILE_DIRECTORY :
                 store_executable(slot) ? SOLIN_FILE_EXECUTABLE : SOLIN_FILE_DATA,
     };
-    if (!user_range(buffer, sizeof(info), true))
+    unsigned size = long_name ? sizeof(info) : sizeof(struct solin_file_info);
+    if (!user_range(buffer, size, true))
         return SOLIN_FILE_INVALID;
-    if (slot != ROOT_SLOT)
-        memcpy(info.name, store_files()[slot].name, sizeof(info.name));
-    memcpy((void *)buffer, &info, sizeof(info));
+    if (slot != ROOT_SLOT) {
+        const char *name = store_files()[slot].name;
+        unsigned length = strlen(name);
+        if (!long_name && length >= SOLIN_NAME_MAX)
+            return SOLIN_FILE_NAME_TOO_LONG;
+        memcpy(info.name, name, length + 1);
+    }
+    memcpy((void *)buffer, &info, size);
     return 1;
 }
 
@@ -586,7 +592,7 @@ long file_syscall(unsigned long call, uintptr_t a0, uintptr_t a1, uintptr_t a2, 
         return package_mutation(call, a0, a1, a2, scratch);
     }
     struct path path;
-    bool follow = call == SOLIN_SYS_FILE_STAT || call == SOLIN_SYS_FILE_READ ||
+    bool follow = call == SOLIN_SYS_FILE_STAT || call == SOLIN_SYS_FILE_STAT_LONG || call == SOLIN_SYS_FILE_READ ||
                   call == SOLIN_SYS_DIR_ENTRY;
     long result = follow ? user_path_follow(a0, false, &path) :
         user_path(a0, call == SOLIN_SYS_MKDIR, &path);
@@ -614,7 +620,8 @@ long file_syscall(unsigned long call, uintptr_t a0, uintptr_t a1, uintptr_t a2, 
     case SOLIN_SYS_DIR_ENTRY:
         return dir_entry_call(path.slot, a1, a2, a3);
     case SOLIN_SYS_FILE_STAT:
-        return file_stat_call(path.slot, a1, a2);
+    case SOLIN_SYS_FILE_STAT_LONG:
+        return file_stat_call(path.slot, a1, a2, call == SOLIN_SYS_FILE_STAT_LONG);
     case SOLIN_SYS_TOUCH:
         if (path.slot == ROOT_SLOT)
             return SOLIN_FILE_ROOT;

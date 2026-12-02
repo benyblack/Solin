@@ -24,7 +24,7 @@ static const char *file_error(long error)
     if (error == -5)
         return "Is a directory.\n";
     if (error == -6)
-        return "Path component exceeds 31 characters.\n";
+        return "Path or file name is too long.\n";
     if (error == -7)
         return "File or directory entry exceeds the buffer size.\n";
     if (error == -8)

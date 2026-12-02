@@ -66,3 +66,10 @@ install-linux-apps install-tar install-sqlite3 install-curl: build
 		docker build --platform linux/arm64 -f tools/linux-apps.Dockerfile --output "type=local,dest=$$files" tools; \
 		docker run --rm --platform linux/arm64 --network none -v "$(SOLIN_VOLUME):/data" \
 			--mount "type=bind,source=$$files,target=/linux-apps,readonly" solin-vm $@
+
+.PHONY: install-linux-dev-apps install-dash install-make install-git
+install-linux-dev-apps install-dash install-make install-git: build
+	@set -eu; files=$$(mktemp -d); trap 'rm -rf "$$files"' EXIT; \
+		docker build --platform linux/arm64 --target dev-apps -f tools/linux-apps.Dockerfile --output "type=local,dest=$$files" tools; \
+		docker run --rm --platform linux/arm64 --network none -v "$(SOLIN_VOLUME):/data" \
+			--mount "type=bind,source=$$files,target=/linux-dev-apps,readonly" solin-vm $@

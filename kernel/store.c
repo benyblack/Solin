@@ -22,7 +22,8 @@ enum {
     /* A full content area must still leave room to replace two directory pages. */
     DATA_END = DISK_BLOCKS - 2 * NAMESPACE_PAGES - 2,
     HELD_COUNT = SOLIN_PROCESS_MAX * SOLIN_FD_MAX,
-    STORE_FORMAT = 0x354e4c53
+    STORE_FORMAT = 0x354e4c53,
+    DISK_NAME_SIZE = 32
 };
 
 struct extent {
@@ -51,12 +52,22 @@ struct snapshot {
     struct page_reference pages[NAMESPACE_PAGES];
     uint8_t padding[SNAPSHOT_BYTES - 20 - NAMESPACE_PAGES * sizeof(struct page_reference)];
 };
+struct disk_file { char name[DISK_NAME_SIZE], text[LINE_SIZE]; };
 struct namespace_page {
-    struct file files[ENTRIES_PER_PAGE];
+    struct disk_file files[ENTRIES_PER_PAGE];
     struct extent extents[ENTRIES_PER_PAGE];
     struct attributes attrs[ENTRIES_PER_PAGE];
+    uint32_t names_checksum;
     uint8_t padding[BLOCK_BYTES - ENTRIES_PER_PAGE *
-                    (sizeof(struct file) + sizeof(struct extent) + sizeof(struct attributes))];
+                    (sizeof(struct disk_file) + sizeof(struct extent) + sizeof(struct attributes)) -
+                    sizeof(uint32_t)];
+};
+/* Long names keep their first 32 bytes in the original slot. An optional
+   block, referenced by the namespace page's previously unused field, holds
+   their remaining bytes. Short-name pages retain their original encoding. */
+struct namespace_names {
+    char suffix[ENTRIES_PER_PAGE][NAME_SIZE - DISK_NAME_SIZE];
+    uint8_t padding[BLOCK_BYTES - ENTRIES_PER_PAGE * (NAME_SIZE - DISK_NAME_SIZE)];
 };
 struct namespace_state {
     struct file files[FILE_COUNT];
@@ -81,6 +92,7 @@ struct block_map {
 
 _Static_assert(FILE_COUNT % ENTRIES_PER_PAGE == 0, "namespace slots");
 _Static_assert(sizeof(struct namespace_page) == BLOCK_BYTES, "namespace page layout");
+_Static_assert(sizeof(struct namespace_names) == BLOCK_BYTES, "namespace name layout");
 _Static_assert(sizeof(struct snapshot) == SNAPSHOT_BYTES, "snapshot layout");
 _Static_assert(sizeof(struct map_leaf) == 3072 && sizeof(struct map_root) == SECTOR_BYTES &&
                LEAF_BLOCKS * MAP_GROUPS == FILE_BLOCKS, "block map layout");
@@ -89,6 +101,7 @@ _Static_assert(DISK_BLOCKS - 1 <= UINT16_MAX && DISK_BLOCKS % 8 == 0, "block num
 static _Alignas(SECTOR_BYTES) struct snapshot copies[2], check_copy;
 static struct namespace_state namespaces[2];
 static _Alignas(SECTOR_BYTES) struct namespace_page directory_page;
+static _Alignas(SECTOR_BYTES) struct namespace_names directory_names;
 static _Alignas(SECTOR_BYTES) struct block_map pending_map, source_map, check_map;
 static _Alignas(SECTOR_BYTES) struct map_leaf leaf_io;
 static _Alignas(SECTOR_BYTES) struct map_root root_io;
@@ -324,26 +337,52 @@ static bool load_map(const struct extent *e, struct block_map *map)
 static bool load_namespace_page(struct page_reference ref, struct namespace_state *ns,
                                 unsigned group, uint8_t *bitmap)
 {
-    if (ref.reserved)
-        return false;
     if (!ref.block)
-        return !ref.checksum;
+        return !ref.checksum && !ref.reserved;
     if (ref.block < DATA_END || !claim(bitmap, ref.block) ||
         !transfer_block(false, ref.block, &directory_page, sizeof(directory_page)) ||
-        ref.checksum != hash_bytes(&directory_page, sizeof(directory_page)))
+        ref.checksum != hash_bytes(&directory_page, sizeof(directory_page)) ||
+        nonzero(directory_page.padding, sizeof(directory_page.padding)))
         return false;
+    if (ref.reserved) {
+        if (!claim(bitmap, ref.reserved) ||
+            !read_index(ref.reserved, directory_page.names_checksum, &directory_names,
+                        sizeof(directory_names)) ||
+            nonzero(directory_names.padding, sizeof(directory_names.padding)))
+            return false;
+    } else if (directory_page.names_checksum) {
+        return false;
+    }
 
-    bool populated = false;
-    for (unsigned i = 0; i < ENTRIES_PER_PAGE; ++i)
-        if (directory_page.files[i].name[0])
-            populated = true;
-    if (!populated || nonzero(directory_page.padding, sizeof(directory_page.padding)))
-        return false;
     unsigned start = group * ENTRIES_PER_PAGE;
-    memcpy(ns->files + start, directory_page.files, sizeof(directory_page.files));
+    bool populated = false, extended = false;
+    for (unsigned i = 0; i < ENTRIES_PER_PAGE; ++i) {
+        const struct disk_file *disk_file = &directory_page.files[i];
+        struct file *file = &ns->files[start + i];
+        if (disk_file->name[0])
+            populated = true;
+        memcpy(file->name, disk_file->name, sizeof(disk_file->name));
+        memcpy(file->text, disk_file->text, sizeof(disk_file->text));
+        if (disk_file->name[DISK_NAME_SIZE - 1]) {
+            if (!ref.reserved || !disk_file->name[0] ||
+                strlen(file->name) != DISK_NAME_SIZE)
+                return false;
+            memcpy(file->name + DISK_NAME_SIZE, directory_names.suffix[i],
+                   sizeof(directory_names.suffix[i]));
+            if (file->name[NAME_SIZE - 1])
+                return false;
+            size_t end = strlen(file->name) + 1;
+            if (nonzero(file->name + end, sizeof(file->name) - end))
+                return false;
+            extended = true;
+        } else if (ref.reserved &&
+                   nonzero(directory_names.suffix[i], sizeof(directory_names.suffix[i]))) {
+            return false;
+        }
+    }
     memcpy(ns->extents + start, directory_page.extents, sizeof(directory_page.extents));
     memcpy(ns->attrs + start, directory_page.attrs, sizeof(directory_page.attrs));
-    return true;
+    return populated && extended == !!ref.reserved;
 }
 
 static bool scan_snapshot(const struct snapshot *s, struct namespace_state *ns,
@@ -534,7 +573,7 @@ const char *store_walk_at(unsigned directory, const char *name, bool allow_direc
         size_t length = 0;
         while (*name && *name != '/') {
             if (length == NAME_SIZE - 1)
-                return "Path component exceeds 31 characters.";
+                return STORE_NAME_TOO_LONG;
             path->name[length++] = *name++;
         }
         path->name[length] = 0;
@@ -717,6 +756,7 @@ static void release_block(uint8_t *bitmap, unsigned block)
 static bool stage_group(const struct namespace_state *ns, unsigned group)
 {
     struct page_reference *ref = &copies[active ^ 1].pages[group];
+    unsigned previous_names = ref->reserved;
     if (ref->block)
         release_block(scratch_ownership, ref->block);
     *ref = (struct page_reference){0};
@@ -726,13 +766,44 @@ static bool stage_group(const struct namespace_state *ns, unsigned group)
     for (unsigned i = start; i < start + ENTRIES_PER_PAGE; ++i)
         if (ns->files[i].name[0])
             populated = true;
-    if (!populated)
+    if (!populated) {
+        if (previous_names)
+            release_block(scratch_ownership, previous_names);
         return true;
+    }
 
-    memcpy(directory_page.files, ns->files + start, sizeof(directory_page.files));
+    bool extended = false, reuse_names = previous_names != 0;
+    memset(&directory_names, 0, sizeof(directory_names));
+    for (unsigned i = 0; i < ENTRIES_PER_PAGE; ++i) {
+        const struct file *file = &ns->files[start + i];
+        struct disk_file *disk_file = &directory_page.files[i];
+        memcpy(disk_file->name, file->name, sizeof(disk_file->name));
+        memcpy(disk_file->text, file->text, sizeof(disk_file->text));
+        if (disk_file->name[DISK_NAME_SIZE - 1]) {
+            memcpy(directory_names.suffix[i], file->name + DISK_NAME_SIZE,
+                   sizeof(directory_names.suffix[i]));
+            extended = true;
+        }
+        const char *old_name = namespaces[active].files[start + i].name;
+        if (strcmp(directory_names.suffix[i], old_name + DISK_NAME_SIZE))
+            reuse_names = false;
+    }
     memcpy(directory_page.extents, ns->extents + start, sizeof(directory_page.extents));
     memcpy(directory_page.attrs, ns->attrs + start, sizeof(directory_page.attrs));
     memset(directory_page.padding, 0, sizeof(directory_page.padding));
+    directory_page.names_checksum = 0;
+    if (previous_names && (!extended || !reuse_names))
+        release_block(scratch_ownership, previous_names);
+    if (extended) {
+        ref->reserved = previous_names;
+        if (!reuse_names) {
+            ref->reserved = allocate_block(&next_free, DATA_END);
+            if (!claim(scratch_ownership, ref->reserved) ||
+                !write_block(ref->reserved, &directory_names, sizeof(directory_names)))
+                return false;
+        }
+        directory_page.names_checksum = hash_bytes(&directory_names, sizeof(directory_names));
+    }
 
     ref->block = allocate_block(&next_namespace, DISK_BLOCKS);
     ref->checksum = hash_bytes(&directory_page, sizeof(directory_page));
@@ -1768,7 +1839,7 @@ static long package_add_record(unsigned database, const struct solin_pkg_install
 static bool package_version(const struct namespace_state *ns, unsigned record,
                             char version[SOLIN_PKG_VERSION_SIZE])
 {
-    if (record >= FILE_COUNT)
+    if (record >= FILE_COUNT || strlen(ns->files[record].name) >= SOLIN_NAME_MAX)
         return false;
     if (!ns->attrs[record].directory) {
         const char *name = ns->files[record].name;
@@ -1809,8 +1880,8 @@ static bool package_dependencies(unsigned database, struct solin_pkg_info *block
             continue;
         if (blocked) {
             unsigned dependent = ns->attrs[i].parent - 1;
-            memcpy(blocked->name, ns->files[dependent].name, NAME_SIZE);
-            package_version(ns, dependent, blocked->version);
+            if (package_version(ns, dependent, blocked->version))
+                memcpy(blocked->name, ns->files[dependent].name, sizeof(blocked->name));
         }
         return false;
     }
@@ -2185,7 +2256,7 @@ long store_package_list(struct solin_pkg_info *records, unsigned capacity)
         if (!package_version(ns, i, records[count].version) ||
             (store_directory(i) && !package_owned_files_valid(ns, i)))
             return SOLIN_FILE_IO;
-        memcpy(records[count].name, name, NAME_SIZE);
+        memcpy(records[count].name, name, sizeof(records[count].name));
         ++count;
     }
     return count;
@@ -2219,10 +2290,10 @@ long store_package_service_closure(unsigned executable, struct solin_pkg_info *r
     unsigned count = 1;
     for (unsigned current = 0; current < count; ++current) {
         unsigned record = pending[current];
-        if (!package_version(ns, record, records[current].version) ||
+        if (record >= FILE_COUNT || !package_version(ns, record, records[current].version) ||
             (store_directory(record) && !package_owned_files_valid(ns, record)))
             return SOLIN_FILE_IO;
-        memcpy(records[current].name, ns->files[record].name, NAME_SIZE);
+        memcpy(records[current].name, ns->files[record].name, sizeof(records[current].name));
         if (!store_directory(record))
             continue;
         for (unsigned i = 0; i < FILE_COUNT; ++i) {
@@ -2621,17 +2692,21 @@ static bool read_legacy(const struct legacy_image *image, unsigned page, struct 
     struct namespace_state *s = &out->ns;
     out->generation = header.generation;
     raw += sizeof(header);
-    memcpy(s->files, raw, image->count * sizeof(*s->files));
-    raw += image->count * sizeof(*s->files);
-    const uint8_t *attrs = raw + image->count * sizeof(struct legacy_extent);
+    const uint8_t *extents = raw + image->count * sizeof(struct disk_file);
+    const uint8_t *attrs = extents + image->count * sizeof(struct legacy_extent);
     for (unsigned i = 0; i < image->count; ++i) {
+        struct disk_file file;
         struct legacy_attrs a;
         struct legacy_extent e;
+        memcpy(&file, raw + i * sizeof(file), sizeof(file));
         memcpy(&a, attrs + i * sizeof(a), sizeof(a));
-        memcpy(&e, raw + i * sizeof(e), sizeof(e));
-        if (a.parent > image->count || a.reserved || (!large && a.regular_payload) ||
+        memcpy(&e, extents + i * sizeof(e), sizeof(e));
+        if (file.name[DISK_NAME_SIZE - 1] ||
+            a.parent > image->count || a.reserved || (!large && a.regular_payload) ||
             e.bank > 1 || e.size > image->bank_bytes || (header.magic == TEXT_FORMAT && e.size))
             return false;
+        memcpy(s->files[i].name, file.name, sizeof(file.name));
+        memcpy(s->files[i].text, file.text, sizeof(file.text));
         s->attrs[i] = (struct attributes){a.modified, a.parent, a.directory, a.regular_payload};
         s->extents[i].size = e.size;
         if (e.size) {

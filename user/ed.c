@@ -29,8 +29,8 @@ static int set_path(struct editor *editor, const char *path)
 
 static int load(struct editor *editor)
 {
-    struct solin_file_info info;
-    long result = file_stat(editor->path, &info, SOLIN_FILE_SELF);
+    struct solin_file_info_long info;
+    long result = file_stat_long(editor->path, &info, SOLIN_FILE_SELF);
     if (result == SOLIN_FILE_MISSING)
         return 1;
     if (result < 0) {

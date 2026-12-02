@@ -6,10 +6,11 @@
 
 typedef uint64_t procfs_node;
 enum {
-    PROCFS_ROOT = 1, PROCFS_INODE_BASE = FILE_COUNT + 2,
+    PROCFS_ROOT = 1, DEVFS_ROOT = 240, DEVFS_NULL, DEVFS_URANDOM,
+    PROCFS_INODE_BASE = FILE_COUNT + 2,
     PROCFS_CLOCK_TICKS = 100, PROCFS_LOAD_SCALE = 2048,
 };
-enum procfs_type { PROCFS_FILE, PROCFS_DIRECTORY, PROCFS_SYMLINK };
+enum procfs_type { PROCFS_FILE, PROCFS_DIRECTORY, PROCFS_SYMLINK, DEVFS_CHARACTER };
 
 long procfs_type(procfs_node node, enum procfs_type *type);
 long procfs_lookup(procfs_node dir, const char *name, bool follow, procfs_node *node);
@@ -18,7 +19,7 @@ long procfs_readdir(procfs_node dir, uint64_t index, char name[NAME_SIZE], procf
 long procfs_readlink(procfs_node node, char *buffer, size_t count);
 
 struct procfs_process_info {
-    uint64_t parent, group, foreground_group, started_ms, user_ticks, system_ticks;
+    uint64_t parent, group, session, foreground_group, started_ms, user_ticks, system_ticks;
     uint64_t voluntary_switches, involuntary_switches;
     unsigned cwd, executable, virtual_pages, resident_pages, text_pages, data_pages;
     char name[NAME_SIZE], state;

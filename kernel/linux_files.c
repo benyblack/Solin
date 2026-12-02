@@ -55,6 +55,7 @@ enum {
     MODE_REG = 0100000,
     MODE_SYMLINK = 0120000,
     MODE_SOCKET = 0140000,
+    DT_CHAR = 2,
     DT_DIR = 4,
     DT_REG = 8,
     DT_SYMLINK = 10,
@@ -156,14 +157,14 @@ static long linux_disk_lookup(unsigned cwd, const char *name, bool directory_suf
         return 0;
     if (!strcmp(error, "Not a directory."))
         return -LINUX_ENOTDIR;
-    if (!strcmp(error, "Path component exceeds 31 characters."))
+    if (!strcmp(error, STORE_NAME_TOO_LONG))
         return -LINUX_ENAMETOOLONG;
     return -LINUX_ENOENT;
 }
 
-static const char *proc_mount(unsigned cwd, const char *name)
+static const char *virtual_mount(unsigned cwd, const char *name, procfs_node *root)
 {
-    /* Resolve the native prefix so only a root-level proc component enters procfs. */
+    /* Both virtual mounts live at the disk root, including through aliases. */
     const char *component = name;
     while (*component) {
         while (*component == '/')
@@ -171,8 +172,13 @@ static const char *proc_mount(unsigned cwd, const char *name)
         const char *end = component;
         while (*end && *end != '/')
             ++end;
+        *root = 0;
         if (end - component == 4 && component[0] == 'p' && component[1] == 'r' &&
-            component[2] == 'o' && component[3] == 'c') {
+            component[2] == 'o' && component[3] == 'c')
+            *root = PROCFS_ROOT;
+        if (end - component == 3 && component[0] == 'd' && component[1] == 'e' && component[2] == 'v')
+            *root = DEVFS_ROOT;
+        if (*root) {
             if (component == name) {
                 if (cwd == ROOT_SLOT)
                     return end;
@@ -206,7 +212,8 @@ static long linux_lookup_path(unsigned cwd, procfs_node node, const char *name,
             path->proc = 0;
             if (!*name)
                 name = "/";
-            const char *mount = proc_mount(cwd, name);
+            procfs_node root;
+            const char *mount = virtual_mount(cwd, name, &root);
             if (!mount) {
                 const char *suffix;
                 long result = linux_disk_lookup(cwd, name, directory_suffix, follow,
@@ -228,7 +235,7 @@ static long linux_lookup_path(unsigned cwd, procfs_node node, const char *name,
                 cwd = path->disk.parent;
                 continue;
             }
-            node = PROCFS_ROOT;
+            node = root;
             name = mount;
         }
         path->proc = node;
@@ -271,7 +278,7 @@ static long linux_lookup_path(unsigned cwd, procfs_node node, const char *name,
             component[length++] = *name++;
         }
         component[length] = 0;
-        if (node == PROCFS_ROOT && !strcmp(component, "..")) {
+        if ((node == PROCFS_ROOT || node == DEVFS_ROOT) && !strcmp(component, "..")) {
             node = 0;
             cwd = ROOT_SLOT;
             continue;
@@ -395,9 +402,10 @@ static long linux_openat(struct fd_table *table, unsigned cwd, int dirfd, uintpt
             return -LINUX_ENOTDIR;
         if ((flags & O_PATH) && !directory)
             return -LINUX_EOPNOTSUPP;
-        if (access || (flags & (O_CREAT | O_TRUNC)))
+        if (path.type != DEVFS_CHARACTER && (access || (flags & (O_CREAT | O_TRUNC))))
             return directory ? -LINUX_EISDIR : -LINUX_EROFS;
-        result = fd_open_proc(table, path.proc, directory, solin_status_flags(flags));
+        result = fd_open_proc(table, path.proc, directory, solin_status_flags(flags) |
+                              (access == O_RDWR ? SOLIN_FD_RDWR : access == O_WRONLY ? SOLIN_FD_WRONLY : 0));
     } else if (store_symlink(path.disk.slot)) {
         return -LINUX_ELOOP;
     } else if ((flags & O_DIRECTORY) && !store_directory(path.disk.slot)) {
@@ -520,11 +528,12 @@ static long linux_stat_proc(procfs_node node, enum procfs_type type, uintptr_t a
     static const unsigned modes[] = {
         [PROCFS_FILE] = MODE_REG | 0444,
         [PROCFS_DIRECTORY] = MODE_DIR | 0555,
-        [PROCFS_SYMLINK] = MODE_SYMLINK | 0777,
+        [PROCFS_SYMLINK] = MODE_SYMLINK | 0777, [DEVFS_CHARACTER] = MODE_CHAR | 0666,
     };
     struct linux_stat stat = {
         .dev = 2,
         .ino = proc_inode(node),
+        .rdev = node == DEVFS_NULL ? 0x103 : node == DEVFS_URANDOM ? 0x109 : 0,
         .mode = modes[type],
         .nlink = type == PROCFS_DIRECTORY ? 2 : 1,
         .blksize = SOLIN_PAGE_SIZE,
@@ -537,7 +546,9 @@ static long linux_stat_info(const struct fd_info *info, uintptr_t address)
 {
     if (info->proc_node)
         return linux_stat_proc(info->proc_node,
-                               info->type == FD_PROC_DIRECTORY ? PROCFS_DIRECTORY : PROCFS_FILE,
+                               info->type == FD_PROC_DIRECTORY ? PROCFS_DIRECTORY :
+                               (info->proc_node == DEVFS_NULL || info->proc_node == DEVFS_URANDOM) ?
+                               DEVFS_CHARACTER : PROCFS_FILE,
                                address);
     if (!user_range(address, sizeof(struct linux_stat), true))
         return -LINUX_EFAULT;
@@ -647,7 +658,7 @@ static long linux_proc_getdents(struct fd_table *table, int fd, procfs_node dir,
         long result = procfs_readdir(dir, pos, name, &node);
         if (result <= 0)
             return used ? (long)used : linux_file_result(result);
-        bool root_parent = dir == PROCFS_ROOT && !strcmp(name, "..");
+        bool root_parent = (dir == PROCFS_ROOT || dir == DEVFS_ROOT) && !strcmp(name, "..");
         enum procfs_type type = PROCFS_DIRECTORY;
         if (!root_parent) {
             result = procfs_type(node, &type);
@@ -656,6 +667,7 @@ static long linux_proc_getdents(struct fd_table *table, int fd, procfs_node dir,
         }
         static const unsigned types[] = {
             [PROCFS_FILE] = DT_REG, [PROCFS_DIRECTORY] = DT_DIR, [PROCFS_SYMLINK] = DT_SYMLINK,
+            [DEVFS_CHARACTER] = DT_CHAR,
         };
         uint64_t inode = root_parent ? ROOT_SLOT + 1 : proc_inode(node);
         size_t bytes = linux_copy_dirent(buffer + used, count - used, name, inode, types[type], pos + 1);
@@ -671,7 +683,7 @@ static long linux_disk_getdents(struct fd_table *table, int fd, unsigned directo
 {
     uint64_t pos = fd_seek(table, fd, 0, 1);
     size_t used = 0;
-    uint64_t end = FILE_COUNT + 2u + (directory == ROOT_SLOT);
+    uint64_t end = FILE_COUNT + 2u + (directory == ROOT_SLOT ? 2 : 0);
     const struct file *files = store_files();
     while (pos < end) {
         const char *name;
@@ -683,14 +695,15 @@ static long linux_disk_getdents(struct fd_table *table, int fd, unsigned directo
         } else if (pos == 1) {
             name = "..";
             inode = store_parent(directory) + 1;
-        } else if (pos == FILE_COUNT + 2u) {
-            name = "proc";
-            inode = proc_inode(PROCFS_ROOT);
+        } else if (pos >= FILE_COUNT + 2u) {
+            bool proc = pos == FILE_COUNT + 2u;
+            name = proc ? "proc" : "dev";
+            inode = proc_inode(proc ? PROCFS_ROOT : DEVFS_ROOT);
         } else {
             unsigned slot = pos - 2;
             name = files[slot].name;
             if (!name[0] || store_parent(slot) != directory ||
-                (directory == ROOT_SLOT && !strcmp(name, "proc"))) {
+                (directory == ROOT_SLOT && (!strcmp(name, "proc") || !strcmp(name, "dev")))) {
                 ++pos;
                 continue;
             }
@@ -779,6 +792,8 @@ static long linux_access(struct fd_table *table, unsigned cwd, int dirfd, uintpt
     if (result < 0)
         return result;
     if (path.proc) {
+        if (path.type == DEVFS_CHARACTER)
+            return (mode & 1u) ? -LINUX_EACCES : 0;
         if (mode & 2u)
             return -LINUX_EROFS;
         return (mode & 1u) && path.type == PROCFS_FILE ? -LINUX_EACCES : 0;

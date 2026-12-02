@@ -311,7 +311,7 @@ solin# busybox sh -c '/bin/busybox cat /message | /bin/busybox wc -c'
 
 `busybox ls -1 --color=never /lib` lists the installed loader and library. Both the replacement and the executables survive a cold boot.
 
-**Compatibility limits.** The default VM has 384 MiB of RAM and gives each Linux process a 32 MiB address window. Smaller builds use an 8 MiB window and need at least 114 MiB of RAM. Use the default build for the distribution applications below. The kernel supports fixed-address executables at the GNU and LLD layouts, position-independent executables with an interpreter, private file and anonymous mappings, a 512 KiB guarded Linux stack, single-thread TLS, and ARM64 floating-point and vector registers. It translates file descriptors, directory reads, pipes, fork-style `clone`, `execve`, `wait4`, and the one-argument child-exit signal handler used by BusyBox's noninteractive shell. SolinFS path and file limits still apply. Unknown Linux system calls return `-ENOSYS`. Threads, shared mappings, general signal handling, IPv6 sockets, and general Linux device support remain outside this subset. Glibc programs and the full BusyBox applet collection are unverified.
+**Compatibility limits.** The default VM has 384 MiB of RAM and gives each Linux process a 32 MiB address window. Smaller builds use an 8 MiB window and need at least 114 MiB of RAM. Use the default build for the distribution applications below. The kernel supports fixed-address executables at the GNU and LLD layouts, position-independent executables with an interpreter, private file and anonymous mappings, a 512 KiB guarded Linux stack, single-thread TLS, and ARM64 floating-point and vector registers. It translates file descriptors, directory reads, pipes, fork-style `clone`, the shared-memory vfork used by musl's `posix_spawn`, executable interpreter scripts, `pselect6`, `execve`, `wait4`, and the one-argument child-exit signal handler used by BusyBox's noninteractive shell. SolinFS path and file limits still apply. Unknown Linux system calls return `-ENOSYS`. Threads, shared mappings, general signal handling, IPv6 sockets, and general Linux device support remain outside this subset. Glibc programs and the full BusyBox applet collection are unverified.
 
 ### Run interactive htop
 
@@ -365,6 +365,58 @@ The acceptance suite creates that LAN and both guests. It verifies the downloade
 make build
 python3 tests/linux_apps.py
 ```
+
+### Run Dash, GNU Make and local Git
+
+With the VM stopped, run `make install-linux-dev-apps` and then `make run`. The installer copies unchanged ARM64 Alpine binaries for Dash 0.5.12, GNU Make 4.4.1 and Git 2.49.1, their libraries, BusyBox, and Git's repository templates. Individual targets are `make install-dash`, `make install-make` and `make install-git`.
+
+Create a two-line script using Solin's editor. The first line tells Solin which interpreter to load when you launch the file from the native shell.
+
+```text
+solin# ed greet
+ed> a
+#!/bin/dash
+printf 'Hello from %s\n' "$1"
+.
+ed> w
+ed> q
+solin# busybox chmod +x greet
+solin# ./greet Solin
+Hello from Solin
+```
+
+Set `SHELL := /bin/dash` in Makefiles with Linux shell recipes. The following Makefile runs the script and rebuilds its output when the script changes. The recipe line starts with a tab.
+
+```make
+SHELL := /bin/dash
+message.txt: greet
+	./greet Solin > message.txt
+```
+
+Run `make -j2` at the Solin prompt. GNU Make may print a warning when it tries to create a named pipe for its jobserver. Parallel builds work using anonymous pipes. Use `make --jobserver-style=pipe -j2` to select them explicitly.
+
+To track these files inside the VM:
+
+```text
+solin# git init -b main
+solin# git config user.name "Solin User"
+solin# git config user.email user@example.test
+solin# git add greet Makefile
+solin# git commit -m "Add greeting project"
+solin# git --no-pager log --oneline
+solin# git fsck --full
+```
+
+The Linux filesystem view now includes `/dev/null` and `/dev/urandom`. The latter and `getrandom` draw bytes from a VirtIO entropy device backed by the host. The Git tests cover local SHA-1 repositories. Use `--no-pager` for interactive history and diffs on this installation.
+
+To run the development-tool suite from the host:
+
+```sh
+make build
+python3 tests/linux_apps.py --development
+```
+
+The suite runs on the factory release and again after Solin rebuilds and boots its own kernel and userland. It exercises direct script execution, argument and environment handling, overlapping Make recipes, selective rebuilds, failed dependencies, and Git branch history after power loss.
 
 ## Background jobs
 
@@ -681,7 +733,7 @@ Installation validates the kernel, `init`, the shell, and 20 utility executables
 
 ## Filesystem
 
-The first 128 MiB of the sparse VirtIO disk hold the Solin filesystem, including the installed kernels in `/boot/kernel-a.elf` and `/boot/kernel-b.elf`. Two 512-byte boot records after the filesystem track the selected kernel and trial status. It allocates 4 KiB blocks for directory metadata, file indexes, and file contents as they are needed. Directory pages grow in groups of 16 entries, up to 2,048 named entries in this implementation. Regular files can reach 8 MiB. Files through 2 MiB retain their original block-map format. Larger files use a second level of checksummed block maps, which lets the loader map large shared libraries. The 512 KiB native executable limit still applies. Before upgrading an existing disk to release 15, the launcher saves its original image as `/data/solin-before-v15.img` in the same Docker volume. Use this snapshot to return to the earlier filesystem format. Each path component can be up to 31 characters. The shell accepts lines up to 2,047 bytes, and a single path argument to a syscall is limited to 191 bytes.
+The first 128 MiB of the sparse VirtIO disk hold the Solin filesystem, including the installed kernels in `/boot/kernel-a.elf` and `/boot/kernel-b.elf`. Two 512-byte boot records after the filesystem track the selected kernel and trial status. It allocates 4 KiB blocks for directory metadata, file indexes, and file contents as they are needed. Directory pages grow in groups of 16 entries, up to 2,048 named entries in this implementation. Regular files can reach 8 MiB. Files through 2 MiB retain their original block-map format. Larger files use a second level of checksummed block maps, which lets the loader map large shared libraries. The 512 KiB native executable limit still applies. Before upgrading an existing disk to release 15, the launcher saves its original image as `/data/solin-before-v15.img` in the same Docker volume. Use this snapshot to return to the earlier filesystem format. Release 16 supports path components up to 63 bytes. SolinFS adds a checksummed block to directory pages that contain names longer than 31 bytes. When upgrading an existing disk to release 16, the launcher keeps the original as `/data/solin-before-v16.img` in its Docker volume. The shell accepts lines up to 2,047 bytes, and a single path argument to a syscall is limited to 191 bytes.
 
 To save a replacement atomically, write it to a temporary path and then use `mv` to replace the destination. After a power loss, the destination contains the complete old file or the complete new file. Open descriptors for a replaced file continue to access the original contents.
 

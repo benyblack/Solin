@@ -80,7 +80,7 @@ else
     [ "$?" = 3 ] || exit 1
     disktool mkdir "$disk" /etc
 fi
-if [ "$mode" = stock-v3 ] || [ "$mode" = stock-v4 ] || [ "$mode" = stock-v5 ] || [ "$mode" = stock-v6 ] || [ "$mode" = stock-v7 ] || [ "$mode" = stock-v8 ] || [ "$mode" = stock-v9 ] || [ "$mode" = stock-v10 ] || [ "$mode" = stock-v11 ] || [ "$mode" = stock-v12 ] || [ "$mode" = stock-v13 ] || [ "$mode" = stock-v14 ]; then
+if [ "$mode" = stock-v3 ] || [ "$mode" = stock-v4 ] || [ "$mode" = stock-v5 ] || [ "$mode" = stock-v6 ] || [ "$mode" = stock-v7 ] || [ "$mode" = stock-v8 ] || [ "$mode" = stock-v9 ] || [ "$mode" = stock-v10 ] || [ "$mode" = stock-v11 ] || [ "$mode" = stock-v12 ] || [ "$mode" = stock-v13 ] || [ "$mode" = stock-v14 ] || [ "$mode" = stock-v15 ]; then
     upgrade_stock
     # Release 3 had core.elf but did not yet expose its release-install alias.
     if [ "$mode" = stock-v3 ]; then

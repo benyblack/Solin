@@ -53,6 +53,8 @@ enum solin_process_error {
     SOLIN_PROCESS_GROUP = -22,
     SOLIN_PROCESS_DESCRIPTORS = -23,
     SOLIN_PROCESS_NOT_EXECUTABLE = -24,
+    SOLIN_PROCESS_EXEC_DENIED = -25,
+    SOLIN_PROCESS_INTERPRETER_LOOP = -26,
 };
 
 enum solin_process_state {

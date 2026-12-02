@@ -3,12 +3,14 @@
 
 #include <stdbool.h>
 #include <stdint.h>
+#include "user_abi.h"
 
-enum { NAME_SIZE = 32, LINE_SIZE = 192, FILE_COUNT = 2048,
+enum { NAME_SIZE = SOLIN_COMPONENT_MAX, LINE_SIZE = 192, FILE_COUNT = 2048,
        PROGRAM_MAX = 512 * 1024, FILE_MAX = 8 * 1024 * 1024,
        SNAPSHOT_BYTES = 64 * 1024, DISK_BYTES = 128 * 1024 * 1024 };
 enum { ROOT_SLOT = FILE_COUNT, NO_SLOT };
 enum { STORE_DEFAULT_MODE = 0x1000 };
+#define STORE_NAME_TOO_LONG "Path component is too long."
 struct path { unsigned parent, slot; char name[NAME_SIZE]; bool directory_alias; };
 struct file { char name[NAME_SIZE], text[LINE_SIZE]; };
 struct store_metadata {

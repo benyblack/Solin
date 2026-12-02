@@ -28,7 +28,7 @@ struct command {
     enum builtin builtin;
     bool explicit_run, search_bin;
     const char *path;
-    char bin_path[SOLIN_NAME_MAX + sizeof("/bin/")];
+    char bin_path[SOLIN_COMPONENT_MAX + sizeof("/bin/")];
 };
 
 struct pipeline {
@@ -240,7 +240,11 @@ static void command_error(const struct command *command, long error)
         }
         break;
     case SOLIN_PROCESS_NOT_EXECUTABLE:
+    case SOLIN_PROCESS_EXEC_DENIED:
         write_string(2, "This file is not executable.\n");
+        return;
+    case SOLIN_PROCESS_INTERPRETER_LOOP:
+        write_string(2, "Too many script interpreters.\n");
         return;
     case SOLIN_PROCESS_FULL:
         write_string(2, "Process table is full.\n");
@@ -275,9 +279,9 @@ static bool resolve(struct command *command)
         for (; prefix[i]; ++i)
             command->bin_path[i] = prefix[i];
         unsigned name_size = 0;
-        while (name_size < SOLIN_NAME_MAX && name[name_size])
+        while (name_size < SOLIN_COMPONENT_MAX && name[name_size])
             ++name_size;
-        if (name_size == SOLIN_NAME_MAX) {
+        if (name_size == SOLIN_COMPONENT_MAX) {
             command_error(command, SOLIN_FILE_MISSING);
             return false;
         }
@@ -286,8 +290,8 @@ static bool resolve(struct command *command)
         command->path = command->bin_path;
     }
 
-    struct solin_file_info info;
-    long result = file_stat(command->path, &info, SOLIN_FILE_SELF);
+    struct solin_file_info_long info;
+    long result = file_stat_long(command->path, &info, SOLIN_FILE_SELF);
     if (result <= 0) {
         command_error(command, result < 0 ? result : SOLIN_FILE_MISSING);
         return false;

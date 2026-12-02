@@ -28,6 +28,7 @@ syscall file_read, SOLIN_SYS_FILE_READ
 syscall file_write, SOLIN_SYS_FILE_WRITE
 syscall dir_entry, SOLIN_SYS_DIR_ENTRY
 syscall file_stat, SOLIN_SYS_FILE_STAT
+syscall file_stat_long_raw, SOLIN_SYS_FILE_STAT_LONG
 syscall user_alloc, SOLIN_SYS_ALLOC
 syscall fd_open, SOLIN_SYS_FD_OPEN
 syscall fd_read, SOLIN_SYS_FD_READ

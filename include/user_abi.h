@@ -31,10 +31,12 @@
 #define SOLIN_SYS_PKG_RESTORE_INSTALL 76
 #define SOLIN_SYS_PKG_SERVICE_CLOSURE 77
 #define SOLIN_SYS_SERVICE_ARCHIVE_WRITE 78
+#define SOLIN_SYS_FILE_STAT_LONG 80
 
 #define SOLIN_ARG_MAX 16
 #define SOLIN_PATH_MAX 192
 #define SOLIN_NAME_MAX 32
+#define SOLIN_COMPONENT_MAX 64
 #define SOLIN_CWD_MAX 65537
 #define SOLIN_FILE_COMPARE_LIMIT (512 * 1024)
 
@@ -52,6 +54,13 @@ struct solin_file_info {
     unsigned modified;
     unsigned kind;
     char name[SOLIN_NAME_MAX];
+};
+
+struct solin_file_info_long {
+    unsigned size;
+    unsigned modified;
+    unsigned kind;
+    char name[SOLIN_COMPONENT_MAX];
 };
 
 #define SOLIN_PKG_VERSION_SIZE 32

@@ -64,7 +64,7 @@ def upgrade(old_image):
             report = sh("reboot", timeout=45)
             assert "Saved banner" in report and "Booting trial release." in report, report
             assert sh("cat /upgrade-note") == "original\n" and "consistent" in sh("fsck")
-        assert image_digest(volume, "solin-before-v15.img") == original
+        assert image_digest(volume, "solin-before-v16.img") == original
     finally:
         shell_tools.IMAGE = IMAGE
         subprocess.run(["docker", "volume", "rm", volume], check=True, stdout=subprocess.DEVNULL)

@@ -13,7 +13,7 @@ static void print_uint(unsigned value)
     console_write(start, end - start);
 }
 
-static void show_file(const struct solin_file_info *info, bool details)
+static void show_file(const struct solin_file_info_long *info, bool details)
 {
     if (details) {
         print(info->kind == SOLIN_FILE_DIRECTORY ? "dir  " :
@@ -34,14 +34,14 @@ int main(int argc, char **argv)
         return 1;
     }
     const char *path = argc > path_arg ? argv[path_arg] : ".";
-    struct solin_file_info info;
-    long result = file_stat(path, &info, SOLIN_FILE_SELF);
+    struct solin_file_info_long info;
+    long result = file_stat_long(path, &info, SOLIN_FILE_SELF);
     if (result > 0) {
         if (info.kind != SOLIN_FILE_DIRECTORY) {
             show_file(&info, details);
             return 0;
         }
-        for (unsigned i = 0; (result = file_stat(path, &info, i)) > 0; ++i)
+        for (unsigned i = 0; (result = file_stat_long(path, &info, i)) > 0; ++i)
             show_file(&info, details);
     }
     if (result < 0) {

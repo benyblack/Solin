@@ -1,12 +1,20 @@
-FROM alpine:3.22@sha256:49340b346798875b5592e5d420241f2f9cfba5f47e62ebb1446a1b34734e898f AS packages
+FROM alpine:3.22@sha256:49340b346798875b5592e5d420241f2f9cfba5f47e62ebb1446a1b34734e898f AS alpine
+COPY export-linux-apps.sh /usr/local/bin/export-linux-apps
+
+FROM alpine AS dev-packages
+RUN apk add --no-cache dash=0.5.12-r3 make=4.4.1-r3 git=2.49.1-r0 && \
+    sh /usr/local/bin/export-linux-apps dash busybox make git && \
+    mkdir -p /export/usr/share/git-core && cp -R /usr/share/git-core/templates /export/usr/share/git-core/ && \
+    cd /export && find usr -type f | sort | xargs sha256sum >>SHA256SUMS && \
+    apk info -v | grep -E '^(dash|busybox|make|git)-[0-9]' >VERSIONS
+
+FROM scratch AS dev-apps
+COPY --from=dev-packages /export/ /
+
+FROM alpine AS packages
 RUN apk add --no-cache tar=1.35-r3 sqlite=3.49.2-r1 curl=8.14.1-r4 && \
-    mkdir -p /export/bin /export/lib /export/deps && \
-    for cmd in tar sqlite3 curl; do \
-        exe=$(command -v "$cmd") && cp "$exe" /export/bin/ && \
-        ldd "$exe" >/tmp/dependencies && \
-        awk '{for (i=1; i<=NF; i++) if ($i ~ /^\//) print $i}' /tmp/dependencies | sort -u >/tmp/paths && \
-        while read -r lib; do cp -L "$lib" /export/lib/ && basename "$lib"; done </tmp/paths >/export/deps/"$cmd" || exit 1; \
-    done && cd /export && sha256sum bin/* lib/* >SHA256SUMS && \
-    { tar --version | head -1; sqlite3 --version; curl --version; } >VERSIONS
+    sh /usr/local/bin/export-linux-apps tar sqlite3 curl && \
+    { tar --version | head -1; sqlite3 --version; curl --version; } >/export/VERSIONS
+
 FROM scratch
 COPY --from=packages /export/ /

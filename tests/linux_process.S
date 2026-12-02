@@ -6,6 +6,7 @@
 .equ SYS_PIPE2, 59
 .equ SYS_READ, 63
 .equ SYS_WRITE, 64
+.equ SYS_PSELECT6, 72
 .equ SYS_EXIT_GROUP, 94
 .equ SYS_RT_SIGACTION, 134
 .equ SYS_RT_SIGPROCMASK, 135
@@ -13,6 +14,8 @@
 .equ SYS_CLONE, 220
 .equ SYS_EXECVE, 221
 .equ SYS_WAIT4, 260
+.equ CLONE_VM, 0x100
+.equ CLONE_VFORK, 0x4000
 .equ SIGCHLD, 17
 .equ SIGCHLD_BIT, 1 << (SIGCHLD - 1)
 .equ SIGUSR1_BIT, 1 << (10 - 1)
@@ -89,6 +92,23 @@ _start:
     syscall SYS_CLOSE
     cbnz x0, fail
 
+    mov x0, #1
+    lsl x0, x0, x19
+    str x0, [sp, #24]
+    add w0, w19, #1
+    add x1, sp, #24
+    mov x2, #0
+    mov x3, #0
+    mov x4, #0
+    mov x5, #0
+    syscall SYS_PSELECT6
+    cmp x0, #1                // child supplied data through the pipe
+    b.ne fail
+    ldr x0, [sp, #24]
+    lsr x0, x0, x19
+    cmp x0, #1
+    b.ne fail
+
     mov w0, w19
     add x1, sp, #20
     mov x2, #1
@@ -119,6 +139,7 @@ _start:
     adr x1, private_word
     ldrb w0, [x1]
     cbnz w0, fail              // parent retains its original memory
+    bl vfork_checks
     bl signal_checks
     mov x0, #1
     adr x1, success
@@ -201,6 +222,40 @@ check_string:
     b.ne fail
     cbnz w3, check_string
     ret
+
+vfork_checks:
+    sub x22, sp, #128          // stack supplied explicitly by posix_spawn
+    mov x0, #(CLONE_VM | CLONE_VFORK | SIGCHLD)
+    mov x1, x22
+    syscall SYS_CLONE
+    cmp x0, #0
+    b.lt fail
+    b.eq vfork_child
+    mov x24, x0
+    adr x1, private_word
+    ldrb w0, [x1]
+    cmp w0, #37                // child updated shared memory before clone returned
+    b.ne fail
+    mov x0, x24
+    add x1, sp, #16
+    mov x2, #0                 // vfork releases memory before exit becomes waitable
+    mov x3, #0
+    syscall SYS_WAIT4
+    cmp x0, x24
+    b.ne fail
+    ldr w0, [sp, #16]
+    mov w1, #(37 << 8)
+    cmp w0, w1
+    b.ne fail
+    ret
+
+vfork_child:
+    cmp sp, x22
+    b.ne fail
+    adr x1, private_word
+    mov w0, #37
+    strb w0, [x1]
+    syscall SYS_EXIT_GROUP
 
 signal_checks:
     mov x26, x30

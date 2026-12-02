@@ -83,6 +83,29 @@ static int scan(int dir, const char *name, int expected_type)
     }
 }
 
+static void check_dev_null(void)
+{
+    struct stat status;
+    char byte = 'x';
+    long dir = openat(AT_FDCWD, "/dev", O_DIRECTORY);
+    require(dir >= 0 && scan(dir, "null", 2), "missing null character device\n");
+    long fd = openat(dir, "null", O_RDWR);
+    require(fd >= 0 && syscall4(__NR_fstat, fd, (long)&status, 0, 0) == 0 &&
+            (status.st_mode & 0170000) == 0020000 && status.st_rdev == 0x103,
+            "wrong /dev/null type or device number\n");
+    require(syscall4(__NR_write, fd, (long)&byte, 1, 0) == 1 &&
+            syscall4(__NR_lseek, fd, 40, 0, 0) == 0 &&
+            syscall4(__NR_read, fd, (long)&byte, 1, 0) == 0, "/dev/null I/O failed\n");
+    syscall4(__NR_close, fd, 0, 0, 0);
+    fd = openat(dir, "null", O_RDONLY);
+    require(syscall4(__NR_write, fd, (long)&byte, 1, 0) == -EBADF, "read-only null writable\n");
+    syscall4(__NR_close, fd, 0, 0, 0);
+    fd = openat(dir, "null", O_WRONLY);
+    require(syscall4(__NR_read, fd, (long)&byte, 1, 0) == -EBADF, "write-only null readable\n");
+    syscall4(__NR_close, fd, 0, 0, 0);
+    syscall4(__NR_close, dir, 0, 0, 0);
+}
+
 static void check_stale_pid(int root)
 {
     const int sigchld = 17;
@@ -104,6 +127,7 @@ static void check_stale_pid(int root)
 
 void _start(void)
 {
+    check_dev_null();
     enum { DT_DIR = 4, DT_LINK = 10, DIR_MODE = 0040555, LINK_MODE = 0120777 };
     char name[24], first, second, reread[2], link[24];
     const char *pid = pid_name(name, syscall4(__NR_getpid, 0, 0, 0, 0));

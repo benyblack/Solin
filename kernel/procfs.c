@@ -9,6 +9,7 @@ enum node_kind {
     PID_NAMESPACE,
     PID_DIR, PID_STAT, PID_STATM, PID_STATUS, PID_COMM, PID_CMDLINE, PID_EXE, PID_CWD,
     PID_TASK, PID_THREAD, PID_NS, PID_NS_LINK,
+    DEV_ROOT = DEVFS_ROOT, DEV_NULL = DEVFS_NULL, DEV_URANDOM = DEVFS_URANDOM,
 };
 
 struct entry {
@@ -16,6 +17,7 @@ struct entry {
     enum node_kind kind;
 };
 
+static const struct entry dev_entries[] = {{"null", DEV_NULL}, {"urandom", DEV_URANDOM}};
 static const struct entry root_entries[] = {
     {"cpuinfo", CPUINFO}, {"loadavg", LOADAVG}, {"meminfo", MEMINFO}, {"stat", STAT},
     {"uptime", UPTIME}, {"self", SELF}, {"thread-self", THREAD_SELF}, {"tty", TTY},
@@ -76,6 +78,10 @@ static procfs_node parent_node(procfs_node node)
 long procfs_type(procfs_node node, enum procfs_type *type)
 {
     enum node_kind kind = node_kind(node);
+    if (node == DEVFS_ROOT || node == DEVFS_NULL || node == DEVFS_URANDOM) {
+        *type = node == DEVFS_ROOT ? PROCFS_DIRECTORY : DEVFS_CHARACTER;
+        return 0;
+    }
     if (kind < ROOT || kind > PID_NS_LINK)
         return SOLIN_FILE_MISSING;
     uint64_t pid = node_pid(node);
@@ -107,6 +113,7 @@ static long require_directory(procfs_node dir)
 static size_t directory_entries(enum node_kind kind, const struct entry **entries)
 {
     switch (kind) {
+    case DEV_ROOT: *entries = dev_entries; return ENTRY_COUNT(dev_entries);
     case ROOT: *entries = root_entries; return ENTRY_COUNT(root_entries);
     case TTY: *entries = tty_entries; return ENTRY_COUNT(tty_entries);
     case PID_DIR: *entries = pid_entries; return ENTRY_COUNT(pid_entries);
@@ -368,7 +375,7 @@ static void render_process_stat(struct output *out, uint64_t pid, const struct p
     append(out, " ");
 
     uint64_t tty = p->terminal ? (5u << 8) | 1 : 0;
-    const uint64_t identity[] = {p->parent, p->group, 1, tty};
+    const uint64_t identity[] = {p->parent, p->group, p->session, tty};
     for (size_t i = 0; i < ENTRY_COUNT(identity); ++i) {
         number(out, identity[i]);
         append(out, " ");

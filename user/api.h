@@ -100,6 +100,25 @@ long dir_entry(const char *path, unsigned index, char *buf, unsigned cap);
 /* Query the named entry with SOLIN_FILE_SELF, or a numbered directory child.
    Returns 1 and fills info on success. */
 long file_stat(const char *path, struct solin_file_info *info, unsigned index);
+long file_stat_long_raw(const char *path, struct solin_file_info_long *info, unsigned index);
+
+static inline long file_stat_long(const char *path, struct solin_file_info_long *info, unsigned index)
+{
+    long result = file_stat_long_raw(path, info, index);
+    if (result != SOLIN_FILE_INVALID)
+        return result;
+    /* A customized older kernel may boot alongside refreshed stock tools. */
+    struct solin_file_info legacy;
+    result = file_stat(path, &legacy, index);
+    if (result == 1) {
+        info->size = legacy.size;
+        info->modified = legacy.modified;
+        info->kind = legacy.kind;
+        for (unsigned i = 0; i < SOLIN_NAME_MAX; ++i)
+            info->name[i] = legacy.name[i];
+    }
+    return result;
+}
 
 static inline void print(const char *text)
 {
@@ -121,7 +140,7 @@ static inline const char *file_error_text(long error)
     case SOLIN_FILE_PARENT_MISSING: return "Directory not found.\n";
     case SOLIN_FILE_NOT_DIRECTORY: return "Not a directory.\n";
     case SOLIN_FILE_IS_DIRECTORY: return "Is a directory.\n";
-    case SOLIN_FILE_NAME_TOO_LONG: return "Path component exceeds 31 characters.\n";
+    case SOLIN_FILE_NAME_TOO_LONG: return "Path or file name is too long.\n";
     case SOLIN_FILE_BUFFER_SMALL: return "File or directory entry exceeds the buffer size.\n";
     case SOLIN_FILE_IO: return "I/O failed. Check the disk.\n";
     case SOLIN_FILE_FULL: return "Storage is full.\n";

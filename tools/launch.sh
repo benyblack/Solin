@@ -28,7 +28,7 @@ edit_disk() (
         *:0) solin-seed "$pending" existing-userland || exit 1 ;;
         *:1) solin-seed "$pending" existing-shell || exit 1 ;;
         *:2) solin-seed "$pending" existing-native || exit 1 ;;
-        *:3|*:4|*:5|*:6|*:7|*:8|*:9|*:10|*:11|*:12|*:13|*:14)
+        *:3|*:4|*:5|*:6|*:7|*:8|*:9|*:10|*:11|*:12|*:13|*:14|*:15)
             case $release in
                 3) factory_hash=fc9048fc4643fb8577e693a410327b4f2b69a41a314847626ca18f3c072c2f79 ;;
                 4) factory_hash=b1f6148dcf81bd032c63fa3945aa82fea9ffb713898edd5262206c078b8e04c7 ;;
@@ -41,6 +41,7 @@ edit_disk() (
                 11) factory_hash=7db0899abd7f331441e0f171127cdb2ee61cec774e58ee226b7aa9e6b70e64ce ;;
                 12) factory_hash=020a2625f8a08326c6830421afb7b27c7abd32dc3c1ea855d3c11f7e4644cec1 ;;
                 13) factory_hash=127819c29ab4891baac4ba59378cb0c35ba539c481c42ab40b842bc9bec87c1b ;;
+                15) factory_hash=b01a483a6e6f3bf44ba8dced19dde7e2e606686bca46ead04a539f52b87c09b8 ;;
                 14) factory_hash=a1b583ad6e16da584f70d5ed007451ee31b44964b98abc79d5ccc1943a6f6364 ;;
             esac
             solin-seed "$pending" "stock-v$release" || exit 1
@@ -58,49 +59,62 @@ edit_disk() (
                     fi
                 fi
             fi ;;
-        *:15) ;;
+        *:16) ;;
         *) echo "Unsupported system release $release." >&2; exit 1 ;;
     esac
     if [ "$(stat -c %s "$pending")" = 134217728 ]; then
         disktool boot-seed "$pending" /solin.elf || exit 1
     fi
+    install_dependency() {
+        destination=$1 input=$2
+        if disktool extract "$pending" "$destination" > "$pending.dependency"; then
+            cmp -s "$input" "$pending.dependency" || {
+                echo "A different file already exists at $destination." >&2; return 1;
+            }
+        else
+            [ "$?" = 3 ] || return 1
+            disktool "${3:-install-file}" "$pending" "$destination" "$input"
+        fi
+    }
+    assets=/linux-apps
     case "$1" in
-        install-linux-apps|install-tar|install-sqlite3|install-curl)
-            (cd /linux-apps && sha256sum --quiet -c SHA256SUMS) || exit 1
-            disktool mkdir "$pending" /lib || exit 1
-            case "$1" in
-                install-linux-apps) apps="tar sqlite3 curl" ;;
-                *) apps=${1#install-} ;;
-            esac
-            for app in $apps; do
-                while read -r lib; do
-                    case "$lib" in ''|*/*|.|..) exit 1 ;; esac
-                    if disktool extract "$pending" "/lib/$lib" > "$pending.dependency"; then
-                        cmp -s "/linux-apps/lib/$lib" "$pending.dependency" || {
-                            echo "A different file already exists at /lib/$lib." >&2; exit 1;
-                        }
-                    else
-                        [ "$?" = 3 ] || exit 1
-                        disktool install-file "$pending" "/lib/$lib" "/linux-apps/lib/$lib" || exit 1
-                    fi
-                done < "/linux-apps/deps/$app"
-                disktool install "$pending" "/bin/$app" "/linux-apps/bin/$app" || exit 1
-            done ;;
+        install-linux-apps) apps="tar sqlite3 curl" ;;
+        install-tar|install-sqlite3|install-curl) apps=${1#install-} ;;
+        install-dash) assets=/linux-dev-apps; apps="busybox dash" ;;
+        install-make) assets=/linux-dev-apps; apps="busybox dash make" ;;
+        install-git) assets=/linux-dev-apps; apps="busybox dash git" ;;
+        install-linux-dev-apps) assets=/linux-dev-apps; apps="busybox dash make git" ;;
+        *) apps="" ;;
     esac
+    if [ -n "$apps" ]; then
+        (cd "$assets" && sha256sum --quiet -c SHA256SUMS) || exit 1
+        disktool mkdir "$pending" /lib || exit 1
+        for app in $apps; do
+            while read -r lib; do
+                case "$lib" in ''|*/*|.|..) exit 1 ;; esac
+                install_dependency "/lib/$lib" "$assets/lib/$lib" || exit 1
+            done < "$assets/deps/$app"
+            case "$1:$app" in
+                *:busybox|install-make:dash|install-git:dash)
+                    install_dependency "/bin/$app" "$assets/bin/$app" install || exit 1 ;;
+                *) disktool install "$pending" "/bin/$app" "$assets/bin/$app" || exit 1 ;;
+            esac
+            if [ "$app" = git ]; then
+                (cd "$assets" && find usr -type d | sort | while read -r dir; do
+                    disktool mkdir "$pending" "/$dir" || exit 1
+                done) || exit 1
+                (cd "$assets" && find usr -type f | while read -r file; do
+                    install_dependency "/$file" "$assets/$file" || exit 1
+                done) || exit 1
+            fi
+        done
+    fi
     if [ "$1" = install-htop ]; then
         for dir in /lib /etc/terminfo /etc/terminfo/x; do
             disktool mkdir "$pending" "$dir" || exit 1
         done
         for path in /lib/ld-musl-aarch64.so.1 /lib/libncursesw.so.6 /etc/terminfo/x/xterm; do
-            input=/htop-files/${path##*/}
-            if disktool extract "$pending" "$path" > "$pending.dependency"; then
-                cmp -s "$input" "$pending.dependency" || {
-                    echo "A different file already exists at $path." >&2; exit 1;
-                }
-            else
-                [ "$?" = 3 ] || exit 1
-                disktool install-file "$pending" "$path" "$input" || exit 1
-            fi
+            install_dependency "$path" "/htop-files/${path##*/}" || exit 1
         done
         disktool install "$pending" /bin/htop /htop-files/htop || exit 1
     elif [ "$1" = install-file ]; then
@@ -110,15 +124,20 @@ edit_disk() (
     fi
     # An older kernel cannot read the indirect block maps used above 2 MiB.
     # Retain the original inode before atomically publishing the upgraded image.
-    if [ "$release" != 15 ] && [ ! -e /data/solin-before-v15.img ]; then
+    if [ "$release" -lt 15 ] && [ ! -e /data/solin-before-v15.img ]; then
         ln "$disk" /data/solin-before-v15.img || exit 1
+        sync -f /data || exit 1
+    fi
+    # Preserve the last disk readable by kernels without long-name support.
+    if [ "$release" -lt 16 ] && [ ! -e /data/solin-before-v16.img ]; then
+        ln "$disk" /data/solin-before-v16.img || exit 1
         sync -f /data || exit 1
     fi
     sync -f "$pending" && mv "$pending" "$disk" && sync -f /data
 )
 
 case ${1:-} in
-    install-linux-apps|install-tar|install-sqlite3|install-curl) edit_disk "$1"; exit ;;
+    install-linux-apps|install-tar|install-sqlite3|install-curl|install-linux-dev-apps|install-dash|install-make|install-git) edit_disk "$1"; exit ;;
 esac
 if [ "${1:-}" = install-htop ]; then
     edit_disk install-htop
@@ -136,7 +155,7 @@ case $(stat -c %s "$disk") in
     8192|532480|67141632) edit_disk upgrade ;;
     *)
         release=$(disktool release "$disk")
-        if [ "$release" != 15 ]; then edit_disk upgrade; fi
+        if [ "$release" != 16 ]; then edit_disk upgrade; fi
         ;;
 esac
 # Both containers keep Docker networking disabled. Only this Unix socket
@@ -165,4 +184,6 @@ exec qemu-system-aarch64 -machine virt,gic-version=2,highmem-ecam=off -device i6
     -nodefaults -display none -serial stdio -monitor none -nic none \
     -global virtio-mmio.force-legacy=false \
     -drive "if=none,id=storage,file=$disk,format=raw,cache=writethrough" \
-    -device virtio-blk-device,drive=storage -kernel /boot.elf "$@"
+    -device virtio-blk-device,drive=storage \
+    -object rng-random,id=entropy,filename=/dev/urandom -device virtio-rng-device,rng=entropy \
+    -kernel /boot.elf "$@"
