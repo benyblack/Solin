@@ -7,6 +7,7 @@
 #define SOLIN_SYS_FD_CLOSE  13
 #define SOLIN_SYS_FD_PIPE   14
 #define SOLIN_SYS_FD_ISATTY 15
+#define SOLIN_SYS_FD_SIZE   79
 
 #define SOLIN_FD_RDONLY 0
 #define SOLIN_FD_WRONLY 1

@@ -35,6 +35,7 @@ syscall fd_write, SOLIN_SYS_FD_WRITE
 syscall fd_close, SOLIN_SYS_FD_CLOSE
 syscall fd_pipe, SOLIN_SYS_FD_PIPE
 syscall fd_isatty, SOLIN_SYS_FD_ISATTY
+syscall fd_size, SOLIN_SYS_FD_SIZE
 syscall process_spawn, SOLIN_SYS_SPAWN
 syscall process_wait, SOLIN_SYS_WAIT
 syscall process_kill, SOLIN_SYS_KILL
@@ -52,6 +53,7 @@ syscall system_reboot, SOLIN_SYS_REBOOT
 syscall process_info, SOLIN_SYS_PROCESS_INFO
 syscall file_rename, SOLIN_SYS_RENAME
 syscall file_rename_if, SOLIN_SYS_RENAME_IF
+syscall service_archive_write, SOLIN_SYS_SERVICE_ARCHIVE_WRITE
 syscall file_check, SOLIN_SYS_FS_CHECK
 syscall kernel_install, SOLIN_SYS_KERNEL_INSTALL
 syscall release_install, SOLIN_SYS_RELEASE_INSTALL
@@ -59,8 +61,10 @@ syscall shell_ready, SOLIN_SYS_SHELL_READY
 syscall package_install, SOLIN_SYS_PKG_INSTALL
 syscall package_remove, SOLIN_SYS_PKG_REMOVE
 syscall package_list, SOLIN_SYS_PKG_LIST
+syscall package_service_closure, SOLIN_SYS_PKG_SERVICE_CLOSURE
 syscall package_install_batch, SOLIN_SYS_PKG_INSTALL_BATCH
 syscall package_remove_checked, SOLIN_SYS_PKG_REMOVE_CHECKED
+syscall package_restore_install, SOLIN_SYS_PKG_RESTORE_INSTALL
 syscall package_trial_install, SOLIN_SYS_PKG_TRIAL_INSTALL
 syscall package_trial_finish, SOLIN_SYS_PKG_TRIAL_FINISH
 syscall netdev_get_stats, SOLIN_SYS_NETDEV_STATS

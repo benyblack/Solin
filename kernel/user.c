@@ -73,7 +73,9 @@ static struct process processes[SOLIN_PROCESS_MAX];
 static struct process *current;
 static unsigned scheduler_next;
 static uint64_t next_pid = 1, foreground_group, foreground_owner;
-static uint64_t service_manager;
+static uint64_t service_manager, service_lease_owner;
+static bool service_lease_confirmed;
+static char service_lease_name[SOLIN_SERVICE_NAME_SIZE];
 static bool service_manager_ready;
 static unsigned service_process_limit;
 
@@ -254,7 +256,9 @@ static void finish(struct process *process, int status)
     fd_close_all(&process->descriptors);
 
     if (process->pid == service_manager) {
+        store_freeze_service(NULL);
         service_manager = 0;
+        service_lease_owner = 0;
         service_manager_ready = false;
         stop_service_tree(0);
         store_package_trial_recover();
@@ -381,6 +385,25 @@ static long service_listener(unsigned long pid, unsigned long port, bool wait)
             return p->service_root == pid;
     }
     return wait ? SOLIN_FD_BLOCKED : 0;
+}
+
+void service_trial_finished(bool confirmed)
+{
+    if (current->pid == service_lease_owner)
+        service_lease_confirmed = confirmed;
+    /* A dropped candidate data tree may have held a working directory of
+       another foreground job. Its files remain accessible via open handles. */
+    if (!confirmed)
+        for (unsigned i = 0; i < SOLIN_PROCESS_MAX; ++i)
+            if (processes[i].pid && !store_directory(processes[i].cwd))
+                processes[i].cwd = ROOT_SLOT;
+}
+
+bool service_package_access(const char *restore_name)
+{
+    if (restore_name)
+        return current->pid == service_lease_owner && !strcmp(restore_name, service_lease_name);
+    return !service_lease_owner || current->pid == service_lease_owner;
 }
 
 bool process_is_service_manager(void)
@@ -513,6 +536,23 @@ static long service_control(unsigned long call, uintptr_t a0, uintptr_t a1, uint
         return service_receive(a0, a1, a2);
     case SOLIN_SERVICE_REPLY:
         return service_reply(a0, a1);
+    case SOLIN_SERVICE_SET_LEASE:
+        if (a0) {
+            if (service_lease_owner || !process_pid_alive(a0) ||
+                !user_range(a1, sizeof(service_lease_name), false))
+                return SOLIN_FILE_BUSY;
+            memcpy(service_lease_name, (const void *)a1, sizeof(service_lease_name));
+            service_lease_name[sizeof(service_lease_name) - 1] = 0;
+        }
+        store_freeze_service(NULL);
+        service_lease_confirmed = false;
+        service_lease_owner = a0;
+        return 0;
+    case SOLIN_SERVICE_FREEZE_DATA:
+        store_freeze_service(a0 && service_lease_owner ? service_lease_name : NULL);
+        return 0;
+    case SOLIN_SERVICE_LEASE_CONFIRMED:
+        return service_lease_confirmed;
     case SOLIN_SERVICE_STOP_TREE:
         if (!a0)
             return SOLIN_FILE_INVALID;
@@ -594,6 +634,20 @@ bool process_uses_directory(unsigned slot)
         const struct process *p = &processes[i];
         if (p->pid && !p->exited && p->cwd == slot)
             return true;
+    }
+    return false;
+}
+
+bool process_uses_directory_tree(unsigned slot)
+{
+    if (slot >= FILE_COUNT)
+        return false;
+    for (unsigned i = 0; i < SOLIN_PROCESS_MAX; ++i) {
+        const struct process *p = &processes[i];
+        if (p->pid && !p->exited)
+            for (unsigned dir = p->cwd; dir < FILE_COUNT; dir = store_parent(dir))
+                if (dir == slot)
+                    return true;
     }
     return false;
 }
@@ -949,6 +1003,7 @@ static long dispatch(const struct user_context *frame)
     case SOLIN_SYS_FD_WRITE:
     case SOLIN_SYS_FD_CLOSE:
     case SOLIN_SYS_FD_PIPE:
+    case SOLIN_SYS_FD_SIZE:
     case SOLIN_SYS_FD_ISATTY:
         return fd_syscall(&current->descriptors, call, a0, a1, a2, process_terminal_foreground());
     case SOLIN_SYS_SERVICE_LISTENS:
@@ -964,6 +1019,7 @@ static long dispatch(const struct user_context *frame)
         return user_allocate(a0);
     case SOLIN_SYS_FILE_READ:
     case SOLIN_SYS_FILE_WRITE:
+    case SOLIN_SYS_SERVICE_ARCHIVE_WRITE:
     case SOLIN_SYS_DIR_ENTRY:
     case SOLIN_SYS_RENAME:
     case SOLIN_SYS_RENAME_IF:
@@ -975,8 +1031,10 @@ static long dispatch(const struct user_context *frame)
     case SOLIN_SYS_PKG_INSTALL:
     case SOLIN_SYS_PKG_REMOVE:
     case SOLIN_SYS_PKG_LIST:
+    case SOLIN_SYS_PKG_SERVICE_CLOSURE:
     case SOLIN_SYS_PKG_INSTALL_BATCH:
     case SOLIN_SYS_PKG_REMOVE_CHECKED:
+    case SOLIN_SYS_PKG_RESTORE_INSTALL:
     case SOLIN_SYS_PKG_TRIAL_INSTALL:
     case SOLIN_SYS_PKG_TRIAL_FINISH:
         return file_syscall(call, a0, a1, a2, a3, image);

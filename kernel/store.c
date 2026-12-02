@@ -1094,9 +1094,62 @@ static bool package_trial_location(const char *name, unsigned *parent, unsigned 
     return *parent < FILE_COUNT && *slot < FILE_COUNT;
 }
 
+static unsigned service_data_parent(void)
+{
+    return child(child(ROOT_SLOT, "var"), "lib");
+}
+
+/* The supervisor owns this name for the lifetime of a backup lease. */
+static const char *frozen_service;
+
+void store_freeze_service(const char *name)
+{
+    frozen_service = name;
+}
+
+bool store_service_data_frozen(unsigned slot)
+{
+    return frozen_service && package_contains(slot, child(service_data_parent(), frozen_service));
+}
+
+static bool backup_path_frozen(const struct path *path)
+{
+    if (!frozen_service)
+        return false;
+    unsigned lib = service_data_parent();
+    return package_contains(lib, path->slot) || store_service_data_frozen(path->parent) ||
+           (path->parent == lib && !strcmp(path->name, frozen_service));
+}
+
+static unsigned service_selection_parent(void)
+{
+    return child(child(ROOT_SLOT, "etc"), "services");
+}
+
+static const char *restore_service_name(unsigned journal)
+{
+    unsigned entry = child(journal, "name");
+    return entry == NO_SLOT ? NULL : store_files()[entry].text;
+}
+
+/* The trial may modify files below its data directory. Keep both that
+   directory's location and the boot selection stable until it finishes. */
+static bool restore_path_protected(const struct path *path, unsigned trial)
+{
+    const char *name = restore_service_name(child(trial, "restore"));
+    if (!name)
+        return false;
+    unsigned data = service_data_parent(), selection = service_selection_parent();
+    return package_contains(selection, path->slot) ||
+           ((path->parent == data || path->parent == selection) && !strcmp(path->name, name));
+}
+
 static bool package_trial_path_protected(const struct path *path)
 {
-    unsigned saved = child(package_trial(), "files");
+    unsigned trial = package_trial();
+    if (restore_path_protected(path, trial))
+        return true;
+    unsigned saved = child(trial, "files");
     if (saved == NO_SLOT)
         return false;
     const struct file *files = store_files();
@@ -1112,6 +1165,8 @@ static bool package_trial_path_protected(const struct path *path)
 
 bool store_package_protected(const struct path *path)
 {
+    if (backup_path_frozen(path))
+        return true;
     unsigned database = package_db();
     if (database == NO_SLOT)
         return false;
@@ -1547,9 +1602,87 @@ static long package_save_trial(unsigned database, const struct solin_pkg_install
     return 0;
 }
 
+static void package_move_as(unsigned slot, unsigned parent, const char *name)
+{
+    memcpy(package_edit.state->files[slot].name, name, strlen(name) + 1);
+    package_move(slot, parent);
+}
+
+/* Both data trees already have durable contents. Publish the directory name
+   change in the same checkpoint as the new packages. Reserve the eventual
+   boot marker here so confirming never needs another free directory slot. */
+static long package_stage_restore(unsigned database, const struct solin_restore_spec *spec, uint32_t now)
+{
+    unsigned lib = service_data_parent(), stage = child(lib, spec->stage + sizeof("/var/lib/") - 1);
+    unsigned old = child(lib, spec->service);
+    if (!store_directory(stage) || (old != NO_SLOT && !store_directory(old)))
+        return SOLIN_FILE_INVALID;
+    for (unsigned i = 0; i < FILE_COUNT; ++i)
+        if (refs[i] && (package_contains(i, old) || package_contains(i, stage)))
+            return SOLIN_FILE_BUSY;
+
+    unsigned etc, selection, journal;
+    unsigned trial = namespace_child(package_edit.state, database, package_trial_entry);
+    long result = package_directory(trial, "restore", now, &journal);
+    if (!result)
+        result = package_directory(ROOT_SLOT, "etc", now, &etc);
+    if (!result)
+        result = package_directory(etc, "services", now, &selection);
+    if (result < 0)
+        return result;
+    if (package_entry(journal, "name", spec->service, false, (struct extent){0}, false, now) == NO_SLOT)
+        return SOLIN_FILE_FULL;
+    unsigned marker = namespace_child(package_edit.state, selection, spec->service);
+    if (marker == NO_SLOT) {
+        if (package_entry(journal, "enable", "", false, (struct extent){0}, false, now) == NO_SLOT)
+            return SOLIN_FILE_FULL;
+    } else if (store_directory(marker) || store_file_size(marker)) {
+        return SOLIN_FILE_EXISTS;
+    }
+    if (old != NO_SLOT)
+        package_move_as(old, journal, "old");
+    package_move_as(stage, lib, spec->service);
+    return 0;
+}
+
+/* Parent links are read from the immutable, currently mounted namespace;
+   deleting parents in the draft cannot hide descendants from this scan. */
+static bool package_drop_tree(unsigned root)
+{
+    if (!store_directory(root))
+        return false;
+    for (unsigned i = 0; i < FILE_COUNT; ++i)
+        if (store_files()[i].name[0] && package_contains(i, root) && !package_drop(i))
+            return false;
+    return true;
+}
+
+static long package_finish_restore(unsigned journal, bool confirm)
+{
+    const char *name = restore_service_name(journal);
+    if (!name || !*name)
+        return SOLIN_FILE_IO;
+    unsigned lib = service_data_parent(), current = child(lib, name), old = child(journal, "old");
+    unsigned selection = service_selection_parent(), marker = child(journal, "enable");
+    if (!store_directory(current) || !store_directory(selection))
+        return SOLIN_FILE_IO;
+    if (confirm) {
+        if (old != NO_SLOT && !package_drop_tree(old))
+            return SOLIN_FILE_IO;
+        if (marker != NO_SLOT)
+            package_move_as(marker, selection, name);
+    } else {
+        if (!package_drop_tree(current) || (marker != NO_SLOT && !package_drop(marker)))
+            return SOLIN_FILE_IO;
+        if (old != NO_SLOT)
+            package_move_as(old, lib, name);
+    }
+    return package_drop(child(journal, "name")) && package_drop(journal) ? 0 : SOLIN_FILE_IO;
+}
+
 static long install_packages(const struct solin_pkg_install *plans, const unsigned sources[],
                              unsigned count, uint32_t now, struct solin_pkg_info *blocked,
-                             bool trial)
+                             bool trial, const struct solin_restore_spec *restore)
 {
     unsigned database;
     long result = package_prepare_db(now, &database);
@@ -1585,28 +1718,28 @@ static long install_packages(const struct solin_pkg_install *plans, const unsign
             return SOLIN_FILE_DEPENDENCY;
         }
     }
-    return 0;
+    return restore ? package_stage_restore(database, restore, now) : 0;
 }
 
 static long package_install(const struct solin_pkg_install *plans, const unsigned sources[],
                             unsigned count, uint32_t now, struct solin_pkg_info *blocked,
-                            bool trial)
+                            bool trial, const struct solin_restore_spec *restore)
 {
     if (store_package_trial_pending())
         return SOLIN_FILE_BUSY;
     out_of_space = false;
     if (!package_begin())
         return SOLIN_FILE_IO;
-    long result = package_finish(install_packages(plans, sources, count, now, blocked, trial));
+    long result = package_finish(install_packages(plans, sources, count, now, blocked, trial, restore));
     if (result == SOLIN_FILE_FULL && out_of_space && reclaim_for_write() && package_begin())
-        result = package_finish(install_packages(plans, sources, count, now, blocked, trial));
+        result = package_finish(install_packages(plans, sources, count, now, blocked, trial, restore));
     return result;
 }
 
 long store_package_install(const struct solin_pkg_install *plans, const unsigned sources[],
                            unsigned count, uint32_t now, struct solin_pkg_info *blocked)
 {
-    return package_install(plans, sources, count, now, blocked, false);
+    return package_install(plans, sources, count, now, blocked, false, NULL);
 }
 
 long store_package_trial_install(const struct solin_pkg_install *plans, const unsigned sources[],
@@ -1620,8 +1753,28 @@ long store_package_trial_install(const struct solin_pkg_install *plans, const un
     for (unsigned i = 0; i < plans[0].file_count; ++i)
         if (plans[0].files[i].kind == SOLIN_FILE_EXECUTABLE &&
             !strcmp(plans[0].files[i].path, executable))
-            return package_install(plans, sources, count, now, blocked, true);
+            return package_install(plans, sources, count, now, blocked, true, NULL);
     return SOLIN_FILE_INVALID;
+}
+
+long store_package_restore(const struct solin_pkg_install *plans, const unsigned sources[],
+                           unsigned count, uint32_t now, struct solin_pkg_info *blocked,
+                           const struct solin_restore_spec *spec)
+{
+    char definition[SOLIN_PATH_MAX] = "/share/services/";
+    memcpy(definition + sizeof("/share/services/") - 1, spec->service, strlen(spec->service));
+    memcpy(definition + strlen(definition), ".svc", sizeof(".svc"));
+    bool owns_executable = false, owns_definition = false;
+    for (unsigned i = 0; i < plans[0].file_count; ++i) {
+        const struct solin_pkg_file *file = &plans[0].files[i];
+        if (file->kind == SOLIN_FILE_EXECUTABLE && !strcmp(file->path, spec->executable))
+            owns_executable = true;
+        if (file->kind == SOLIN_FILE_DATA && !strcmp(file->path, definition))
+            owns_definition = true;
+    }
+    if (!owns_executable || !owns_definition)
+        return SOLIN_FILE_INVALID;
+    return package_install(plans, sources, count, now, blocked, true, spec);
 }
 
 static long package_end_trial(unsigned database, unsigned trial, bool confirm)
@@ -1678,6 +1831,12 @@ static long package_end_trial(unsigned database, unsigned trial, bool confirm)
                 return SOLIN_FILE_EXISTS;
             package_move(i, database);
         }
+    }
+    unsigned restore = child(trial, "restore");
+    if (restore != NO_SLOT) {
+        long result = package_finish_restore(restore, confirm);
+        if (result < 0)
+            return result;
     }
     return package_drop(before) && package_drop(after) && package_drop(saved) && package_drop(trial)
         ? 0 : SOLIN_FILE_IO;
@@ -1761,26 +1920,109 @@ long store_package_list(struct solin_pkg_info *records, unsigned capacity)
     return count;
 }
 
+long store_package_service_closure(unsigned executable, struct solin_pkg_info *records,
+                                   unsigned capacity)
+{
+    unsigned database = package_db();
+    if (database == NO_SLOT || !store_program_size(executable))
+        return SOLIN_FILE_MISSING;
+    const struct namespace_state *ns = &namespaces[active];
+    unsigned owner = NO_SLOT;
+    char stamp_name[10] = "@";
+    package_hex(stamp_name + 1, executable);
+    for (unsigned i = 0; i < FILE_COUNT; ++i) {
+        unsigned record = store_parent(i);
+        if (record < FILE_COUNT && store_parent(record) == database && store_directory(record) &&
+            !strcmp(ns->files[i].name, stamp_name) && package_owned_slot(ns, i) == executable) {
+            owner = record;
+            break;
+        }
+    }
+    if (owner == NO_SLOT) {
+        owner = child(database, ns->files[executable].name);
+        if (owner == NO_SLOT || store_directory(owner) || package_legacy_program(owner) != executable)
+            return SOLIN_FILE_MISSING;
+    }
+
+    unsigned pending[SOLIN_PKG_CLOSURE_LIMIT] = {owner};
+    unsigned count = 1;
+    for (unsigned current = 0; current < count; ++current) {
+        unsigned record = pending[current];
+        if (!package_version(ns, record, records[current].version) ||
+            (store_directory(record) && !package_owned_files_valid(ns, record)))
+            return SOLIN_FILE_IO;
+        memcpy(records[current].name, ns->files[record].name, NAME_SIZE);
+        if (!store_directory(record))
+            continue;
+        for (unsigned i = 0; i < FILE_COUNT; ++i) {
+            if (store_parent(i) != record || !package_dependency(ns, i, database))
+                continue;
+            unsigned required = namespace_child(ns, database, ns->files[i].name);
+            char version[SOLIN_PKG_VERSION_SIZE];
+            if (ns->attrs[i].directory || ns->extents[i].size ||
+                !package_version(ns, required, version) || strcmp(version, ns->files[i].text))
+                return SOLIN_FILE_DEPENDENCY;
+            unsigned found = 0;
+            while (found < count && pending[found] != required)
+                ++found;
+            if (found != count)
+                continue;
+            if (count == capacity || count == SOLIN_PKG_CLOSURE_LIMIT)
+                return SOLIN_FILE_BUFFER_SMALL;
+            pending[count++] = required;
+        }
+    }
+    return count;
+}
+
 static bool write_file(const struct path *path, unsigned slot, const void *buffer,
                        unsigned size, bool executable, uint32_t now)
 {
     struct namespace_state *ns = edit();
     struct extent extent = {.size = size};
-    return ns && stage_payload(&extent, buffer) &&
-           put(ns, path, slot, "", false, extent, !executable, now);
+    if (!ns || !stage_payload(&extent, buffer))
+        return false;
+    unsigned old = path->slot;
+    if (old == slot || old >= FILE_COUNT)
+        return put(ns, path, slot, "", false, extent, !executable, now);
+    if (!stage_unlink(old))
+        return false;
+    clear_entry(ns, old);
+    if (set_entry(ns, path->parent, path->name, slot, "", false, extent, !executable, now) &&
+        publish(ns, old, slot))
+        return true;
+    cancel_unlink(old);
+    return false;
+}
+
+static bool write_file_mode(const struct path *path, const void *buffer, unsigned size,
+                            bool executable, bool preserve_open, uint32_t now)
+{
+    out_of_space = false;
+    if (!valid_target(path) || write_failed || store_directory(path->slot) ||
+        size > (executable ? PROGRAM_MAX : FILE_MAX) || (executable && !size))
+        return false;
+    unsigned slot = target_slot(path);
+    if (preserve_open && slot < FILE_COUNT && refs[slot])
+        slot = free_slot();
+    if (slot >= FILE_COUNT) {
+        out_of_space = true;
+        return false;
+    }
+    if (write_file(path, slot, buffer, size, executable, now))
+        return true;
+    return out_of_space && reclaim_for_write() && write_file(path, slot, buffer, size, executable, now);
 }
 
 bool store_write_file(const struct path *path, const void *buffer, unsigned size,
                       bool executable, uint32_t now)
 {
-    out_of_space = false;
-    unsigned slot = target_slot(path);
-    if (!valid_target(path) || write_failed || slot >= FILE_COUNT || store_directory(slot) ||
-        size > (executable ? PROGRAM_MAX : FILE_MAX) || (executable && !size))
-        return false;
-    if (write_file(path, slot, buffer, size, executable, now))
-        return true;
-    return out_of_space && reclaim_for_write() && write_file(path, slot, buffer, size, executable, now);
+    return write_file_mode(path, buffer, size, executable, false, now);
+}
+
+bool store_publish_data(const struct path *path, const void *buffer, unsigned size, uint32_t now)
+{
+    return write_file_mode(path, buffer, size, false, true, now);
 }
 
 static bool copy_file(unsigned source, const struct path *destination, unsigned slot,

@@ -145,7 +145,10 @@ The package supplies the server executable, the 16-byte message, and `/share/ser
 ```text
 exec /bin/greet-httpd 8080 /share/greet-web
 restart on-failure
+health 8080 /health Hello from Solin
 ```
+
+Version 1.1 of the sample also serves `/visit` and `/health`. Each visit saves the next counter value to `/var/lib/greet-web/visits` before sending its response. From the peer, run `fetch http://10.0.0.2:8080/visit /received` and `cat /received` twice to see `Hello from Solin #1` and `Hello from Solin #2`. Cold-boot the server from the same disk and the next visit returns `Hello from Solin #3`. Checking `/health` leaves the counter unchanged. An existing installation of the earlier sample can upgrade by building and installing the current manifest and running `svc restart greet-web`.
 
 Installing a service leaves its boot selection up to the operator. `svc enable NAME` creates a persistent marker under `/etc/services`. `svc disable NAME` removes it. To change the running service immediately, use `svc start NAME`, `svc stop NAME`, or `svc restart NAME`. Stop also cleans up processes the service launched. Use `svc list` to see installed definitions, `svc status NAME` for the state and PID, and `svc log NAME` for the last 4 KiB of output, errors, and supervisor events from this boot.
 
@@ -174,7 +177,7 @@ Type `help` at the `solin#` prompt for shell commands. For an external command s
 | `reboot` | Restarts the VM with the same disk. |
 | `cc --user INPUT.c -o PROGRAM` | Compiles a C program and links Solin's startup code, syscall wrappers, and memory routines. |
 | `pkg` | Builds and inspects packages, installs a local archive or resolves exact dependencies from a repository, refreshes signed indexes, and lists or removes installed packages. |
-| `svc` | Lists services, selects them for boot, starts, stops or restarts them, and shows their state and recent output. |
+| `svc` | Lists services, selects them for boot, starts, stops or restarts them, shows their state and recent output, and backs up, verifies or restores service data. |
 | `build-userland` | Builds the shell and utilities into `/ubuild/bin` and reuses up-to-date objects and programs. |
 | `release-install KERNEL.elf BIN-DIRECTORY` | Stages a kernel and the required user programs for a matched trial boot. |
 | `as INPUT.S -o OUTPUT.o` | Assembles a source file into an AArch64 ELF relocatable object. |
@@ -424,6 +427,49 @@ The arguments are the service name, the package that owns its executable, the lo
 
 Solin allows one active trial. Each of up to three HTTP probes has a three-second deadline. A failed check restores the previous packages and restarts the previous service. If the updater exits during the check, the supervisor performs recovery. After a power loss, the kernel recovers the pending trial before init starts enabled services. Unrelated files written during the trial survive rollback.
 
+### Back up and restore a service on another disk
+
+On the service VM at `10.0.0.2`, take a backup after the third visit. Use a directory outside the service’s data tree for the archive.
+
+```text
+solin# mkdir /exports
+solin# svc backup greet-web /exports/greet-web.sbk
+solin# svc verify /exports/greet-web.sbk
+solin# httpd 8090 /exports > /backup-http.log &
+```
+
+Backup pauses the service, freezes its data tree, and saves the regular files and directories under `/var/lib/NAME` along with the owning package name, its version, and its exact dependencies. A running service resumes and a stopped service stays stopped. `svc verify` checks the archive structure, paths and SHA-256 digests, including each file’s contents. An archive can hold up to 384 KiB including metadata, 512 tree entries, and eight packages.
+
+On peer A at `10.0.0.1`, set up a fresh recovery repository for the sample using its own `/publisher.seed`. Build the same package version, sign its index, and fetch the service backup while the original VM is still running.
+
+```text
+solin# mkdir /site
+solin# mkdir /site/greet-web
+solin# mkdir /site/greet-web/1.1
+solin# pkg build /user/greet-web.manifest /site/greet-web/1.1/package.spkg
+solin# echo 'SOLIN-PKG-INDEX 1' > /rows
+solin# pkg entry /site/greet-web/1.1/package.spkg >> /rows
+solin# pkg-sign /publisher.seed 1 /rows /site/signed
+solin# pkg-sign public /publisher.seed
+solin# fetch http://10.0.0.2:8090/greet-web.sbk /site/greet-web.sbk
+solin# svc verify /site/greet-web.sbk
+solin# httpd 8077 /site > /publisher-http.log &
+```
+
+With the original VM offline, configure a replacement disk at `10.0.0.2` and substitute the publisher’s public key for `PUBLIC_KEY`. The publisher must still offer every recorded package version in its signed index. The archive supplies the service data. The signed packages supply the executable, service definition, and `health PORT PATH EXPECTED_BODY` directive.
+
+```text
+solin# pkg trust http://10.0.0.1:8077/signed PUBLIC_KEY
+solin# pkg update
+solin# fetch http://10.0.0.1:8077/greet-web.sbk /greet-web.sbk
+solin# svc restore greet-web /greet-web.sbk
+solin# poweroff
+```
+
+Restore checks the archive and signed packages, then switches the packages and service data together. It enables the service for boot after the health request succeeds against the service’s own listener. A corrupt archive leaves the running service alone. A failed health check or power loss during the trial restores the previous packages and data. Start the replacement VM and request `/visit` from its peer. An archive taken at `#3` yields `Hello from Solin #4` on the first visit.
+
+If power is cut while the archive is still being unpacked, the original service stays in place. A partial temporary directory named `/var/lib/.restore-XX` can remain on disk. A retry selects a fresh staging directory.
+
 ## Build a program from several C files
 
 A fresh disk contains the source for `cat` and its stream library under `/src`. The two compile commands produce separate AArch64 ELF relocatable objects. The linker resolves the reference to `write_all` in the stream library and writes the executable. Try it under a new name first.
@@ -530,7 +576,7 @@ Updates write changed blocks before publishing a checksummed checkpoint. Two alt
 
 `make run` and `make install` use the Docker volume `solin-data`. Files survive reboot, shutdown, and image rebuilds. To use a separate disk, pass the same `SOLIN_VOLUME=solin-second` to both targets.
 
-The launcher converts earlier disk formats offline, including the previous 64-entry filesystem. It migrates into a temporary image and replaces the original after conversion and installation succeed. Upgrades refresh recognized stock tools and sources, preserve user replacements and deletions, and add the SDK and userland sources. On milestone-12, milestone-15, milestone-18, milestone-21, milestone-24, milestone-27, and milestone-30 disks with a sole, unmodified factory kernel, the launcher stages the new kernel for a trial boot. If your disk already has a custom kernel or a previous kernel slot, boot your updated kernel with `build-kernel`, `kernel-install /kbuild/solin.elf`, and `reboot` before using `release-install`.
+The launcher converts earlier disk formats offline, including the previous 64-entry filesystem. It migrates into a temporary image and replaces the original after conversion and installation succeed. Upgrades refresh recognized stock tools and sources, preserve user replacements and deletions, and add the SDK and userland sources. On milestone-12, milestone-15, milestone-18, milestone-21, milestone-24, milestone-27, milestone-30, and milestone-33 disks with a sole, unmodified factory kernel, the launcher stages the new kernel for a trial boot. If your disk already has a custom kernel or a previous kernel slot, boot your updated kernel with `build-kernel`, `kernel-install /kbuild/solin.elf`, and `reboot` before using `release-install`.
 
 ## How it boots
 
@@ -570,6 +616,10 @@ python3 tests/package_publisher.py
 python3 tests/services.py
 python3 tests/service_supervision.py
 python3 tests/service_trials.py
+python3 tests/service_state.py
+python3 tests/service_backup.py
+python3 tests/service_restore.py
+python3 tests/restore_recovery.py
 ```
 
 The two signing tests use OpenSSL 3 as an independent implementation. If the default `openssl` is LibreSSL, set `OPENSSL` to the OpenSSL 3 executable before running them.
@@ -580,7 +630,7 @@ The native toolchain tests compare two compiler generations, inspect the ELF obj
 
 The kernel build test edits the banner in Solin, compiles all units, boots a second VM with the resulting ELF, then stages a kernel that hangs before init. It verifies automatic rollback and reads a saved file afterward. With `--regressions`, it runs the earlier suites on fresh disks seeded with the guest-built kernel.
 
-The SDK and userland tests run the guest-built `ls`, check same-second edits and header dependencies, and exercise staged pipelines. The system release test cold-boots a guest-built kernel and shell, then tries a shell that exits before showing a prompt. It also interrupts the filesystem checkpoint that switches `/bin`, then checks the recovered commands and user files. To exercise a milestone-12, milestone-15, milestone-18, milestone-21, milestone-24, milestone-27, or milestone-30 disk upgrade, pass a Docker image built from that release to `python3 tests/system_upgrade.py IMAGE`.
+The SDK and userland tests run the guest-built `ls`, check same-second edits and header dependencies, and exercise staged pipelines. The system release test cold-boots a guest-built kernel and shell, then tries a shell that exits before showing a prompt. It also interrupts the filesystem checkpoint that switches `/bin`, then checks the recovered commands and user files. To exercise a milestone-12, milestone-15, milestone-18, milestone-21, milestone-24, milestone-27, milestone-30, or milestone-33 disk upgrade, pass a Docker image built from that release to `python3 tests/system_upgrade.py IMAGE`.
 
 The networking test connects two disposable VMs, sends Ethernet frames in both directions, rebuilds and boots both kernels inside Solin, and compiles the UDP tools in the guests. It checks full-size binary, odd-length, and empty datagrams, then verifies the packets and checksums from a capture of the private link.
 

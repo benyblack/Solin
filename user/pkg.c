@@ -1,6 +1,7 @@
 #include "pkg-bundle.h"
 #include "pkg-local.h"
 #include "pkg-repo.h"
+#include "pkg-restore.h"
 #include "service.h"
 #include <string.h>
 
@@ -29,6 +30,8 @@ int main(int argc, char **argv)
         return usage();
     if (argc == 4 && !strcmp(argv[1], "trust"))
         return pkg_signed_trust(argv[2], argv[3]);
+    if (argc == 4 && !strcmp(argv[1], "restore-service"))
+        return pkg_restore(argv[2], argv[3]);
     if (argc == 2 && !strcmp(argv[1], "update"))
         return pkg_signed_update();
     if (argc == 4 && !strcmp(argv[1], "build"))

@@ -253,37 +253,48 @@ static int pkg_repo_resolve(struct pkg_repo_install *install, struct pkg_repo_re
     return 0;
 }
 
+static const char *pkg_repo_load(struct pkg_repo_install *install, const char *index,
+                                 unsigned long size)
+{
+    install->records = user_alloc(PKG_INDEX_RECORDS * sizeof(*install->records));
+    if (!install->records)
+        return "pkg: Not enough memory to read the repository index.\n";
+    const char *error = pkg_parse_repo_index(index, size, install->records, &install->count);
+    if (error)
+        return error;
+    install->plans = user_alloc(SOLIN_PKG_BATCH_LIMIT * sizeof(*install->plans));
+    install->image = user_alloc(PKG_FILE_LIMIT + 1);
+    if (!install->plans || !install->image)
+        return "pkg: Not enough memory to resolve repository packages.\n";
+    return NULL;
+}
+
+static void pkg_repo_remove_plans(const struct pkg_repo_install *install)
+{
+    for (unsigned i = 0; i < install->plan_count; ++i) {
+        char path[PKG_REPO_STAGE_SIZE];
+        pkg_repo_package_path(path, install->stage, i);
+        file_remove(path);
+    }
+}
+
 static int pkg_install_from_index(const char *name, const char *url, unsigned prefix_size,
                                   const char *index, unsigned long size, const char *stage,
                                   struct pkg_trial *trial)
 {
-    struct pkg_repo_install install = {0};
-    install.url = url;
-    install.prefix_size = prefix_size;
-    install.stage = stage;
-    install.records = user_alloc(PKG_INDEX_RECORDS * sizeof(*install.records));
-    if (!install.records)
-        return pkg_repo_error("pkg: Not enough memory to read the repository index.\n");
-    const char *error = pkg_parse_repo_index(index, size, install.records, &install.count);
+    struct pkg_repo_install install = {.url = url, .prefix_size = prefix_size, .stage = stage};
+    const char *error = pkg_repo_load(&install, index, size);
     if (error)
         return pkg_repo_error(error);
     struct pkg_repo_record *record = pkg_repo_find(&install, name);
     if (!record)
         return pkg_repo_error("pkg: Package not found in repository.\n");
 
-    install.plans = user_alloc(SOLIN_PKG_BATCH_LIMIT * sizeof(*install.plans));
-    install.image = user_alloc(PKG_FILE_LIMIT + 1);
-    if (!install.plans || !install.image)
-        return pkg_repo_error("pkg: Not enough memory to resolve repository packages.\n");
     int result = pkg_repo_resolve(&install, record);
     if (!result)
         result = trial ? pkg_trial_activate(trial, install.plans, install.plan_count) :
                          pkg_install_plan(install.plans, install.plan_count);
-    for (unsigned i = 0; i < install.plan_count; ++i) {
-        char path[PKG_REPO_STAGE_SIZE];
-        pkg_repo_package_path(path, stage, i);
-        file_remove(path);
-    }
+    pkg_repo_remove_plans(&install);
     return result;
 }
 

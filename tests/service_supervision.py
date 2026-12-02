@@ -24,7 +24,7 @@ def running_pid(report):
 
 def check_http(server, peer):
     assert server("pkg build /user/greet-web.manifest /greet-web.spkg") == ""
-    assert "Installed greet-web 1.0." in server("pkg install /greet-web.spkg")
+    assert "Installed greet-web 1.1." in server("pkg install /greet-web.spkg")
     start = server("svc start greet-web")
     original = running_pid(start)
     assert original, start

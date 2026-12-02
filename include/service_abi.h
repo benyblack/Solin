@@ -15,6 +15,8 @@ enum solin_service_operation {
     SVC_LIST,
     SVC_QUIESCE,
     SVC_RELEASE,
+    SVC_RESTORE_QUIESCE,
+    SVC_BACKUP_QUIESCE,
 };
 
 enum solin_service_control {
@@ -28,6 +30,9 @@ enum solin_service_control {
     SOLIN_SERVICE_LOG_READ,
     SOLIN_SERVICE_LOG_CLEAR,
     SOLIN_SERVICE_OWNER_ALIVE,
+    SOLIN_SERVICE_SET_LEASE,
+    SOLIN_SERVICE_FREEZE_DATA,
+    SOLIN_SERVICE_LEASE_CONFIRMED,
 };
 
 enum solin_service_error {

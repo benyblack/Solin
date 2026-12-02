@@ -3,6 +3,7 @@
 
 #include "api.h"
 #include "package_paths.h"
+#include "socket-tools.h"
 #include <string.h>
 
 #define SVC_DEFINITION_DIR "/share/services"
@@ -13,6 +14,9 @@ struct svc_definition {
     unsigned argc;
     const char *argv[SOLIN_ARG_MAX];
     bool restart_on_failure;
+    const char *health_port;
+    const char *health_path;
+    const char *health_expected;
     char text[1024];
 };
 
@@ -92,18 +96,23 @@ static inline bool svc_parse_definition(struct svc_definition *definition, unsig
     for (unsigned i = 0; i < length; ++i) {
         unsigned char ch = text[i];
         if (ch == '\r' && (i + 1 == length || text[i + 1] == '\n'))
-            text[i] = ' ';
-        else if (ch != '\t' && ch != '\n' && (ch < ' ' || ch >= 127))
+            continue;
+        if (ch != '\t' && ch != '\n' && (ch < ' ' || ch >= 127))
             return false;
     }
     text[length] = '\0';
     definition->argc = 0;
     definition->restart_on_failure = false;
+    definition->health_port = NULL;
+    definition->health_path = NULL;
+    definition->health_expected = NULL;
     bool restart_seen = false;
     while (*text) {
         char *line = text;
         while (*text && *text != '\n')
             ++text;
+        if (text > line && text[-1] == '\r')
+            text[-1] = '\0';
         if (*text)
             *text++ = '\0';
 
@@ -127,6 +136,20 @@ static inline bool svc_parse_definition(struct svc_definition *definition, unsig
             if (!definition->restart_on_failure && strcmp(policy, "never"))
                 return false;
             restart_seen = true;
+        } else if (!strcmp(directive, "health") && !definition->health_port) {
+            const char *port = svc_word(&line);
+            const char *path = svc_word(&line);
+            uint16_t number;
+            if (!port || strlen(port) > 5 || !socket_parse_port(port, &number) || !path || path[0] != '/' ||
+                strlen(path) >= SOLIN_PATH_MAX)
+                return false;
+            for (const char *p = path; *p; ++p)
+                if (*p == '#')
+                    return false;
+            definition->health_port = port;
+            definition->health_path = path;
+            /* svc_word consumed the separator. Keep the remaining body literal. */
+            definition->health_expected = line;
         } else {
             return false;
         }
@@ -144,9 +167,9 @@ static inline long svc_read_definition(const char *name, struct svc_definition *
     long result = file_stat(path, &info, SOLIN_FILE_SELF);
     if (result != 1)
         return result < 0 ? result : SOLIN_FILE_MISSING;
-    if (info.kind != SOLIN_FILE_DATA)
+    if (info.kind != SOLIN_FILE_DATA || info.size >= sizeof(definition->text))
         return SOLIN_FILE_INVALID;
-    long length = file_read(path, definition->text, sizeof(definition->text) - 1);
+    long length = file_read(path, definition->text, sizeof(definition->text));
     if (length < 0)
         return length;
     return svc_parse_definition(definition, length) ? 0 : SOLIN_FILE_INVALID;

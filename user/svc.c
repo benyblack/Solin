@@ -1,3 +1,4 @@
+#include "svc-backup.h"
 #include "service.h"
 #include "service_runtime.h"
 #include "stream.h"
@@ -5,7 +6,8 @@
 static int usage(void)
 {
     write_string(2, "Usage: svc list | svc status [NAME]\n"
-                    "       svc enable|disable|start|stop|restart|log NAME\n");
+                    "       svc enable|disable|start|stop|restart|log NAME\n"
+                    "       svc backup|restore NAME FILE | svc verify FILE\n");
     return 1;
 }
 
@@ -75,6 +77,21 @@ static int change_boot_selection(const char *name, bool enable)
 
 int main(int argc, char **argv)
 {
+    if (argc == 3 && !strcmp(argv[1], "verify"))
+        return svc_verify(argv[2]);
+    if (argc == 4 && !strcmp(argv[1], "backup"))
+        return svc_backup(argv[2], argv[3]);
+    if (argc == 4 && !strcmp(argv[1], "restore")) {
+        const char *args[] = {"pkg", "restore-service", argv[2], argv[3]};
+        const struct solin_spawn_options options = {0, 1, 2, SOLIN_SPAWN_SAME_GROUP, 0};
+        long pid = process_spawn("/bin/pkg", 4, args, &options);
+        int status = 1;
+        if (pid <= 0 || process_wait(pid, &status, 0) != pid) {
+            write_string(2, "svc: Could not run the package manager for restore.\n");
+            return 1;
+        }
+        return status;
+    }
     if (argc == 2 && !strcmp(argv[1], "list"))
         return svc_request(SVC_LIST, NULL) < 0;
     if (argc == 2 && !strcmp(argv[1], "status"))

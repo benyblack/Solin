@@ -12,6 +12,7 @@ struct path { unsigned parent, slot; char name[NAME_SIZE]; bool directory_alias;
 struct file { char name[NAME_SIZE], text[LINE_SIZE]; };
 struct solin_pkg_info;
 struct solin_pkg_install;
+struct solin_restore_spec;
 
 bool store_load(void);
 const struct file *store_files(void);
@@ -42,11 +43,15 @@ int store_read_file_range(unsigned slot, void *buffer, unsigned offset, unsigned
 bool store_file_sha256(unsigned slot, unsigned char digest[32]);
 bool store_write_file(const struct path *path, const void *buffer, unsigned size,
                       bool executable, uint32_t now);
+/* Publish data atomically while existing readers retain the previous file. */
+bool store_publish_data(const struct path *path, const void *buffer, unsigned size, uint32_t now);
 /* Publish a regular file in one checkpoint and return its FNV-1a checksum. */
 bool store_copy_file(unsigned source, const struct path *destination, uint32_t now,
                      bool executable, uint32_t *checksum);
 
 /* Installed package files and their records share one checkpoint. */
+void store_freeze_service(const char *name);
+bool store_service_data_frozen(unsigned slot);
 bool store_package_protected(const struct path *path);
 unsigned store_package_directory(const char *name);
 long store_package_install(const struct solin_pkg_install *plans, const unsigned sources[],
@@ -54,6 +59,9 @@ long store_package_install(const struct solin_pkg_install *plans, const unsigned
 long store_package_trial_install(const struct solin_pkg_install *plans, const unsigned sources[],
                                  unsigned count, uint32_t now, struct solin_pkg_info *blocked,
                                  const char *executable);
+long store_package_restore(const struct solin_pkg_install *plans, const unsigned sources[],
+                           unsigned count, uint32_t now, struct solin_pkg_info *blocked,
+                           const struct solin_restore_spec *spec);
 long store_package_trial_finish(bool confirm);
 bool store_package_trial_pending(void);
 bool store_package_trial_hidden(unsigned slot);
@@ -62,6 +70,8 @@ bool store_package_trial_blocks_program(unsigned slot);
 bool store_package_uses_executable(const char *name, bool (*running)(unsigned));
 long store_package_remove(const char *name, struct solin_pkg_info *blocked);
 long store_package_list(struct solin_pkg_info *records, unsigned capacity);
+long store_package_service_closure(unsigned executable, struct solin_pkg_info *records,
+                                   unsigned capacity);
 
 /* A held regular file keeps its slot reserved after unlink. */
 bool store_stream_hold(unsigned slot);

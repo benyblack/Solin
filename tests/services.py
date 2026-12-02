@@ -58,7 +58,7 @@ def check_boot(volumes):
     configure_disks(volumes)
     with boot(volumes[0]) as server:
         assert server("pkg build /user/greet-web.manifest /greet-web.spkg") == ""
-        assert "Installed greet-web 1.0." in server("pkg install /greet-web.spkg")
+        assert "Installed greet-web 1.1." in server("pkg install /greet-web.spkg")
         assert "enabled" in server("svc enable greet-web")
         assert server("write /share/services/broken.svc invalid") == ""
         assert "Invalid service definition" in server("svc enable broken")

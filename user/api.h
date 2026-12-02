@@ -30,6 +30,9 @@ long file_rename(const char *from, const char *to);
 /* Rename if the target matches the expected file (up to SOLIN_FILE_COMPARE_LIMIT).
    A null expected pointer requires an absent target. */
 long file_rename_if(const char *from, const char *to, const void *expected, unsigned long size);
+/* Publish a data file atomically, rejecting destinations within the service data root. */
+long service_archive_write(const char *destination, const void *data, unsigned long size,
+                           const char *data_root);
 long file_check(void);
 long file_touch(const char *path);
 long system_uptime(void);
@@ -49,11 +52,16 @@ long package_remove(const struct solin_pkg_info *info);
 long package_install_batch(const struct solin_pkg_install *plans, unsigned long count,
                            struct solin_pkg_info *blocked);
 long package_remove_checked(const struct solin_pkg_info *info, struct solin_pkg_info *blocked);
+long package_restore_install(const struct solin_pkg_install *plans, unsigned long count,
+                             struct solin_pkg_info *blocked, const struct solin_restore_spec *spec);
 long package_trial_install(const struct solin_pkg_install *plans, unsigned long count,
                             struct solin_pkg_info *blocked, const char *executable);
 long package_trial_finish(unsigned confirm);
 /* Returns the number of records copied or a negative file error. */
 long package_list(struct solin_pkg_info *records, unsigned long capacity);
+/* Return the executable's owning package, followed by its exact dependency closure. */
+long package_service_closure(const char *executable, struct solin_pkg_info *records,
+                             unsigned long capacity);
 
 long netdev_get_stats(struct solin_netdev_stats *stats);
 long ether_hello_send(void);
@@ -81,6 +89,7 @@ long fd_write(int fd, const void *buffer, unsigned long size);
 long fd_close(int fd);
 long fd_pipe(int ends[2]);
 long fd_isatty(int fd);
+long fd_size(int fd);
 
 /* File calls return byte counts, or a negative solin_file_error. Reads return
    the entire file without a terminator. Writes take data (0) or an ELF (1). */

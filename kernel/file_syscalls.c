@@ -68,7 +68,8 @@ long file_mutation_error(void)
     return store_out_of_space() ? SOLIN_FILE_FULL : SOLIN_FILE_IO;
 }
 
-static long file_write_call(const struct path *path, uintptr_t buffer, size_t size, unsigned long flags)
+static long file_write_call(const struct path *path, uintptr_t buffer, size_t size, unsigned long flags,
+                            bool preserve_open)
 {
     if (store_directory(path->slot))
         return SOLIN_FILE_IS_DIRECTORY;
@@ -81,9 +82,35 @@ static long file_write_call(const struct path *path, uintptr_t buffer, size_t si
     }
     if (path->slot == NO_SLOT && store_full())
         return SOLIN_FILE_FULL;
-    if (!store_write_file(path, size ? (const void *)buffer : "", size, flags == 1, wall_seconds()))
+    const void *data = size ? (const void *)buffer : "";
+    uint32_t now = wall_seconds();
+    bool published = preserve_open ? store_publish_data(path, data, size, now)
+                                   : store_write_file(path, data, size, flags == 1, now);
+    if (!published)
         return file_mutation_error();
     return size;
+}
+
+static long service_archive_write_call(const struct path *destination, uintptr_t buffer,
+                                       size_t size, uintptr_t root_path)
+{
+    struct path root;
+    long result = user_path(root_path, false, &root);
+    if (result != SOLIN_FILE_PARENT_MISSING) {
+        if (result < 0)
+            return result;
+        if (root.parent == destination->parent && !strcmp(root.name, destination->name))
+            return SOLIN_FILE_ROOT;
+        unsigned slot = destination->parent;
+        while (slot < FILE_COUNT) {
+            if (slot == root.slot)
+                return SOLIN_FILE_ROOT;
+            slot = store_parent(slot);
+        }
+    }
+    if (kernel_boot_protected(destination) || store_package_protected(destination))
+        return SOLIN_FILE_BUSY;
+    return file_write_call(destination, buffer, size, 0, true);
 }
 
 static long dir_entry_call(unsigned directory, unsigned index, uintptr_t buffer, unsigned capacity)
@@ -289,7 +316,7 @@ static long package_check_plan(const struct solin_pkg_install *plan, uint8_t scr
 }
 
 static long package_activate(unsigned count, uintptr_t output, uint8_t scratch[PROGRAM_MAX],
-                             const char *executable)
+                             const char *executable, const struct solin_restore_spec *restore)
 {
     unsigned sources[SOLIN_PKG_BATCH_LIMIT];
     struct solin_pkg_info blocked = {0};
@@ -311,8 +338,11 @@ static long package_activate(unsigned count, uintptr_t output, uint8_t scratch[P
     }
     long result;
     if (executable) {
-        result = store_package_trial_install(package_plans, sources, count, wall_seconds(), &blocked,
-                                             executable);
+        if (restore)
+            result = store_package_restore(package_plans, sources, count, wall_seconds(), &blocked, restore);
+        else
+            result = store_package_trial_install(package_plans, sources, count, wall_seconds(), &blocked,
+                                                 executable);
         if (result == 0)
             package_trial_owner = process_current_pid();
     } else {
@@ -324,7 +354,7 @@ static long package_activate(unsigned count, uintptr_t output, uint8_t scratch[P
 }
 
 static long package_batch(uintptr_t address, unsigned long count, uintptr_t blocked,
-                          uint8_t scratch[PROGRAM_MAX], uintptr_t trial_path)
+                          uint8_t scratch[PROGRAM_MAX], uintptr_t trial_path, const struct solin_restore_spec *restore)
 {
     if (!count || count > SOLIN_PKG_BATCH_LIMIT ||
         !user_range(address, count * sizeof(*package_plans), false) ||
@@ -343,7 +373,42 @@ static long package_batch(uintptr_t address, unsigned long count, uintptr_t bloc
             return SOLIN_FILE_INVALID;
     }
     memcpy(package_plans, (const void *)address, count * sizeof(*package_plans));
-    return package_activate(count, blocked, scratch, trial_path ? executable : NULL);
+    const char *program = restore ? restore->executable : trial_path ? executable : NULL;
+    return package_activate(count, blocked, scratch, program, restore);
+}
+
+static long package_restore(uintptr_t address, unsigned long count, uintptr_t blocked,
+                            uintptr_t argument, uint8_t scratch[PROGRAM_MAX])
+{
+    struct solin_restore_spec spec;
+    if (!user_range(argument, sizeof(spec), false))
+        return SOLIN_FILE_INVALID;
+    memcpy(&spec, (const void *)argument, sizeof(spec));
+    if (spec.service[sizeof(spec.service) - 1] || !service_package_access(spec.service) ||
+        spec.executable[sizeof(spec.executable) - 1] || !solin_pkg_path_valid(spec.executable, true) ||
+        spec.stage[sizeof(spec.stage) - 1] || !strcmp(spec.service, "pkg"))
+        return SOLIN_FILE_INVALID;
+    /* The supervisor validated the service name before it granted this lease. */
+    static const char prefix[] = "/var/lib/.restore-";
+    for (unsigned i = 0; i < sizeof(prefix) - 1; ++i)
+        if (spec.stage[i] != prefix[i])
+            return SOLIN_FILE_INVALID;
+    const char *suffix = spec.stage + sizeof(prefix) - 1;
+    if (!*suffix)
+        return SOLIN_FILE_INVALID;
+    for (; *suffix; ++suffix)
+        if (!((*suffix >= '0' && *suffix <= '9') || (*suffix >= 'a' && *suffix <= 'z') ||
+              (*suffix >= 'A' && *suffix <= 'Z')))
+            return SOLIN_FILE_INVALID;
+    struct path stage, data;
+    char data_path[SOLIN_PATH_MAX] = "/var/lib/";
+    memcpy(data_path + sizeof("/var/lib/") - 1, spec.service, strlen(spec.service) + 1);
+    if (store_lookup(spec.stage, false, &stage) || stage.slot == NO_SLOT ||
+        store_lookup(data_path, false, &data) || !store_directory(stage.slot))
+        return SOLIN_FILE_INVALID;
+    if (process_uses_directory_tree(stage.slot) || process_uses_directory_tree(data.slot))
+        return SOLIN_FILE_BUSY;
+    return package_batch(address, count, blocked, scratch, 0, &spec);
 }
 
 static long package_trial_finish(unsigned long confirm)
@@ -356,8 +421,10 @@ static long package_trial_finish(unsigned long confirm)
     if (process_current_pid() != package_trial_owner && !orphaned)
         return SOLIN_FILE_BUSY;
     long result = store_package_trial_finish(confirm);
-    if (result == 0)
+    if (result == 0) {
+        service_trial_finished(confirm != 0);
         package_trial_owner = 0;
+    }
     return result;
 }
 
@@ -395,7 +462,7 @@ static long package_mutation(unsigned long call, uintptr_t address, uintptr_t pa
     file->kind = SOLIN_FILE_EXECUTABLE;
     file->data = (const void *)payload;
     file->size = size;
-    return package_activate(1, 0, scratch, NULL);
+    return package_activate(1, 0, scratch, NULL, NULL);
 }
 
 long file_syscall(unsigned long call, uintptr_t a0, uintptr_t a1, uintptr_t a2, uintptr_t a3,
@@ -408,27 +475,46 @@ long file_syscall(unsigned long call, uintptr_t a0, uintptr_t a1, uintptr_t a2, 
             return SOLIN_FILE_INVALID;
         return store_package_list((struct solin_pkg_info *)a0, a1);
     }
+    if (call == SOLIN_SYS_PKG_SERVICE_CLOSURE) {
+        if (!a2 || a2 > SOLIN_PKG_CLOSURE_LIMIT ||
+            !user_range(a1, a2 * sizeof(struct solin_pkg_info), true))
+            return SOLIN_FILE_INVALID;
+        struct path executable;
+        long result = user_path(a0, false, &executable);
+        if (result < 0)
+            return result;
+        return store_package_service_closure(executable.slot, (struct solin_pkg_info *)a1, a2);
+    }
+    if (call == SOLIN_SYS_PKG_RESTORE_INSTALL)
+        return package_restore(a0, a1, a2, a3, scratch);
     if (call == SOLIN_SYS_PKG_INSTALL_BATCH || call == SOLIN_SYS_PKG_TRIAL_INSTALL) {
+        if (!service_package_access(NULL))
+            return SOLIN_FILE_BUSY;
         bool trial = call == SOLIN_SYS_PKG_TRIAL_INSTALL;
         if (trial && !a3)
             return SOLIN_FILE_INVALID;
-        return package_batch(a0, a1, a2, scratch, trial ? a3 : 0);
+        return package_batch(a0, a1, a2, scratch, trial ? a3 : 0, NULL);
     }
     if (call == SOLIN_SYS_PKG_TRIAL_FINISH)
         return package_trial_finish(a0);
     if (call == SOLIN_SYS_PKG_INSTALL || call == SOLIN_SYS_PKG_REMOVE ||
-        call == SOLIN_SYS_PKG_REMOVE_CHECKED)
+        call == SOLIN_SYS_PKG_REMOVE_CHECKED) {
+        if (!service_package_access(NULL))
+            return SOLIN_FILE_BUSY;
         return package_mutation(call, a0, a1, a2, scratch);
+    }
     struct path path;
     long result = user_path(a0, call == SOLIN_SYS_MKDIR, &path);
     if (result < 0)
         return result;
+    if (call == SOLIN_SYS_SERVICE_ARCHIVE_WRITE)
+        return service_archive_write_call(&path, a1, a2, a3);
     if ((call == SOLIN_SYS_FILE_WRITE || call == SOLIN_SYS_MKDIR || call == SOLIN_SYS_TOUCH ||
          call == SOLIN_SYS_REMOVE || call == SOLIN_SYS_RENAME || call == SOLIN_SYS_RENAME_IF) &&
         (kernel_boot_protected(&path) || store_package_protected(&path)))
         return SOLIN_FILE_BUSY;
     if (call == SOLIN_SYS_FILE_WRITE)
-        return file_write_call(&path, a1, a2, a3);
+        return file_write_call(&path, a1, a2, a3, false);
     if (call == SOLIN_SYS_MKDIR || (call == SOLIN_SYS_TOUCH && path.slot == NO_SLOT)) {
         if (path.slot != NO_SLOT)
             return SOLIN_FILE_EXISTS;

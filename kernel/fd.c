@@ -329,6 +329,8 @@ long fd_write(struct fd_table *table, int fd, const void *buffer, size_t count)
         return SOLIN_FILE_FULL;
     if (count > FILE_MAX - offset)
         count = FILE_MAX - offset;
+    if (store_service_data_frozen(slot))
+        return SOLIN_FILE_BUSY;
     if (!store_stream_write(slot, buffer, offset, count, wall_seconds()))
         return file_mutation_error();
     description->file.offset = offset + count;
@@ -386,6 +388,12 @@ long fd_syscall(struct fd_table *table, unsigned long call, uintptr_t a0, uintpt
         return SOLIN_FILE_INVALID;
     case SOLIN_SYS_FD_CLOSE:
         return fd_close(table, a0);
+    case SOLIN_SYS_FD_SIZE: {
+        const struct fd_description *description = lookup(table, a0);
+        if (!description || description->kind != REGULAR)
+            return SOLIN_FD_BAD_FD;
+        return store_stream_size(description->file.slot);
+    }
     case SOLIN_SYS_FD_ISATTY: {
         struct fd_description *description = lookup(table, a0);
         return description ? is_console(description) : SOLIN_FD_BAD_FD;

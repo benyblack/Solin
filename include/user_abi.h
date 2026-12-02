@@ -28,6 +28,9 @@
 #define SOLIN_SYS_RENAME_IF 55
 #define SOLIN_SYS_PKG_TRIAL_INSTALL 66
 #define SOLIN_SYS_PKG_TRIAL_FINISH 67
+#define SOLIN_SYS_PKG_RESTORE_INSTALL 76
+#define SOLIN_SYS_PKG_SERVICE_CLOSURE 77
+#define SOLIN_SYS_SERVICE_ARCHIVE_WRITE 78
 
 #define SOLIN_ARG_MAX 16
 #define SOLIN_PATH_MAX 192
@@ -53,6 +56,7 @@ struct solin_file_info {
 
 #define SOLIN_PKG_VERSION_SIZE 32
 #define SOLIN_PKG_LIST_LIMIT 1024
+#define SOLIN_PKG_CLOSURE_LIMIT 64
 #define SOLIN_PKG_BATCH_LIMIT 8
 #define SOLIN_PKG_FILE_LIMIT 8
 #define SOLIN_PKG_DEP_LIMIT 8
@@ -61,6 +65,12 @@ struct solin_file_info {
 struct solin_pkg_info {
     char name[SOLIN_NAME_MAX];
     char version[SOLIN_PKG_VERSION_SIZE];
+};
+
+struct solin_restore_spec {
+    char service[SOLIN_SERVICE_NAME_SIZE];
+    char stage[SOLIN_PATH_MAX];
+    char executable[SOLIN_PATH_MAX];
 };
 
 struct solin_pkg_file {

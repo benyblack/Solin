@@ -333,7 +333,10 @@ static void request_service(unsigned long caller, struct solin_service_request *
     struct service *service = find_service(name);
     struct svc_definition definition;
     long parsed = svc_read_definition(name, &definition);
-    if (!service && definition_missing(parsed)) {
+    bool restoring = request->operation == SVC_RESTORE_QUIESCE;
+    bool backup = request->operation == SVC_BACKUP_QUIESCE;
+    bool quiesce = restoring || backup || request->operation == SVC_QUIESCE;
+    if (!service && definition_missing(parsed) && !restoring) {
         error(result, name, parsed, "service definition missing.");
         return;
     }
@@ -356,7 +359,7 @@ static void request_service(unsigned long caller, struct solin_service_request *
         return;
     }
 
-    if (lease.owner && (service == lease.service || request->operation == SVC_QUIESCE) &&
+    if (lease.owner && (service == lease.service || quiesce) &&
         (caller != lease.owner || service != lease.service)) {
         error(result, name, SOLIN_FILE_BUSY, "has an active package trial.");
         return;
@@ -366,6 +369,7 @@ static void request_service(unsigned long caller, struct solin_service_request *
             error(result, name, SOLIN_FILE_INVALID, "has no package trial for this caller.");
             return;
         }
+        control(SOLIN_SERVICE_SET_LEASE, 0, 0, 0);
         lease.owner = 0;
         lease.service = NULL;
         return;
@@ -377,11 +381,11 @@ static void request_service(unsigned long caller, struct solin_service_request *
         return;
     }
     if (request->operation != SVC_START && request->operation != SVC_RESTART &&
-        request->operation != SVC_QUIESCE) {
+        !quiesce) {
         error(result, name, SOLIN_FILE_INVALID, "unknown operation.");
         return;
     }
-    if (parsed < 0 && !(request->operation == SVC_QUIESCE && lease.owner == caller) &&
+    if (parsed < 0 && !restoring && !(quiesce && lease.owner == caller) &&
         !(request->operation == SVC_START && service && service->state == RUNNING)) {
         error(result, name, parsed, "service definition unavailable or invalid.");
         return;
@@ -392,17 +396,25 @@ static void request_service(unsigned long caller, struct solin_service_request *
         error(result, name, SOLIN_FILE_FULL, "supervisor service table full.");
         return;
     }
-    if (request->operation == SVC_QUIESCE) {
+    if (quiesce) {
         details(result, service, &definition, parsed);
         if (!lease.owner) {
+            if (control(SOLIN_SERVICE_SET_LEASE, caller, (unsigned long)request->name, 0) < 0) {
+                error(result, name, SOLIN_FILE_BUSY, "could not acquire the service lease.");
+                return;
+            }
             lease.owner = caller;
             lease.service = service;
             lease.was_active = result->active;
         }
         result->active = lease.was_active;
         stop(service);
+        if (backup)
+            control(SOLIN_SERVICE_FREEZE_DATA, 1, 0, 0);
         return;
     }
+    if (service == lease.service && caller == lease.owner)
+        control(SOLIN_SERVICE_FREEZE_DATA, 0, 0, 0);
     if (request->operation == SVC_RESTART || service->state != RUNNING) {
         stop(service);
         result->status = launch(service, &definition);
@@ -418,6 +430,13 @@ static void recover_abandoned_trial(void)
     if (!lease.owner || control(SOLIN_SERVICE_OWNER_ALIVE, lease.owner, 0, 0) == 1)
         return;
     struct service *service = lease.service;
+    if (control(SOLIN_SERVICE_LEASE_CONFIRMED, 0, 0, 0) == 1) {
+        control(SOLIN_SERVICE_SET_LEASE, 0, 0, 0);
+        lease.owner = 0;
+        lease.service = NULL;
+        return;
+    }
+    control(SOLIN_SERVICE_FREEZE_DATA, 0, 0, 0);
     stop(service);
     long result = package_trial_finish(false);
     if (result < 0 && result != SOLIN_FILE_MISSING) {
@@ -428,6 +447,7 @@ static void recover_abandoned_trial(void)
         if (lease.was_active)
             launch_configured(service);
     }
+    control(SOLIN_SERVICE_SET_LEASE, 0, 0, 0);
     lease.owner = 0;
     lease.service = NULL;
 }
