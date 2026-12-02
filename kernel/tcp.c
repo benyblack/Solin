@@ -418,6 +418,7 @@ long tcp_connect(struct tcp_socket *socket, const struct solin_sockaddr_in *peer
             closed_connection(&socket->local, &socket->remote))
             return SOLIN_NET_ADDRESS_IN_USE;
         socket->state = TCP_SYN_SENT;
+        socket->error = 0;
         socket->connecting = true;
         start_send_sequence(socket);
         uint64_t now = timer_ticks();
@@ -505,7 +506,7 @@ void tcp_close(struct tcp_socket *socket)
     poll_socket(socket, now);
 }
 
-long tcp_read(struct tcp_socket *socket, void *buffer, size_t count)
+long tcp_read(struct tcp_socket *socket, void *buffer, size_t count, bool peek)
 {
     if (socket->receive_count) {
         if (count > socket->receive_count)
@@ -517,13 +518,15 @@ long tcp_read(struct tcp_socket *socket, void *buffer, size_t count)
         memcpy(buffer, socket->receive_buffer + head, first);
         if (count > first)
             memcpy((uint8_t *)buffer + first, socket->receive_buffer, count - first);
+        if (peek)
+            return count;
         socket->receive_head = (head + count) % RECEIVE_BYTES;
         socket->receive_count -= count;
         if (socket->state == TCP_CONNECTED && !socket->receive_fin)
             send_ack(socket);
         return count;
     }
-    if (socket->state == TCP_FAILED)
+    if (socket->state == TCP_FAILED && socket->error)
         return socket->error;
     if (socket->state != TCP_CONNECTED)
         return SOLIN_NET_NOT_CONNECTED;
@@ -532,7 +535,7 @@ long tcp_read(struct tcp_socket *socket, void *buffer, size_t count)
 
 long tcp_write(struct tcp_socket *socket, const void *buffer, size_t count)
 {
-    if (socket->state == TCP_FAILED)
+    if (socket->state == TCP_FAILED && socket->error)
         return socket->error;
     if (socket->state != TCP_CONNECTED)
         return SOLIN_NET_NOT_CONNECTED;
@@ -564,6 +567,49 @@ bool tcp_ready(const struct tcp_socket *socket, bool writing)
     if (writing)
         return !transmit_waiting(socket) && socket->peer_window;
     return socket->receive_count || socket->receive_fin;
+}
+
+unsigned tcp_events(const struct tcp_socket *socket)
+{
+    switch (socket->state) {
+    case TCP_SYN_SENT:
+        return 0;
+    case TCP_LISTEN:
+        return tcp_accept_ready(socket) ? TCP_EVENT_READ : 0;
+    case TCP_FAILED:
+        return TCP_EVENT_READ | TCP_EVENT_WRITE | TCP_EVENT_HANGUP |
+               (socket->error ? TCP_EVENT_ERROR : 0);
+    case TCP_CONNECTED:
+        return (tcp_ready(socket, false) ? TCP_EVENT_READ : 0) |
+               (tcp_ready(socket, true) ? TCP_EVENT_WRITE : 0) |
+               (socket->receive_fin ? TCP_EVENT_PEER_FIN : 0);
+    default:
+        return TCP_EVENT_WRITE | TCP_EVENT_HANGUP;
+    }
+}
+
+long tcp_take_error(struct tcp_socket *socket)
+{
+    long error = socket->state == TCP_FAILED ? socket->error : 0;
+    socket->error = 0;
+    if (socket->state == TCP_FAILED && socket->connecting) {
+        socket->connecting = false;
+        socket->state = TCP_IDLE;
+    }
+    if (socket->state == TCP_CONNECTED)
+        socket->connecting = false;
+    return error;
+}
+
+long tcp_address(const struct tcp_socket *socket, bool peer, struct solin_sockaddr_in *address)
+{
+    if (peer && socket->state != TCP_CONNECTED)
+        return SOLIN_NET_NOT_CONNECTED;
+    struct tcp_endpoint endpoint = peer ? socket->remote : socket->local;
+    if (!peer && !endpoint.address)
+        endpoint.address = socket->bound_address;
+    *address = (struct solin_sockaddr_in){SOLIN_AF_INET, endpoint.port, endpoint.address};
+    return 0;
 }
 
 static unsigned peer_mss(const struct tcp_segment *segment)

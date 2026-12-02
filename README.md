@@ -311,7 +311,7 @@ solin# busybox sh -c '/bin/busybox cat /message | /bin/busybox wc -c'
 
 `busybox ls -1 --color=never /lib` lists the installed loader and library. Both the replacement and the executables survive a cold boot.
 
-**Compatibility limits.** The VM defaults to 128 MiB of RAM. The process pool and image staging area require a VM configured with at least 100 MiB. Each Linux process has an 8 MiB address window. The kernel supports fixed-address executables at the GNU and LLD layouts, position-independent executables with an interpreter, private file and anonymous mappings, a 512 KiB guarded Linux stack, single-thread TLS, and ARM64 floating-point and vector registers. It translates file descriptors, directory reads, pipes, fork-style `clone`, `execve`, `wait4`, and the one-argument child-exit signal handler used by BusyBox's noninteractive shell. SolinFS path and file limits still apply. Unknown Linux system calls return `-ENOSYS`. Threads, shared mappings, general signal handling, Linux sockets, and Linux device files remain outside this subset. Glibc programs and the full BusyBox applet collection are unverified.
+**Compatibility limits.** The default VM has 384 MiB of RAM and gives each Linux process a 32 MiB address window. Smaller builds use an 8 MiB window and need at least 114 MiB of RAM. Use the default build for the distribution applications below. The kernel supports fixed-address executables at the GNU and LLD layouts, position-independent executables with an interpreter, private file and anonymous mappings, a 512 KiB guarded Linux stack, single-thread TLS, and ARM64 floating-point and vector registers. It translates file descriptors, directory reads, pipes, fork-style `clone`, `execve`, `wait4`, and the one-argument child-exit signal handler used by BusyBox's noninteractive shell. SolinFS path and file limits still apply. Unknown Linux system calls return `-ENOSYS`. Threads, shared mappings, general signal handling, IPv6 sockets, and general Linux device support remain outside this subset. Glibc programs and the full BusyBox applet collection are unverified.
 
 ### Run interactive htop
 
@@ -327,6 +327,44 @@ At the Solin prompt, type `htop`. The process table and CPU meters refresh autom
 Linux programs see a read-only `/proc` view generated from Solin's scheduler and page tables. It exposes CPU time, uptime, load averages, memory, and per-process records such as `stat`, `statm`, and `cmdline`. On a disk with BusyBox installed, `busybox cat /proc/uptime` reads this view directly. Native Solin commands continue to access the disk filesystem and use `ps` for process information.
 
 The interactive test checks the executable against the distribution's SHA-256, watches a native process appear and disappear without keyboard input, checks which PID each arrow selects, and runs a shell command after quitting. It repeats the checks after booting a kernel and userland built inside Solin.
+
+### Run GNU tar, SQLite and curl
+
+With the VM stopped, run `make install-linux-apps` and then `make run`. The installer copies the unchanged ARM64 Alpine packages for GNU tar 1.35, SQLite 3.49.2 and curl 8.14.1, together with their shared libraries. Solin supplies the kernel, filesystem and shell. To install one program, use `make install-tar`, `make install-sqlite3` or `make install-curl`.
+
+To try the archive example on a fresh disk, prepare and import the same archive the acceptance test uses before starting the VM:
+
+```sh
+docker build --platform linux/arm64 -f tests/linux_tar.Dockerfile --output type=local,dest=./build/tar-fixtures tests
+make install-file NAME=/tools.tar FILE=./build/tar-fixtures/tools.tar
+make run
+```
+
+At the Solin prompt:
+
+```text
+solin# tar -xpf /tools.tar
+solin# run tools/greet
+Hello from the extracted tool.
+solin# sqlite3 /demo.db "CREATE TABLE messages(body TEXT); INSERT INTO messages VALUES('Hello from SQLite');"
+solin# sqlite3 /demo.db "SELECT body FROM messages;"
+Hello from SQLite
+```
+
+The archive contains a relative symlink to an executable in a nested directory. SolinFS persists symlinks, Unix modes, numeric owners and groups, and modification times with nanosecond precision. SQLite uses positioned file I/O, process-owned byte-range locks and disk flushes. The tests cover rollback journals, concurrent access and recovery after a VM loses power during a write transaction. SQLite WAL mode is outside the tested configuration.
+
+On the test LAN, a second Solin VM serves a file over HTTP. The following command uses the DNS server configured in the client VM:
+
+```text
+solin# curl -q -4 --http1.1 -o /download http://files.solin.test:8080/payload
+```
+
+The acceptance suite creates that LAN and both guests. It verifies the downloaded bytes by hostname and IPv4 address, connection refusal and timeout. HTTPS and public internet access are unverified. To run all three application checks on the factory release and again after Solin rebuilds and boots its own kernel and userland:
+
+```sh
+make build
+python3 tests/linux_apps.py
+```
 
 ## Background jobs
 
@@ -643,7 +681,7 @@ Installation validates the kernel, `init`, the shell, and 20 utility executables
 
 ## Filesystem
 
-The first 128 MiB of the sparse VirtIO disk hold the Solin filesystem, including the installed kernels in `/boot/kernel-a.elf` and `/boot/kernel-b.elf`. Two 512-byte boot records after the filesystem track the selected kernel and trial status. It allocates 4 KiB blocks for directory metadata, file indexes, and file contents as they are needed. Directory pages grow in groups of 16 entries, up to 2,048 named entries in this implementation. Regular files can reach 2 MiB. Native executables are limited to 512 KiB. Supported Linux images can use the full 2 MiB file limit. Larger Linux executables use regular file extents, which keeps the disk readable by earlier kernels. Each path component can be up to 31 characters. The shell accepts lines up to 2,047 bytes, and a single path argument to a syscall is limited to 191 bytes.
+The first 128 MiB of the sparse VirtIO disk hold the Solin filesystem, including the installed kernels in `/boot/kernel-a.elf` and `/boot/kernel-b.elf`. Two 512-byte boot records after the filesystem track the selected kernel and trial status. It allocates 4 KiB blocks for directory metadata, file indexes, and file contents as they are needed. Directory pages grow in groups of 16 entries, up to 2,048 named entries in this implementation. Regular files can reach 8 MiB. Files through 2 MiB retain their original block-map format. Larger files use a second level of checksummed block maps, which lets the loader map large shared libraries. The 512 KiB native executable limit still applies. Before upgrading an existing disk to release 15, the launcher saves its original image as `/data/solin-before-v15.img` in the same Docker volume. Use this snapshot to return to the earlier filesystem format. Each path component can be up to 31 characters. The shell accepts lines up to 2,047 bytes, and a single path argument to a syscall is limited to 191 bytes.
 
 To save a replacement atomically, write it to a temporary path and then use `mv` to replace the destination. After a power loss, the destination contains the complete old file or the complete new file. Open descriptors for a replaced file continue to access the original contents.
 

@@ -2,6 +2,7 @@
 #include "fd_abi.h"
 #include "file_syscalls.h"
 #include "kernel_boot.h"
+#include "linux_abi.h"
 #include "linux_terminal.h"
 #include "procfs.h"
 #include "solin.h"
@@ -34,7 +35,12 @@ struct fd_description {
     enum fd_kind kind;
     unsigned refs, flags;
     union {
-        struct { uint64_t offset; unsigned slot; uint32_t modified; bool executable; } file;
+        struct {
+            uint64_t offset;
+            unsigned slot;
+            struct store_metadata metadata;
+            bool executable;
+        } file;
         struct { uint64_t offset; procfs_node node; } proc;
         struct pipe *pipe;
         struct udp_socket *udp;
@@ -48,6 +54,27 @@ static struct pipe pipes[PIPE_COUNT];
 static struct service_log service_logs[SOLIN_SERVICE_MAX];
 static struct fd_description console_in = {.kind = CONSOLE_IN};
 static struct fd_description console_out = {.kind = CONSOLE_OUT, .flags = SOLIN_FD_WRONLY};
+
+enum { RECORD_LOCK_COUNT = DESCRIPTION_COUNT };
+struct record_lock {
+    const struct fd_table *owner;
+    uint64_t start, end, pid; /* Half-open interval. Unlimited length ends after INT64_MAX. */
+    unsigned slot;
+    enum fd_lock_type type;
+};
+static struct record_lock record_locks[RECORD_LOCK_COUNT], updated_locks[RECORD_LOCK_COUNT];
+static unsigned record_lock_count;
+static const uint64_t lock_limit = (UINT64_MAX >> 1) + 1;
+
+static void release_record_locks(const struct fd_table *owner, unsigned slot)
+{
+    for (unsigned i = 0; i < record_lock_count;) {
+        if (record_locks[i].owner == owner && record_locks[i].slot == slot)
+            record_locks[i] = record_locks[--record_lock_count];
+        else
+            ++i;
+    }
+}
 
 static struct fd_description *lookup(const struct fd_table *table, int fd)
 {
@@ -113,6 +140,9 @@ long fd_close(struct fd_table *table, int fd)
     struct fd_description *description = lookup(table, fd);
     if (!description)
         return SOLIN_FD_BAD_FD;
+    /* POSIX locks belong to the process and close releases even locks placed via another fd. */
+    if (description->kind == REGULAR)
+        release_record_locks(table, description->file.slot);
     table->entries[fd] = NULL;
     table->close_on_exec[fd] = false;
     if (is_console(description) || --description->refs)
@@ -143,7 +173,8 @@ void fd_close_all(struct fd_table *table)
             fd_close(table, i);
 }
 
-long fd_open_file(struct fd_table *table, const struct path *path, unsigned flags)
+long fd_open_file_mode(struct fd_table *table, const struct path *path, unsigned flags,
+                       unsigned mode)
 {
     if (store_directory(path->slot))
         return SOLIN_FILE_IS_DIRECTORY;
@@ -159,7 +190,8 @@ long fd_open_file(struct fd_table *table, const struct path *path, unsigned flag
 
     unsigned slot = path->slot;
     if (slot == NO_SLOT || (flags & SOLIN_FD_TRUNC)) {
-        if (!store_write_file(path, "", 0, false, wall_seconds()))
+        if (!(mode == STORE_DEFAULT_MODE ? store_write_file(path, "", 0, false, wall_seconds()) :
+              store_open_file(path, mode, wall_seconds())))
             return file_mutation_error();
         if (slot == NO_SLOT) {
             struct path created;
@@ -171,9 +203,14 @@ long fd_open_file(struct fd_table *table, const struct path *path, unsigned flag
     if (!store_stream_hold(slot))
         return SOLIN_FILE_IO;
     *description = (struct fd_description){.kind = REGULAR, .refs = 1, .flags = flags,
-        .file = {.slot = slot, .modified = store_modified(slot), .executable = store_executable(slot)}};
+        .file = {.slot = slot, .metadata = store_metadata(slot), .executable = store_executable(slot)}};
     table->entries[fd] = description;
     return fd;
+}
+
+long fd_open_file(struct fd_table *table, const struct path *path, unsigned flags)
+{
+    return fd_open_file_mode(table, path, flags, STORE_DEFAULT_MODE);
 }
 
 long fd_open_directory(struct fd_table *table, unsigned slot, unsigned flags)
@@ -185,7 +222,7 @@ long fd_open_directory(struct fd_table *table, unsigned slot, unsigned flags)
     if (!store_directory_hold(slot))
         return SOLIN_FILE_NOT_DIRECTORY;
     *description = (struct fd_description){.kind = DIRECTORY, .refs = 1, .flags = flags,
-        .file = {.slot = slot, .modified = store_modified(slot)}};
+        .file = {.slot = slot, .metadata = store_metadata(slot)}};
     table->entries[fd] = description;
     return fd;
 }
@@ -260,8 +297,16 @@ long fd_get_info(const struct fd_table *table, int fd, struct fd_info *info)
     }
     if (info->type == FD_FILE || info->type == FD_DIRECTORY) {
         info->slot = description->file.slot;
-        info->modified = info->slot < FILE_COUNT && !store_files()[info->slot].name[0]
-            ? description->file.modified : store_modified(info->slot);
+        bool unlinked = info->slot < FILE_COUNT && !store_files()[info->slot].name[0];
+        struct store_metadata metadata = unlinked ? description->file.metadata :
+            store_metadata(info->slot);
+        info->modified = metadata.modified;
+        info->nanoseconds = metadata.nanoseconds;
+        info->uid = metadata.uid;
+        info->gid = metadata.gid;
+        info->mode = metadata.mode;
+        if (!unlinked && info->type == FD_FILE)
+            info->executable = store_executable(info->slot);
     }
     return 0;
 }
@@ -282,10 +327,118 @@ long fd_set_flags(struct fd_table *table, int fd, unsigned flags)
     return 0;
 }
 
+static bool append_record_lock(unsigned *count, struct record_lock lock)
+{
+    if (*count == RECORD_LOCK_COUNT)
+        return false;
+    updated_locks[(*count)++] = lock;
+    return true;
+}
+
+static long replace_record_locks(struct record_lock wanted)
+{
+    /* Same-type ranges can be coalesced without increasing the lock count. */
+    if (wanted.type != FD_LOCK_UNLOCK) {
+        for (unsigned i = 0; i < record_lock_count; ++i) {
+            const struct record_lock *lock = &record_locks[i];
+            if (lock->owner != wanted.owner || lock->slot != wanted.slot ||
+                lock->type != wanted.type || lock->end < wanted.start || lock->start > wanted.end)
+                continue;
+            if (lock->start < wanted.start)
+                wanted.start = lock->start;
+            if (lock->end > wanted.end)
+                wanted.end = lock->end;
+        }
+    }
+    unsigned count = 0;
+    for (unsigned i = 0; i < record_lock_count; ++i) {
+        struct record_lock lock = record_locks[i];
+        if (lock.owner != wanted.owner || lock.slot != wanted.slot ||
+            lock.end <= wanted.start || lock.start >= wanted.end) {
+            if (!append_record_lock(&count, lock))
+                return FD_LOCK_FULL;
+            continue;
+        }
+        if (lock.start < wanted.start) {
+            struct record_lock left = lock;
+            left.end = wanted.start;
+            if (!append_record_lock(&count, left))
+                return FD_LOCK_FULL;
+        }
+        if (lock.end > wanted.end) {
+            lock.start = wanted.end;
+            if (!append_record_lock(&count, lock))
+                return FD_LOCK_FULL;
+        }
+    }
+    if (wanted.type != FD_LOCK_UNLOCK && !append_record_lock(&count, wanted))
+        return FD_LOCK_FULL;
+    memcpy(record_locks, updated_locks, count * sizeof(*record_locks));
+    record_lock_count = count;
+    return 0;
+}
+
+long fd_record_lock(const struct fd_table *table, int fd, struct fd_lock_range *range, bool query)
+{
+    const struct fd_description *description = lookup(table, fd);
+    if (!description)
+        return SOLIN_FD_BAD_FD;
+    if (description->kind != REGULAR || range->type > FD_LOCK_UNLOCK ||
+        (query && range->type == FD_LOCK_UNLOCK))
+        return SOLIN_FILE_INVALID;
+    if (!query && ((range->type == FD_LOCK_READ && (description->flags & SOLIN_FD_WRONLY)) ||
+        (range->type == FD_LOCK_WRITE && !(description->flags & (SOLIN_FD_WRONLY | SOLIN_FD_RDWR)))))
+        return SOLIN_FD_BAD_FD;
+
+    unsigned slot = description->file.slot;
+    uint64_t base;
+    switch (range->whence) {
+    case 0: base = 0; break;
+    case 1: base = description->file.offset; break;
+    case 2: base = store_stream_size(slot); break;
+    default: return SOLIN_FILE_INVALID;
+    }
+    uint64_t start = base + (uint64_t)range->start;
+    if (start >= lock_limit)
+        return range->start < 0 ? SOLIN_FILE_INVALID : FD_LOCK_OVERFLOW;
+    uint64_t end = lock_limit;
+    if (range->length < 0) {
+        end = start;
+        start += (uint64_t)range->length;
+        if (start >= lock_limit)
+            return SOLIN_FILE_INVALID;
+    } else if (range->length > 0) {
+        end = start + (uint64_t)range->length;
+        if (end > lock_limit)
+            return FD_LOCK_OVERFLOW;
+    }
+
+    if (range->type != FD_LOCK_UNLOCK) {
+        for (unsigned i = 0; i < record_lock_count; ++i) {
+            const struct record_lock *lock = &record_locks[i];
+            if (lock->owner == table || lock->slot != slot || lock->end <= start ||
+                lock->start >= end || (range->type == FD_LOCK_READ && lock->type == FD_LOCK_READ))
+                continue;
+            if (!query)
+                return FD_LOCK_CONFLICT;
+            *range = (struct fd_lock_range){.type = lock->type, .pid = lock->pid,
+                .start = lock->start, .length = lock->end == lock_limit ? 0 : lock->end - lock->start};
+            return 0;
+        }
+    }
+    if (query) {
+        range->type = FD_LOCK_UNLOCK;
+        return 0;
+    }
+    struct record_lock wanted = {.owner = table, .slot = slot, .type = range->type,
+        .start = start, .end = end, .pid = process_current_pid()};
+    return replace_record_locks(wanted);
+}
+
 long fd_seek(struct fd_table *table, int fd, int64_t offset, unsigned whence)
 {
     struct fd_description *description = lookup(table, fd);
-    if (!description)
+    if (!description || (description->flags & FD_PATH_ONLY))
         return SOLIN_FD_BAD_FD;
     bool proc = description->kind == PROC_FILE || description->kind == PROC_DIRECTORY;
     if (!proc && description->kind != REGULAR && description->kind != DIRECTORY)
@@ -429,7 +582,8 @@ long fd_read(struct fd_table *table, int fd, void *buffer, size_t count, bool co
 {
     struct fd_description *description = lookup(table, fd);
     if (!description || description->kind == CONSOLE_OUT || description->kind == PIPE_OUT ||
-        description->kind == UDP_SOCKET || description->kind == SERVICE_LOG ||
+        (description->kind == UDP_SOCKET && !(description->flags & SOLIN_FD_RDWR)) ||
+        description->kind == SERVICE_LOG ||
         (description->kind == REGULAR && (description->flags & SOLIN_FD_WRONLY)))
         return SOLIN_FD_BAD_FD;
     if (description->kind == DIRECTORY || description->kind == PROC_DIRECTORY)
@@ -444,7 +598,11 @@ long fd_read(struct fd_table *table, int fd, void *buffer, size_t count, bool co
     if (description->kind == PIPE_IN)
         return pipe_read(description->pipe, buffer, count);
     if (description->kind == TCP_SOCKET)
-        return tcp_read(description->tcp, buffer, count);
+        return tcp_read(description->tcp, buffer, count, false);
+    if (description->kind == UDP_SOCKET) {
+        long result = udp_read(description->udp, buffer, count, NULL, false);
+        return result == SOLIN_NET_NOT_BOUND ? SOLIN_FD_BLOCKED : result;
+    }
     uint64_t *offset = description->kind == PROC_FILE ? &description->proc.offset : &description->file.offset;
     long bytes = fd_pread(table, fd, buffer, count, *offset);
     if (bytes > 0)
@@ -455,7 +613,7 @@ long fd_read(struct fd_table *table, int fd, void *buffer, size_t count, bool co
 long fd_file_pread(struct fd_table *table, int fd, void *buffer, size_t count, uint64_t offset)
 {
     struct fd_description *description = lookup(table, fd);
-    if (!description || (description->flags & SOLIN_FD_WRONLY))
+    if (!description || (description->flags & (SOLIN_FD_WRONLY | FD_PATH_ONLY)))
         return SOLIN_FD_BAD_FD;
     if (description->kind == DIRECTORY || description->kind == PROC_DIRECTORY)
         return SOLIN_FILE_IS_DIRECTORY;
@@ -481,7 +639,8 @@ static struct fd_description *writable_description(const struct fd_table *table,
 {
     struct fd_description *description = lookup(table, fd);
     if (!description || description->kind == CONSOLE_IN || description->kind == PIPE_IN ||
-        description->kind == UDP_SOCKET || description->kind == DIRECTORY ||
+        (description->kind == UDP_SOCKET && !(description->flags & SOLIN_FD_RDWR)) ||
+        description->kind == DIRECTORY ||
         description->kind == PROC_FILE || description->kind == PROC_DIRECTORY ||
         (description->kind == REGULAR && !(description->flags & (SOLIN_FD_WRONLY | SOLIN_FD_RDWR))))
         return NULL;
@@ -491,6 +650,61 @@ static struct fd_description *writable_description(const struct fd_table *table,
 bool fd_can_write(const struct fd_table *table, int fd)
 {
     return writable_description(table, fd) != NULL;
+}
+
+static long write_regular(unsigned slot, const void *buffer, size_t count, uint64_t offset)
+{
+    if (!count)
+        return 0;
+    if (offset >= FILE_MAX)
+        return SOLIN_FILE_FULL;
+    if (count > FILE_MAX - offset)
+        count = FILE_MAX - offset;
+    if (store_service_data_frozen(slot))
+        return SOLIN_FILE_BUSY;
+    if (!store_stream_write(slot, buffer, offset, count, wall_seconds()))
+        return file_mutation_error();
+    return count;
+}
+
+long fd_pwrite(struct fd_table *table, int fd, const void *buffer, size_t count, uint64_t offset)
+{
+    const struct fd_description *description = lookup(table, fd);
+    if (!description)
+        return SOLIN_FD_BAD_FD;
+    if (description->kind != REGULAR)
+        return FD_NOT_SEEKABLE;
+    if (!writable_description(table, fd))
+        return SOLIN_FD_BAD_FD;
+    unsigned slot = description->file.slot;
+    /* Linux applies O_APPEND to pwrite without moving the open description's offset. */
+    if (description->flags & SOLIN_FD_APPEND)
+        offset = store_stream_size(slot);
+    return write_regular(slot, buffer, count, offset);
+}
+
+long fd_truncate(struct fd_table *table, int fd, uint64_t size)
+{
+    const struct fd_description *description = lookup(table, fd);
+    if (!description)
+        return SOLIN_FD_BAD_FD;
+    if (description->kind != REGULAR || !writable_description(table, fd))
+        return SOLIN_FILE_INVALID;
+    if (size > FILE_MAX)
+        return SOLIN_FILE_FULL;
+    if (store_service_data_frozen(description->file.slot))
+        return SOLIN_FILE_BUSY;
+    return store_stream_truncate(description->file.slot, size, wall_seconds()) ? 0 : file_mutation_error();
+}
+
+long fd_sync(const struct fd_table *table, int fd)
+{
+    const struct fd_description *description = lookup(table, fd);
+    if (!description)
+        return SOLIN_FD_BAD_FD;
+    if (description->kind != REGULAR && description->kind != DIRECTORY)
+        return SOLIN_FILE_INVALID;
+    return store_sync() ? 0 : SOLIN_FILE_IO;
 }
 
 long fd_write(struct fd_table *table, int fd, const void *buffer, size_t count)
@@ -509,6 +723,8 @@ long fd_write(struct fd_table *table, int fd, const void *buffer, size_t count)
         return pipe_write(description->pipe, buffer, count);
     if (description->kind == TCP_SOCKET)
         return tcp_write(description->tcp, buffer, count);
+    if (description->kind == UDP_SOCKET)
+        return udp_send_buffered(description->udp, buffer, count, NULL);
     if (description->kind == SERVICE_LOG) {
         service_log_write(description->log, buffer, count);
         return count;
@@ -517,16 +733,10 @@ long fd_write(struct fd_table *table, int fd, const void *buffer, size_t count)
     unsigned slot = description->file.slot;
     uint64_t offset = (description->flags & SOLIN_FD_APPEND) ?
         store_stream_size(slot) : description->file.offset;
-    if (offset >= FILE_MAX)
-        return SOLIN_FILE_FULL;
-    if (count > FILE_MAX - offset)
-        count = FILE_MAX - offset;
-    if (store_service_data_frozen(slot))
-        return SOLIN_FILE_BUSY;
-    if (!store_stream_write(slot, buffer, offset, count, wall_seconds()))
-        return file_mutation_error();
-    description->file.offset = offset + count;
-    return count;
+    long written = write_regular(slot, buffer, count, offset);
+    if (written > 0)
+        description->file.offset = offset + written;
+    return written;
 }
 
 bool fd_ready(struct fd_table *table, int fd, bool writing, bool console_input)
@@ -542,6 +752,8 @@ bool fd_ready(struct fd_table *table, int fd, bool writing, bool console_input)
         return console_input && console_input_ready();
     if (description->kind == TCP_SOCKET)
         return tcp_ready(description->tcp, writing);
+    if (description->kind == UDP_SOCKET && (description->flags & SOLIN_FD_RDWR))
+        return writing ? udp_write_ready(description->udp) : udp_ready(description->udp);
     return true;
 }
 
@@ -550,6 +762,7 @@ unsigned fd_linux_poll(struct fd_table *table, int fd, unsigned events, bool con
     enum {
         POLLIN = 0x001, POLLOUT = 0x004, POLLERR = 0x008, POLLHUP = 0x010, POLLNVAL = 0x020,
         POLLRDNORM = 0x040, POLLWRNORM = 0x100,
+        POLLRDHUP = 0x2000,
     };
     struct fd_description *description = lookup(table, fd);
     if (!description)
@@ -573,15 +786,23 @@ unsigned fd_linux_poll(struct fd_table *table, int fd, unsigned events, bool con
         if (!description->pipe->reader)
             available |= POLLERR;
         break;
-    case TCP_SOCKET:
+    case TCP_SOCKET: {
+        unsigned state = tcp_events(description->tcp);
         available = 0;
-        if (tcp_ready(description->tcp, false))
+        if (state & TCP_EVENT_READ)
             available |= POLLIN | POLLRDNORM;
-        if (tcp_ready(description->tcp, true))
+        if (state & TCP_EVENT_WRITE)
             available |= POLLOUT | POLLWRNORM;
+        if (state & TCP_EVENT_ERROR)
+            available |= POLLERR;
+        if (state & TCP_EVENT_HANGUP)
+            available |= POLLHUP;
+        if (state & TCP_EVENT_PEER_FIN)
+            available |= POLLRDHUP;
         break;
+    }
     case UDP_SOCKET:
-        available = POLLOUT | POLLWRNORM;
+        available = udp_write_ready(description->udp) ? POLLOUT | POLLWRNORM : 0;
         if (udp_ready(description->udp))
             available |= POLLIN | POLLRDNORM;
         break;
@@ -596,7 +817,7 @@ long fd_syscall(struct fd_table *table, unsigned long call, uintptr_t a0, uintpt
 {
     if (call == SOLIN_SYS_FD_OPEN) {
         struct path path;
-        long result = user_path(a0, false, &path);
+        long result = user_path_follow(a0, false, &path);
         if (result < 0)
             return result;
         if (a1 != SOLIN_FD_RDONLY &&
@@ -751,7 +972,7 @@ long fd_socket_syscall(struct fd_table *table, unsigned long call, uintptr_t a0,
         size_t count = a2 < SOLIN_UDP_MAX_PAYLOAD ? a2 : SOLIN_UDP_MAX_PAYLOAD;
         if (!user_range(a1, count, true) || (a3 && !user_range(a3, sizeof(peer), true)))
             return SOLIN_NET_INVALID;
-        long result = udp_read(description->udp, (void *)a1, count, &peer);
+        long result = udp_read(description->udp, (void *)a1, count, &peer, false);
         if (result >= 0 && a3)
             memcpy((void *)a3, &peer, sizeof(peer));
         return result;
@@ -772,6 +993,281 @@ long fd_socket_syscall(struct fd_table *table, unsigned long call, uintptr_t a0,
     default:
         return SOLIN_NET_INVALID;
     }
+}
+
+long fd_linux_socket_result(long result, bool nonblocking)
+{
+    switch (result) {
+    case SOLIN_FD_BLOCKED: return nonblocking ? -LINUX_EAGAIN : result;
+    case SOLIN_FD_BAD_FD: return -LINUX_EBADF;
+    case SOLIN_FD_TABLE_FULL: return -LINUX_EMFILE;
+    case SOLIN_NET_NO_DEVICE: return -LINUX_ENODEV;
+    case SOLIN_NET_INVALID:
+    case SOLIN_NET_NOT_BOUND: return -LINUX_EINVAL;
+    case SOLIN_NET_TIMED_OUT: return -LINUX_ETIMEDOUT;
+    case SOLIN_NET_TOO_BIG: return -LINUX_EMSGSIZE;
+    case SOLIN_NET_IO: return -LINUX_EIO;
+    case SOLIN_NET_UNREACHABLE: return -LINUX_ENETUNREACH;
+    case SOLIN_NET_ADDRESS_IN_USE: return -LINUX_EADDRINUSE;
+    case SOLIN_NET_NOT_SOCKET: return -LINUX_ENOTSOCK;
+    case SOLIN_NET_DOWN: return -LINUX_ENETDOWN;
+    case SOLIN_NET_NO_BUFFERS: return -LINUX_ENOBUFS;
+    case SOLIN_NET_AGAIN: return -LINUX_EAGAIN;
+    case SOLIN_NET_ADDRESS_NOT_AVAILABLE: return -LINUX_EADDRNOTAVAIL;
+    case SOLIN_NET_CONNECTION_REFUSED: return -LINUX_ECONNREFUSED;
+    case SOLIN_NET_CONNECTION_RESET: return -LINUX_ECONNRESET;
+    case SOLIN_NET_NOT_CONNECTED: return -LINUX_ENOTCONN;
+    case SOLIN_NET_ALREADY_CONNECTED: return -LINUX_EISCONN;
+    default: return result;
+    }
+}
+
+enum {
+    LINUX_SOCK_NONBLOCK = 04000, LINUX_SOCK_CLOEXEC = 02000000,
+    LINUX_SOL_SOCKET = 1, LINUX_SO_TYPE = 3, LINUX_SO_ERROR = 4,
+    LINUX_SO_PROTOCOL = 38, LINUX_SO_DOMAIN = 39,
+    LINUX_TCP_NODELAY = 1,
+    LINUX_MSG_PEEK = 2, LINUX_MSG_DONTWAIT = 0x40, LINUX_MSG_NOSIGNAL = 0x4000,
+};
+
+struct linux_sockaddr_in {
+    uint16_t family;
+    uint8_t port[2], address[4], padding[8];
+};
+_Static_assert(sizeof(struct linux_sockaddr_in) == 16, "Linux sockaddr_in layout");
+
+static long linux_socket_open(struct fd_table *table, int domain, unsigned type, int protocol)
+{
+    if (domain != SOLIN_AF_INET)
+        return -LINUX_EAFNOSUPPORT;
+    unsigned kind = type & ~(LINUX_SOCK_NONBLOCK | LINUX_SOCK_CLOEXEC);
+    if (kind != SOLIN_SOCK_STREAM && kind != SOLIN_SOCK_DGRAM)
+        return -LINUX_ESOCKTNOSUPPORT;
+    if (protocol && protocol != (kind == SOLIN_SOCK_STREAM ? SOLIN_IPPROTO_TCP : SOLIN_IPPROTO_UDP))
+        return -LINUX_EPROTONOSUPPORT;
+    long fd = socket_open(table, domain, kind, protocol);
+    if (fd < 0)
+        return fd_linux_socket_result(fd, false);
+    table->entries[fd]->flags = SOLIN_FD_RDWR | (type & LINUX_SOCK_NONBLOCK ? FD_NONBLOCK : 0);
+    table->close_on_exec[fd] = (type & LINUX_SOCK_CLOEXEC) != 0;
+    return fd;
+}
+
+static long linux_socket_address_in(uintptr_t pointer, uint32_t length, struct solin_sockaddr_in *out)
+{
+    struct linux_sockaddr_in address;
+    if (length < sizeof(address))
+        return -LINUX_EINVAL;
+    if (!user_range(pointer, sizeof(address), false))
+        return -LINUX_EFAULT;
+    memcpy(&address, (const void *)pointer, sizeof(address));
+    if (address.family != SOLIN_AF_INET)
+        return -LINUX_EAFNOSUPPORT;
+    *out = (struct solin_sockaddr_in){
+        address.family, (uint16_t)address.port[0] << 8 | address.port[1],
+        (uint32_t)address.address[0] << 24 | (uint32_t)address.address[1] << 16 |
+        (uint32_t)address.address[2] << 8 | address.address[3],
+    };
+    return 0;
+}
+
+static long linux_socket_output_size(uintptr_t pointer, uintptr_t length, unsigned size)
+{
+    int32_t capacity;
+    if (!user_range(length, sizeof(capacity), true))
+        return -LINUX_EFAULT;
+    memcpy(&capacity, (const void *)length, sizeof(capacity));
+    if (capacity < 0)
+        return -LINUX_EINVAL;
+    if ((unsigned)capacity < size)
+        size = capacity;
+    return user_range(pointer, size, true) ? (long)size : -LINUX_EFAULT;
+}
+
+static void linux_socket_address_out(uintptr_t pointer, uintptr_t length, size_t count,
+                                     const struct solin_sockaddr_in *address)
+{
+    const struct linux_sockaddr_in out = {
+        .family = address->family,
+        .port = {address->port >> 8, address->port},
+        .address = {address->address >> 24, address->address >> 16, address->address >> 8,
+                    address->address},
+    };
+    uint32_t size = sizeof(out);
+    if (count)
+        memcpy((void *)pointer, &out, count);
+    memcpy((void *)length, &size, sizeof(size));
+}
+
+static long linux_socket_option(struct fd_description *description, bool get, int level, int name,
+                                uintptr_t pointer, uintptr_t length)
+{
+    bool stream = description->kind == TCP_SOCKET;
+    bool no_delay = stream && level == SOLIN_IPPROTO_TCP && name == LINUX_TCP_NODELAY;
+    if (!get) {
+        if (!no_delay)
+            return -LINUX_ENOPROTOOPT;
+        if (length < sizeof(int))
+            return -LINUX_EINVAL;
+        if (!user_range(pointer, sizeof(int), false))
+            return -LINUX_EFAULT;
+        int enabled;
+        memcpy(&enabled, (const void *)pointer, sizeof(enabled));
+        /* This stack sends writes immediately without Nagle's algorithm. */
+        return enabled ? 0 : -LINUX_EOPNOTSUPP;
+    }
+    if (!no_delay && (level != LINUX_SOL_SOCKET ||
+        (name != LINUX_SO_TYPE && name != LINUX_SO_ERROR &&
+         name != LINUX_SO_PROTOCOL && name != LINUX_SO_DOMAIN)))
+        return -LINUX_ENOPROTOOPT;
+    uint32_t size = sizeof(int);
+    long count = linux_socket_output_size(pointer, length, size);
+    if (count < 0)
+        return count;
+    int value;
+    if (no_delay)
+        value = 1;
+    else if (name == LINUX_SO_ERROR)
+        value = stream ? -fd_linux_socket_result(tcp_take_error(description->tcp), false) : 0;
+    else if (name == LINUX_SO_TYPE)
+        value = stream ? SOLIN_SOCK_STREAM : SOLIN_SOCK_DGRAM;
+    else if (name == LINUX_SO_PROTOCOL)
+        value = stream ? SOLIN_IPPROTO_TCP : SOLIN_IPPROTO_UDP;
+    else
+        value = SOLIN_AF_INET;
+    if (count)
+        memcpy((void *)pointer, &value, count);
+    size = count;
+    memcpy((void *)length, &size, sizeof(size));
+    return 0;
+}
+
+static long linux_socket_transfer(struct fd_description *description, bool sending,
+                                  const uint64_t args[6])
+{
+    uintptr_t buffer = args[1], address = args[4], length = args[5];
+    size_t count = args[2];
+    unsigned flags = args[3];
+    bool stream = description->kind == TCP_SOCKET;
+    bool peek = (flags & LINUX_MSG_PEEK) != 0;
+    bool nonblocking = (description->flags & FD_NONBLOCK) || (flags & LINUX_MSG_DONTWAIT);
+    if (flags & ~(LINUX_MSG_DONTWAIT | LINUX_MSG_NOSIGNAL | (sending ? 0 : LINUX_MSG_PEEK)))
+        return -LINUX_EOPNOTSUPP;
+    if (!stream && count > SOLIN_UDP_MAX_PAYLOAD) {
+        if (sending)
+            return -LINUX_EMSGSIZE;
+        count = SOLIN_UDP_MAX_PAYLOAD;
+    }
+    if (!user_range(buffer, count, !sending))
+        return -LINUX_EFAULT;
+    struct solin_sockaddr_in peer;
+    long result;
+    if (sending) {
+        if (stream) {
+            if (address)
+                return -LINUX_EISCONN;
+            result = tcp_write(description->tcp, (const void *)buffer, count);
+        } else {
+            if (address) {
+                result = linux_socket_address_in(address, length, &peer);
+                if (result < 0)
+                    return result;
+            }
+            result = udp_send_buffered(description->udp, (const void *)buffer, count,
+                                       address ? &peer : NULL);
+            if (result == SOLIN_NET_NOT_CONNECTED)
+                return -LINUX_EDESTADDRREQ;
+        }
+        return fd_linux_socket_result(result, nonblocking);
+    }
+
+    /* A stream's recvfrom has no source address. Use getpeername for it. */
+    if (stream)
+        return fd_linux_socket_result(tcp_read(description->tcp, (void *)buffer, count, peek),
+                                      nonblocking);
+    long size = address ? linux_socket_output_size(address, length, sizeof(struct linux_sockaddr_in)) : 0;
+    if (size < 0)
+        return size;
+    result = udp_read(description->udp, (void *)buffer, count, &peer, peek);
+    if (result == SOLIN_NET_NOT_BOUND)
+        result = SOLIN_FD_BLOCKED;
+    if (result >= 0 && address)
+        linux_socket_address_out(address, length, size, &peer);
+    return fd_linux_socket_result(result, nonblocking);
+}
+
+long fd_linux_socket_syscall(struct fd_table *table, unsigned long call, const uint64_t args[6])
+{
+    if (call == LINUX_SYS_SOCKET)
+        return linux_socket_open(table, args[0], args[1], args[2]);
+    struct fd_description *description = lookup(table, (int)args[0]);
+    if (!description)
+        return -LINUX_EBADF;
+    bool stream = description->kind == TCP_SOCKET;
+    if (!stream && description->kind != UDP_SOCKET)
+        return -LINUX_ENOTSOCK;
+
+    struct solin_sockaddr_in address;
+    switch (call) {
+    case LINUX_SYS_BIND:
+    case LINUX_SYS_CONNECT: {
+        long result = linux_socket_address_in(args[1], args[2], &address);
+        if (result < 0)
+            return result;
+        if (call == LINUX_SYS_BIND) {
+            result = stream ? tcp_bind(description->tcp, &address) : udp_bind(description->udp, &address);
+        } else if (stream) {
+            bool pending = !tcp_connect_ready(description->tcp);
+            if (pending && (description->flags & FD_NONBLOCK))
+                return -LINUX_EALREADY;
+            result = tcp_connect(description->tcp, &address);
+            if (result == SOLIN_FD_BLOCKED && (description->flags & FD_NONBLOCK))
+                return -LINUX_EINPROGRESS;
+        } else {
+            result = udp_connect(description->udp, &address);
+        }
+        return fd_linux_socket_result(result, false);
+    }
+    case LINUX_SYS_GETSOCKNAME:
+    case LINUX_SYS_GETPEERNAME: {
+        bool peer = call == LINUX_SYS_GETPEERNAME;
+        long result = stream ? tcp_address(description->tcp, peer, &address) :
+                               udp_address(description->udp, peer, &address);
+        if (result < 0)
+            return fd_linux_socket_result(result, false);
+        long size = linux_socket_output_size(args[1], args[2], sizeof(struct linux_sockaddr_in));
+        if (size < 0)
+            return size;
+        linux_socket_address_out(args[1], args[2], size, &address);
+        return 0;
+    }
+    case LINUX_SYS_SENDTO:
+    case LINUX_SYS_RECVFROM:
+        return linux_socket_transfer(description, call == LINUX_SYS_SENDTO, args);
+    case LINUX_SYS_SETSOCKOPT:
+    case LINUX_SYS_GETSOCKOPT:
+        return linux_socket_option(description, call == LINUX_SYS_GETSOCKOPT,
+                                   args[1], args[2], args[3], args[4]);
+    default:
+        return -LINUX_ENOSYS;
+    }
+}
+
+bool fd_linux_socket_ready(const struct fd_table *table, unsigned long call, int fd)
+{
+    if (call != LINUX_SYS_CONNECT && call != LINUX_SYS_SENDTO && call != LINUX_SYS_RECVFROM)
+        return false;
+    const struct fd_description *description = lookup(table, fd);
+    if (!description)
+        return true;
+    if (call == LINUX_SYS_CONNECT)
+        return description->kind != TCP_SOCKET || tcp_connect_ready(description->tcp);
+    bool sending = call == LINUX_SYS_SENDTO;
+    if (description->kind == TCP_SOCKET)
+        return tcp_ready(description->tcp, sending);
+    if (description->kind == UDP_SOCKET)
+        return sending ? udp_write_ready(description->udp) : udp_ready(description->udp);
+    return true;
 }
 
 bool fd_listens_on(const struct fd_table *table, unsigned port)

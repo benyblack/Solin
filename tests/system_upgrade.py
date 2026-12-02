@@ -1,9 +1,16 @@
-"""Upgrade a milestone-12, milestone-15, milestone-18, milestone-21, milestone-24, milestone-27, milestone-30, milestone-33, milestone-36, static Linux compatibility or dynamic Linux compatibility disk using the new image. Pass the previous Docker image as argv[1]."""
+"""Upgrade a previous Solin disk and rebuild a matched release from its preserved sources."""
 import argparse
 import subprocess
 
 from shell_tools import IMAGE, boot
 import shell_tools
+
+
+def image_digest(volume, name):
+    return subprocess.check_output([
+        "docker", "run", "--rm", "-v", volume + ":/data:ro", "--entrypoint",
+        "sha256sum", IMAGE, "/data/" + name,
+    ], text=True).split()[0]
 
 
 def upgrade(old_image):
@@ -25,6 +32,7 @@ def upgrade(old_image):
             had_ping = "ping" in sh("ls /bin").splitlines()
             if had_ping:
                 assert sh("rm /bin/ping") == ""
+        original = image_digest(volume, "solin.img")
         shell_tools.IMAGE = IMAGE
         with boot(volume) as sh:
             assert "Booting trial kernel." in sh.startup, sh.startup
@@ -56,6 +64,7 @@ def upgrade(old_image):
             report = sh("reboot", timeout=45)
             assert "Saved banner" in report and "Booting trial release." in report, report
             assert sh("cat /upgrade-note") == "original\n" and "consistent" in sh("fsck")
+        assert image_digest(volume, "solin-before-v15.img") == original
     finally:
         shell_tools.IMAGE = IMAGE
         subprocess.run(["docker", "volume", "rm", volume], check=True, stdout=subprocess.DEVNULL)

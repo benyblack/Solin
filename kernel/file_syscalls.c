@@ -12,7 +12,8 @@ _Static_assert(FILE_COUNT * NAME_SIZE < SOLIN_CWD_MAX, "absolute cwd buffer size
 _Static_assert(NAME_SIZE == SOLIN_NAME_MAX, "directory entry name size");
 _Static_assert(SOLIN_FILE_COMPARE_LIMIT <= PROGRAM_MAX, "atomic rename comparison buffer size");
 
-long user_path(uintptr_t address, bool directory_suffix, struct path *path)
+static long user_path_lookup(uintptr_t address, bool directory_suffix, bool follow,
+                             struct path *path)
 {
     char name[SOLIN_PATH_MAX];
     for (unsigned i = 0; i < sizeof(name); ++i) {
@@ -20,7 +21,8 @@ long user_path(uintptr_t address, bool directory_suffix, struct path *path)
             return SOLIN_FILE_INVALID;
         name[i] = *(const char *)(address + i);
         if (name[i] == 0) {
-            const char *reason = process_lookup(name, directory_suffix, path);
+            const char *reason = follow ? process_follow(name, directory_suffix, path) :
+                process_lookup(name, directory_suffix, path);
             if (!reason)
                 return 0;
             if (strcmp(reason, "Directory not found.") == 0)
@@ -33,6 +35,16 @@ long user_path(uintptr_t address, bool directory_suffix, struct path *path)
         }
     }
     return SOLIN_FILE_NAME_TOO_LONG;
+}
+
+long user_path(uintptr_t address, bool directory_suffix, struct path *path)
+{
+    return user_path_lookup(address, directory_suffix, false, path);
+}
+
+long user_path_follow(uintptr_t address, bool directory_suffix, struct path *path)
+{
+    return user_path_lookup(address, directory_suffix, true, path);
 }
 
 long user_directory_path(unsigned cwd, uintptr_t address, size_t capacity)
@@ -213,6 +225,26 @@ long file_create_entry(const struct path *path, bool directory)
     if (store_full())
         return SOLIN_FILE_FULL;
     return store_put(path, "", directory, wall_seconds()) ? 0 : file_mutation_error();
+}
+
+long file_remove_path(const struct path *path)
+{
+    unsigned slot = path->slot;
+    if (slot == NO_SLOT)
+        return SOLIN_FILE_MISSING;
+    if (kernel_boot_protected(path) || store_package_protected(path))
+        return SOLIN_FILE_BUSY;
+    if (slot == ROOT_SLOT)
+        return SOLIN_FILE_ROOT;
+    if (store_directory(slot)) {
+        if (path->directory_alias)
+            return SOLIN_FILE_DIRECTORY_ALIAS;
+        if (store_has_children(slot))
+            return SOLIN_FILE_NOT_EMPTY;
+        if (process_uses_directory(slot))
+            return SOLIN_FILE_BUSY;
+    }
+    return store_remove(slot) ? 0 : file_mutation_error();
 }
 
 static long rename_checked(const struct path *source, const struct path *target, uint8_t *scratch,
@@ -554,7 +586,10 @@ long file_syscall(unsigned long call, uintptr_t a0, uintptr_t a1, uintptr_t a2, 
         return package_mutation(call, a0, a1, a2, scratch);
     }
     struct path path;
-    long result = user_path(a0, call == SOLIN_SYS_MKDIR, &path);
+    bool follow = call == SOLIN_SYS_FILE_STAT || call == SOLIN_SYS_FILE_READ ||
+                  call == SOLIN_SYS_DIR_ENTRY;
+    long result = follow ? user_path_follow(a0, false, &path) :
+        user_path(a0, call == SOLIN_SYS_MKDIR, &path);
     if (result < 0)
         return result;
     if (call == SOLIN_SYS_SERVICE_ARCHIVE_WRITE)
@@ -585,17 +620,7 @@ long file_syscall(unsigned long call, uintptr_t a0, uintptr_t a1, uintptr_t a2, 
             return SOLIN_FILE_ROOT;
         return store_touch(path.slot, wall_seconds()) ? 0 : file_mutation_error();
     case SOLIN_SYS_REMOVE:
-        if (path.slot == ROOT_SLOT)
-            return SOLIN_FILE_ROOT;
-        if (store_directory(path.slot)) {
-            if (path.directory_alias)
-                return SOLIN_FILE_DIRECTORY_ALIAS;
-            if (store_has_children(path.slot))
-                return SOLIN_FILE_NOT_EMPTY;
-            if (process_uses_directory(path.slot))
-                return SOLIN_FILE_BUSY;
-        }
-        return store_remove(path.slot) ? 0 : file_mutation_error();
+        return file_remove_path(&path);
     default:
         return SOLIN_FILE_INVALID;
     }

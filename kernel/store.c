@@ -16,6 +16,7 @@ enum {
     FIRST_BLOCK = 2 * SNAPSHOT_BYTES / BLOCK_BYTES,
     DISK_BLOCKS = DISK_BYTES / BLOCK_BYTES,
     FILE_BLOCKS = FILE_MAX / BLOCK_BYTES,
+    LEAF_BLOCKS = 512, MAP_GROUPS = FILE_BLOCKS / LEAF_BLOCKS,
     BLOCK_BITMAP_BYTES = DISK_BLOCKS / 8,
     ENTRIES_PER_PAGE = 16, NAMESPACE_PAGES = FILE_COUNT / ENTRIES_PER_PAGE,
     /* A full content area must still leave room to replace two directory pages. */
@@ -31,6 +32,17 @@ struct extent {
 };
 /* A zero parent identifies the root, otherwise the value is slot + 1. */
 struct attributes { uint32_t modified; uint16_t parent; uint8_t directory, regular_payload; };
+/* Legacy readers ignore bytes after the inline text terminator. Keep the
+   extension there so older kernels can mount and preserve these checkpoints. */
+struct entry_extension {
+    uint32_t magic, nanoseconds, uid, gid;
+    int32_t modified_high;
+    uint16_t mode, symlink;
+};
+enum {
+    ENTRY_EXTENSION_MAGIC = 0x314d4c53,
+    ENTRY_EXTENSION_OFFSET = LINE_SIZE - 1 - sizeof(struct entry_extension),
+};
 struct page_reference { uint32_t checksum; uint16_t block, reserved; };
 struct snapshot {
     uint32_t magic, checksum;
@@ -51,7 +63,18 @@ struct namespace_state {
     struct extent extents[FILE_COUNT];
     struct attributes attrs[FILE_COUNT];
 };
+/* Files up to 2 MiB retain the original one-leaf disk format. Larger
+   extents use one checksummed directory of immutable map leaves. */
+struct map_leaf {
+    uint16_t blocks[LEAF_BLOCKS];
+    uint32_t checksums[LEAF_BLOCKS];
+};
+struct map_root {
+    struct page_reference groups[MAP_GROUPS];
+    uint8_t padding[SECTOR_BYTES - MAP_GROUPS * sizeof(struct page_reference)];
+};
 struct block_map {
+    uint16_t leaves[MAP_GROUPS];
     uint16_t blocks[FILE_BLOCKS];
     uint32_t checksums[FILE_BLOCKS];
 };
@@ -59,14 +82,16 @@ struct block_map {
 _Static_assert(FILE_COUNT % ENTRIES_PER_PAGE == 0, "namespace slots");
 _Static_assert(sizeof(struct namespace_page) == BLOCK_BYTES, "namespace page layout");
 _Static_assert(sizeof(struct snapshot) == SNAPSHOT_BYTES, "snapshot layout");
-_Static_assert(sizeof(struct block_map) <= BLOCK_BYTES &&
-               sizeof(struct block_map) % SECTOR_BYTES == 0, "block map layout");
+_Static_assert(sizeof(struct map_leaf) == 3072 && sizeof(struct map_root) == SECTOR_BYTES &&
+               LEAF_BLOCKS * MAP_GROUPS == FILE_BLOCKS, "block map layout");
 _Static_assert(DISK_BLOCKS - 1 <= UINT16_MAX && DISK_BLOCKS % 8 == 0, "block numbers");
 
 static _Alignas(SECTOR_BYTES) struct snapshot copies[2], check_copy;
 static struct namespace_state namespaces[2];
 static _Alignas(SECTOR_BYTES) struct namespace_page directory_page;
 static _Alignas(SECTOR_BYTES) struct block_map pending_map, source_map, check_map;
+static _Alignas(SECTOR_BYTES) struct map_leaf leaf_io;
+static _Alignas(SECTOR_BYTES) struct map_root root_io;
 static _Alignas(SECTOR_BYTES) uint8_t transfer_page[BLOCK_BYTES];
 static uint8_t ownership[2][BLOCK_BITMAP_BYTES], scratch_ownership[BLOCK_BITMAP_BYTES];
 static uint8_t reserved[BLOCK_BITMAP_BYTES];
@@ -79,7 +104,7 @@ static bool trial_recovery_failed;
 static struct held_file {
     unsigned slot; /* Slot plus one, or zero when free. */
     struct extent extent;
-    struct block_map map;
+    uint8_t pinned[BLOCK_BITMAP_BYTES];
     unsigned size;
     char text[LINE_SIZE];
 } held[HELD_COUNT];
@@ -142,6 +167,31 @@ static bool claim(uint8_t *bitmap, unsigned block)
     return true;
 }
 
+static struct entry_extension entry_extension(const struct file *file)
+{
+    struct entry_extension extension = {0};
+    if (strlen(file->text) < ENTRY_EXTENSION_OFFSET) {
+        memcpy(&extension, file->text + ENTRY_EXTENSION_OFFSET, sizeof(extension));
+        if (extension.magic != ENTRY_EXTENSION_MAGIC)
+            extension = (struct entry_extension){0};
+    }
+    return extension;
+}
+
+static void set_metadata(struct namespace_state *ns, unsigned slot,
+                         const struct store_metadata *metadata)
+{
+    uint64_t modified = metadata->modified;
+    struct entry_extension extension = {
+        .magic = ENTRY_EXTENSION_MAGIC, .mode = metadata->mode,
+        .symlink = metadata->symlink, .nanoseconds = metadata->nanoseconds,
+        .uid = metadata->uid, .gid = metadata->gid,
+        .modified_high = (int32_t)(modified >> 32),
+    };
+    ns->attrs[slot].modified = modified;
+    memcpy(ns->files[slot].text + ENTRY_EXTENSION_OFFSET, &extension, sizeof(extension));
+}
+
 static bool valid_namespace(const struct namespace_state *s)
 {
     for (unsigned i = 0; i < FILE_COUNT; ++i) {
@@ -159,6 +209,11 @@ static bool valid_namespace(const struct namespace_state *s)
         }
         if ((a->directory && (a->regular_payload || e->size)) ||
             ((a->directory || a->regular_payload || e->size) && f->text[0]))
+            return false;
+        struct entry_extension extension = entry_extension(f);
+        if (extension.mode > STORE_DEFAULT_MODE || extension.nanoseconds >= 1000000000 ||
+            extension.symlink > 1 || (extension.symlink &&
+            (!a->regular_payload || !e->size || e->size >= SOLIN_PATH_MAX)))
             return false;
         if (a->parent) {
             if (strcmp(f->name, ".") == 0 || strcmp(f->name, "..") == 0)
@@ -190,6 +245,9 @@ static bool map_ownership(const struct extent *e, const struct block_map *map, u
     if (e->index >= DATA_END || !claim(bitmap, e->index))
         return false;
 
+    for (unsigned group = 0; group < MAP_GROUPS; ++group)
+        if (map->leaves[group] && !claim(bitmap, map->leaves[group]))
+            return false;
     unsigned blocks = (e->size + BLOCK_BYTES - 1) / BLOCK_BYTES;
     bool allocated = false;
     for (unsigned i = 0; i < FILE_BLOCKS; ++i) {
@@ -224,15 +282,43 @@ static bool verify_payload(struct extent e, const struct block_map *map)
     return true;
 }
 
+static bool read_index(unsigned block, uint32_t checksum, void *data, size_t bytes)
+{
+    return block >= FIRST_BLOCK && block < DATA_END &&
+           transfer_block(false, block, data, bytes) && hash_bytes(data, bytes) == checksum;
+}
+
 static bool load_map(const struct extent *e, struct block_map *map)
 {
-    if (!e->index) {
-        memset(map, 0, sizeof(*map));
-        return true;
+    memset(map, 0, sizeof(*map));
+    if (e->size > FILE_MAX)
+        return false;
+    if (!e->index)
+        return !e->index_checksum;
+    bool indirect = e->size > LEAF_BLOCKS * BLOCK_BYTES;
+    if (indirect && (!read_index(e->index, e->index_checksum, &root_io, sizeof(root_io)) ||
+                     nonzero(root_io.padding, sizeof(root_io.padding))))
+        return false;
+    for (unsigned g = 0; g < (indirect ? MAP_GROUPS : 1); ++g) {
+        unsigned block = e->index;
+        uint32_t checksum = e->index_checksum;
+        if (indirect) {
+            struct page_reference ref = root_io.groups[g];
+            if (ref.reserved || (!ref.block && ref.checksum))
+                return false;
+            if (!ref.block)
+                continue;
+            if (g * LEAF_BLOCKS * BLOCK_BYTES >= e->size)
+                return false;
+            map->leaves[g] = block = ref.block;
+            checksum = ref.checksum;
+        }
+        if (!read_index(block, checksum, &leaf_io, sizeof(leaf_io)))
+            return false;
+        memcpy(map->blocks + g * LEAF_BLOCKS, leaf_io.blocks, sizeof(leaf_io.blocks));
+        memcpy(map->checksums + g * LEAF_BLOCKS, leaf_io.checksums, sizeof(leaf_io.checksums));
     }
-    return e->index >= FIRST_BLOCK && e->index < DATA_END &&
-           transfer_block(false, e->index, map, sizeof(*map)) &&
-           e->index_checksum == hash_bytes(map, sizeof(*map));
+    return true;
 }
 
 static bool load_namespace_page(struct page_reference ref, struct namespace_state *ns,
@@ -363,6 +449,40 @@ uint32_t store_modified(unsigned slot)
     return slot < FILE_COUNT ? namespaces[active].attrs[slot].modified : 0;
 }
 
+struct store_metadata store_metadata(unsigned slot)
+{
+    struct store_metadata metadata = {.mode = STORE_DEFAULT_MODE};
+    if (slot < FILE_COUNT) {
+        struct entry_extension extension = entry_extension(&store_files()[slot]);
+        uint64_t high = (uint32_t)extension.modified_high;
+        metadata.modified = (int64_t)((high << 32) | store_modified(slot));
+        metadata.nanoseconds = extension.nanoseconds;
+        metadata.uid = extension.uid;
+        metadata.gid = extension.gid;
+        metadata.symlink = extension.symlink;
+        if (extension.magic)
+            metadata.mode = extension.mode;
+    }
+    return metadata;
+}
+
+bool store_symlink(unsigned slot)
+{
+    return slot < FILE_COUNT && entry_extension(&store_files()[slot]).symlink;
+}
+
+bool store_explicit_mode(unsigned slot)
+{
+    return store_metadata(slot).mode != STORE_DEFAULT_MODE;
+}
+
+int store_readlink(unsigned slot, char *target, unsigned capacity)
+{
+    if (!store_symlink(slot))
+        return -1;
+    return store_read_file_range(slot, target, 0, smaller(capacity, store_file_size(slot)));
+}
+
 bool store_has_children(unsigned slot)
 {
     const struct file *files = store_files();
@@ -388,9 +508,10 @@ static unsigned child(unsigned parent, const char *name)
     return mounted ? namespace_child(&namespaces[active], parent, name) : NO_SLOT;
 }
 
-const char *store_lookup_at(unsigned directory, const char *name, bool allow_directory_suffix,
-                            struct path *path)
+const char *store_walk_at(unsigned directory, const char *name, bool allow_directory_suffix,
+                          bool follow, struct path *path, const char **suffix)
 {
+    *suffix = NULL;
     if (!*name)
         return "A path is required.";
     if (*name == '/')
@@ -402,6 +523,8 @@ const char *store_lookup_at(unsigned directory, const char *name, bool allow_dir
         if (old != NO_SLOT) {
             path->slot = old;
             memcpy(path->name, store_files()[old].name, NAME_SIZE);
+            if (follow && store_symlink(old))
+                *suffix = name + strlen(name);
             return NULL;
         }
     }
@@ -425,6 +548,10 @@ const char *store_lookup_at(unsigned directory, const char *name, bool allow_dir
             path->directory_alias = false;
             path->slot = child(directory, path->name);
         }
+        if ((*name || follow) && store_symlink(path->slot)) {
+            *suffix = name;
+            return NULL;
+        }
         if (*name == '/') {
             while (*name == '/') ++name;
             if (path->slot == NO_SLOT && (!allow_directory_suffix || *name))
@@ -440,6 +567,50 @@ const char *store_lookup_at(unsigned directory, const char *name, bool allow_dir
     return NULL;
 }
 
+static const char *resolve_at(unsigned directory, const char *name, bool allow_directory_suffix,
+                              bool follow, struct path *path)
+{
+    char link_path[SOLIN_PATH_MAX], target[SOLIN_PATH_MAX];
+    for (unsigned links = 0; ; ++links) {
+        const char *suffix;
+        const char *error = store_walk_at(directory, name, allow_directory_suffix, follow, path,
+                                          &suffix);
+        if (error || !suffix)
+            return error;
+        if (!follow) {
+            const char *next = suffix;
+            while (*next == '/')
+                ++next;
+            if (!*next)
+                return "Not a directory.";
+        }
+        if (links == 40)
+            return "Too many symbolic links.";
+        int length = store_readlink(path->slot, target, sizeof(target));
+        if (length <= 0)
+            return "Cannot read symbolic link.";
+        size_t tail = strlen(suffix) + 1;
+        if ((size_t)length + tail > sizeof(target))
+            return "Path exceeds the filesystem limit.";
+        memcpy(target + length, suffix, tail);
+        memcpy(link_path, target, length + tail);
+        directory = path->parent;
+        name = link_path;
+    }
+}
+
+const char *store_lookup_at(unsigned directory, const char *name, bool allow_directory_suffix,
+                            struct path *path)
+{
+    return resolve_at(directory, name, allow_directory_suffix, false, path);
+}
+
+const char *store_follow_at(unsigned directory, const char *name, bool allow_directory_suffix,
+                            struct path *path)
+{
+    return resolve_at(directory, name, allow_directory_suffix, true, path);
+}
+
 const char *store_lookup(const char *name, bool allow_directory_suffix, struct path *path)
 {
     return store_lookup_at(ROOT_SLOT, name, allow_directory_suffix, path);
@@ -453,11 +624,8 @@ static void begin_allocation(void)
         const struct held_file *file = &held[slot];
         if (!file->slot)
             continue;
-        unsigned blocks = (file->extent.size + BLOCK_BYTES - 1) / BLOCK_BYTES;
-        for (unsigned i = 0; i < blocks; ++i) {
-            unsigned block = file->map.blocks[i];
-            reserved[block / 8] |= 1u << (block % 8);
-        }
+        for (unsigned i = 0; i < sizeof(reserved); ++i)
+            reserved[i] |= file->pinned[i];
     }
     next_free = FIRST_BLOCK;
     next_namespace = DATA_END;
@@ -512,13 +680,31 @@ static bool stage_page(unsigned chunk)
 
 static bool save_map(struct extent *e)
 {
-    unsigned blocks = (e->size + BLOCK_BYTES - 1) / BLOCK_BYTES;
-    for (unsigned i = 0; i < blocks; ++i) {
-        if (!pending_map.blocks[i])
+    bool indirect = e->size > LEAF_BLOCKS * BLOCK_BYTES;
+    memset(&root_io, 0, sizeof(root_io));
+    memset(pending_map.leaves, 0, sizeof(pending_map.leaves));
+    for (unsigned g = 0; g * LEAF_BLOCKS * BLOCK_BYTES < e->size; ++g) {
+        unsigned first = g * LEAF_BLOCKS;
+        if (!nonzero(pending_map.blocks + first, sizeof(leaf_io.blocks)))
             continue;
+        memcpy(leaf_io.blocks, pending_map.blocks + first, sizeof(leaf_io.blocks));
+        memcpy(leaf_io.checksums, pending_map.checksums + first, sizeof(leaf_io.checksums));
+        unsigned block = allocate_block(&next_free, DATA_END);
+        uint32_t checksum = hash_bytes(&leaf_io, sizeof(leaf_io));
+        if (!write_block(block, &leaf_io, sizeof(leaf_io)))
+            return false;
+        if (!indirect) {
+            e->index = block;
+            e->index_checksum = checksum;
+            return true;
+        }
+        pending_map.leaves[g] = block;
+        root_io.groups[g] = (struct page_reference){.block = block, .checksum = checksum};
+    }
+    if (nonzero(root_io.groups, sizeof(root_io.groups))) {
         e->index = allocate_block(&next_free, DATA_END);
-        e->index_checksum = hash_bytes(&pending_map, sizeof(pending_map));
-        return write_block(e->index, &pending_map, sizeof(pending_map));
+        e->index_checksum = hash_bytes(&root_io, sizeof(root_io));
+        return write_block(e->index, &root_io, sizeof(root_io));
     }
     return true;
 }
@@ -565,6 +751,9 @@ static bool update_extent_ownership(const struct namespace_state *ns, unsigned s
         if (!load_map(old, &check_map))
             return false;
         release_block(scratch_ownership, old->index);
+        for (unsigned g = 0; g < MAP_GROUPS; ++g)
+            if (check_map.leaves[g])
+                release_block(scratch_ownership, check_map.leaves[g]);
         unsigned blocks = (old->size + BLOCK_BYTES - 1) / BLOCK_BYTES;
         for (unsigned i = 0; i < blocks; ++i)
             if (check_map.blocks[i])
@@ -711,6 +900,12 @@ bool store_touch(unsigned slot, uint32_t now)
     if (!ns)
         return false;
     ns->attrs[slot].modified = now;
+    if (entry_extension(&ns->files[slot]).magic) {
+        struct store_metadata metadata = store_metadata(slot);
+        metadata.modified = now;
+        metadata.nanoseconds = 0;
+        set_metadata(ns, slot, &metadata);
+    }
     return publish(ns, slot, NO_SLOT);
 }
 
@@ -742,7 +937,9 @@ static bool stage_unlink(unsigned slot)
         file->extent = namespaces[active].extents[slot];
         if (!load_map(&file->extent, &check_map))
             return false;
-        file->map = check_map;
+        memset(file->pinned, 0, sizeof(file->pinned));
+        if (!map_ownership(&file->extent, &check_map, file->pinned))
+            return false;
         memcpy(file->text, store_files()[slot].text, sizeof(file->text));
         file->size = store_file_size(slot);
         file->slot = slot + 1;
@@ -892,6 +1089,11 @@ int store_read_file(unsigned slot, void *buffer, unsigned capacity)
    This header check supplies the directory mode. Exec validates every segment. */
 bool store_executable(unsigned slot)
 {
+    if (store_symlink(slot))
+        return false;
+    struct store_metadata metadata = store_metadata(slot);
+    if (metadata.mode != STORE_DEFAULT_MODE)
+        return (metadata.mode & 0111) != 0;
     if (store_program_size(slot))
         return true;
     unsigned char header[20];
@@ -934,7 +1136,7 @@ bool store_read_program(unsigned slot, uint8_t buffer[PROGRAM_MAX])
 
 static bool stage_payload(struct extent *e, const uint8_t *buffer)
 {
-    pending_map = (struct block_map){0};
+    memset(&pending_map, 0, sizeof(pending_map));
     for (unsigned pos = 0; pos < e->size; pos += BLOCK_BYTES) {
         unsigned bytes = smaller(e->size - pos, BLOCK_BYTES);
         memcpy(transfer_page, buffer + pos, bytes);
@@ -943,6 +1145,59 @@ static bool stage_payload(struct extent *e, const uint8_t *buffer)
             return false;
     }
     return save_map(e);
+}
+
+bool store_create_symlink(const struct path *path, const char *target, uint32_t now)
+{
+    unsigned size = strlen(target);
+    out_of_space = false;
+    if (!valid_target(path) || path->slot != NO_SLOT || !size || size >= SOLIN_PATH_MAX)
+        return false;
+    unsigned slot = target_slot(path);
+    struct namespace_state *ns = slot < FILE_COUNT ? edit() : NULL;
+    struct extent extent = {.size = size};
+    if (!ns || !stage_payload(&extent, (const uint8_t *)target) ||
+        !set_entry(ns, path->parent, path->name, slot, "", false, extent, true, now))
+        return false;
+    const struct store_metadata metadata = {.mode = 0777, .modified = now, .symlink = true};
+    set_metadata(ns, slot, &metadata);
+    return publish(ns, slot, NO_SLOT);
+}
+
+bool store_create_directory(const struct path *path, unsigned mode, uint32_t now)
+{
+    out_of_space = false;
+    if (!valid_target(path) || path->slot != NO_SLOT)
+        return false;
+    unsigned slot = target_slot(path);
+    struct namespace_state *ns = slot < FILE_COUNT ? edit() : NULL;
+    if (!ns || !set_entry(ns, path->parent, path->name, slot, "", true,
+                         (struct extent){0}, false, now))
+        return false;
+    const struct store_metadata metadata = {.mode = mode, .modified = now};
+    set_metadata(ns, slot, &metadata);
+    return publish(ns, slot, NO_SLOT);
+}
+
+bool store_set_metadata(unsigned slot, const struct store_metadata *metadata)
+{
+    out_of_space = false;
+    if (slot >= FILE_COUNT || !store_files()[slot].name[0])
+        return false;
+    struct namespace_state *ns = edit();
+    if (!ns)
+        return false;
+    unsigned length = strlen(ns->files[slot].text);
+    if (length >= ENTRY_EXTENSION_OFFSET) {
+        struct extent extent = {.size = length};
+        if (!stage_payload(&extent, (const uint8_t *)ns->files[slot].text))
+            return false;
+        ns->extents[slot] = extent;
+        ns->attrs[slot].regular_payload = true;
+        memset(ns->files[slot].text, 0, LINE_SIZE);
+    }
+    set_metadata(ns, slot, metadata);
+    return publish(ns, slot, NO_SLOT);
 }
 
 static const char package_marker[] = ".solin-packages";
@@ -1452,7 +1707,7 @@ static bool package_stage_source(struct extent *extent, unsigned source, unsigne
         return stage_payload(extent, (const uint8_t *)store_files()[source].text + offset);
     if (!load_map(input, &source_map))
         return false;
-    pending_map = (struct block_map){0};
+    memset(&pending_map, 0, sizeof(pending_map));
     for (unsigned pos = 0; pos < extent->size; pos += BLOCK_BYTES) {
         unsigned size = smaller(BLOCK_BYTES, extent->size - pos);
         if (read_payload(&source_map, source_page, offset + pos, size) != (int)size)
@@ -2036,6 +2291,26 @@ bool store_write_file(const struct path *path, const void *buffer, unsigned size
     return write_file_mode(path, buffer, size, executable, false, now);
 }
 
+bool store_open_file(const struct path *path, unsigned mode, uint32_t now)
+{
+    out_of_space = false;
+    if (!valid_target(path) || store_directory(path->slot) || store_symlink(path->slot))
+        return false;
+    unsigned slot = target_slot(path);
+    struct namespace_state *ns = slot < FILE_COUNT ? edit() : NULL;
+    if (!ns || !set_entry(ns, path->parent, path->name, slot, "", false,
+                         (struct extent){0}, true, now))
+        return false;
+    struct store_metadata metadata = path->slot == NO_SLOT
+        ? (struct store_metadata){.mode = mode} : store_metadata(path->slot);
+    if (path->slot != NO_SLOT && metadata.mode == STORE_DEFAULT_MODE)
+        metadata.mode = store_executable(slot) ? 0755 : 0644;
+    metadata.modified = now;
+    metadata.nanoseconds = 0;
+    set_metadata(ns, slot, &metadata);
+    return publish(ns, slot, NO_SLOT);
+}
+
 bool store_publish_data(const struct path *path, const void *buffer, unsigned size, uint32_t now)
 {
     return write_file_mode(path, buffer, size, false, true, now);
@@ -2049,7 +2324,7 @@ static bool copy_file(unsigned source, const struct path *destination, unsigned 
     struct namespace_state *ns = edit();
     if (!ns || !load_map(old, &source_map))
         return false;
-    pending_map = (struct block_map){0};
+    memset(&pending_map, 0, sizeof(pending_map));
     uint32_t hash = hash_start;
     for (unsigned pos = 0; pos < extent.size; pos += BLOCK_BYTES) {
         unsigned chunk = pos / BLOCK_BYTES;
@@ -2133,8 +2408,6 @@ int store_stream_read(unsigned slot, void *buffer, unsigned offset, unsigned cou
         memcpy(buffer, text + offset, count);
         return count;
     }
-    if (file)
-        return read_payload(&file->map, buffer, offset, count);
     return load_map(e, &source_map) ? read_payload(&source_map, buffer, offset, count) : -1;
 }
 
@@ -2165,6 +2438,38 @@ static bool stage_stream_pages(const struct block_map *map, const char *text, co
     return true;
 }
 
+static bool publish_stream(struct namespace_state *ns, unsigned slot, struct extent extent,
+                           uint32_t now)
+{
+    if (!save_map(&extent))
+        return false;
+    struct path path = {.parent = store_parent(slot), .slot = slot};
+    memcpy(path.name, store_files()[slot].name, NAME_SIZE);
+    if (!set_entry(ns, path.parent, path.name, slot, "", false, extent, true, now))
+        return false;
+    if (entry_extension(&store_files()[slot]).magic) {
+        struct store_metadata metadata = store_metadata(slot);
+        metadata.modified = now;
+        metadata.nanoseconds = 0;
+        set_metadata(ns, slot, &metadata);
+    }
+    return publish(ns, slot, NO_SLOT);
+}
+
+static bool publish_held_stream(struct held_file *file, struct extent extent)
+{
+    if (!save_map(&extent))
+        return false;
+    memset(scratch_ownership, 0, sizeof(scratch_ownership));
+    if (!map_ownership(&extent, &pending_map, scratch_ownership))
+        return false;
+    memcpy(file->pinned, scratch_ownership, sizeof(file->pinned));
+    file->extent = extent;
+    file->size = extent.size;
+    memset(file->text, 0, sizeof(file->text));
+    return true;
+}
+
 static bool write_stream(unsigned slot, const void *buffer, unsigned offset, unsigned count,
                          uint32_t now)
 {
@@ -2174,23 +2479,17 @@ static bool write_stream(unsigned slot, const void *buffer, unsigned offset, uns
     struct extent extent = {.size = size > end ? size : end};
     if (file) {
         begin_allocation();
-        if (!stage_stream_pages(&file->map, file->extent.size ? NULL : file->text, buffer, offset, end))
+        if (!load_map(&file->extent, &source_map) ||
+            !stage_stream_pages(&source_map, file->extent.size ? NULL : file->text, buffer, offset, end))
             return false;
-        file->extent = extent;
-        file->map = pending_map;
-        file->size = extent.size;
-        return true;
+        return publish_held_stream(file, extent);
     }
 
     struct namespace_state *ns = edit();
     const struct extent *old = &namespaces[active].extents[slot];
-    if (!ns || !load_map(old, &source_map) ||
-        !stage_stream_pages(&source_map, old->size ? NULL : store_files()[slot].text, buffer, offset, end) ||
-        !save_map(&extent))
-        return false;
-    struct path path = {.parent = store_parent(slot), .slot = slot};
-    memcpy(path.name, store_files()[slot].name, NAME_SIZE);
-    return put(ns, &path, slot, "", false, extent, true, now);
+    return ns && load_map(old, &source_map) &&
+           stage_stream_pages(&source_map, old->size ? NULL : store_files()[slot].text, buffer, offset, end) &&
+           publish_stream(ns, slot, extent, now);
 }
 
 bool store_stream_write(unsigned slot, const void *buffer, unsigned offset, unsigned count,
@@ -2203,6 +2502,70 @@ bool store_stream_write(unsigned slot, const void *buffer, unsigned offset, unsi
         return true;
     return out_of_space && reclaim_for_write() && write_stream(slot, buffer, offset, count, now);
 }
+
+static bool stage_stream_resize(const struct block_map *map, const char *text,
+                                unsigned old_size, unsigned size)
+{
+    pending_map = *map;
+    if (text && *text && size) {
+        memset(transfer_page, 0, sizeof(transfer_page));
+        memcpy(transfer_page, text, smaller(old_size, size));
+        return stage_page(0);
+    }
+    if (size >= old_size)
+        return true;
+    /* A later extension must see zeros even within the previously final block. */
+    unsigned chunk = size / BLOCK_BYTES, prefix = size % BLOCK_BYTES;
+    if (prefix && map->blocks[chunk]) {
+        if (!read_page(map, chunk))
+            return false;
+        memset(transfer_page + prefix, 0, BLOCK_BYTES - prefix);
+        if (!stage_page(chunk))
+            return false;
+    }
+    for (unsigned i = chunk + (prefix != 0); i < FILE_BLOCKS; ++i) {
+        pending_map.blocks[i] = 0;
+        pending_map.checksums[i] = 0;
+    }
+    return true;
+}
+
+static bool truncate_stream(unsigned slot, unsigned size, uint32_t now)
+{
+    struct held_file *file = held_for(slot);
+    struct extent extent = {.size = size};
+    if (file) {
+        begin_allocation();
+        if (!load_map(&file->extent, &source_map) ||
+            !stage_stream_resize(&source_map, file->extent.size ? NULL : file->text, file->size, size))
+            return false;
+        return publish_held_stream(file, extent);
+    }
+    struct namespace_state *ns = edit();
+    const struct extent *old = &namespaces[active].extents[slot];
+    return ns && load_map(old, &source_map) &&
+           stage_stream_resize(&source_map, old->size ? NULL : store_files()[slot].text,
+                               store_file_size(slot), size) &&
+           publish_stream(ns, slot, extent, now);
+}
+
+bool store_stream_truncate(unsigned slot, unsigned size, uint32_t now)
+{
+    out_of_space = false;
+    if (!mounted || write_failed || slot >= FILE_COUNT || size > FILE_MAX ||
+        (!held_for(slot) && (!store_files()[slot].name[0] || store_directory(slot))))
+        return false;
+    if (store_stream_size(slot) == size || truncate_stream(slot, size, now))
+        return true;
+    return out_of_space && reclaim_for_write() && truncate_stream(slot, size, now);
+}
+
+#ifndef SOLIN_IMAGE_TOOL
+bool store_sync(void)
+{
+    return mounted && !write_failed && block_sync();
+}
+#endif
 
 #ifdef SOLIN_IMAGE_TOOL
 unsigned store_system_release(void)

@@ -30,12 +30,15 @@ exit 1
 
 def cut_power(volume, config, *, during_boot=False, guest_command="mv replacement current"):
     name = "solin-interrupt-" + uuid.uuid4().hex
+    ram_mib = subprocess.check_output(
+        ["docker", "run", "--rm", "--entrypoint", "cat", IMAGE, "/usr/share/solin/ram-mib"], text=True,
+    ).strip()
     # Limit the injected fault to a filesystem root checkpoint.
     command = [
         "docker", "run", "--rm", "-i", "--name", name, "--network", "none",
         "-v", volume + ":/data", "-v", str(config) + ":/fault.cfg:ro",
         "--entrypoint", "qemu-system-aarch64", IMAGE,
-        "-machine", "virt,gic-version=2,highmem-ecam=off", "-device", "i6300esb,addr=1", "-cpu", "cortex-a53", "-m", "128M",
+        "-machine", "virt,gic-version=2,highmem-ecam=off", "-device", "i6300esb,addr=1", "-cpu", "cortex-a53", "-m", ram_mib + "M",
         "-nodefaults", "-display", "none", "-serial", "stdio", "-nic", "none",
         "-qmp", "tcp:127.0.0.1:4444,server=on,wait=off",
         "-global", "virtio-mmio.force-legacy=false",

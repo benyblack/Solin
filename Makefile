@@ -59,3 +59,10 @@ install-htop: build
 		docker build --platform linux/arm64 -f tools/htop.Dockerfile --output "type=local,dest=$$files" tools; \
 		docker run --rm --platform linux/arm64 --network none -v "$(SOLIN_VOLUME):/data" \
 			--mount "type=bind,source=$$files,target=/htop-files,readonly" solin-vm install-htop
+
+.PHONY: install-linux-apps install-tar install-sqlite3 install-curl
+install-linux-apps install-tar install-sqlite3 install-curl: build
+	@set -eu; files=$$(mktemp -d); trap 'rm -rf "$$files"' EXIT; \
+		docker build --platform linux/arm64 -f tools/linux-apps.Dockerfile --output "type=local,dest=$$files" tools; \
+		docker run --rm --platform linux/arm64 --network none -v "$(SOLIN_VOLUME):/data" \
+			--mount "type=bind,source=$$files,target=/linux-apps,readonly" solin-vm $@

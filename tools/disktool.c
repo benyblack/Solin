@@ -210,7 +210,7 @@ int main(int argc, char **argv)
         return 0;
     }
     if (argc == 3 && strcmp(argv[1], "mark-release") == 0)
-        return store_set_system_release(14) && fclose(disk) == 0 ? 0 : error("Cannot mark system release.");
+        return store_set_system_release(15) && fclose(disk) == 0 ? 0 : error("Cannot mark system release.");
     if (argc == 5 && strcmp(argv[1], "rename") == 0)
         return rename_file(argv[3], argv[4]);
     bool directory = strcmp(argv[1], "mkdir") == 0;
@@ -271,7 +271,7 @@ int main(int argc, char **argv)
         return error("Cannot open input.");
     size_t size = fread(input, 1, FILE_MAX, source);
     if (fgetc(source) != EOF || ferror(source))
-        return error("Unreadable input or file exceeds 2 MiB.");
+        return error("Unreadable input or file exceeds 8 MiB.");
     struct program program;
     if (!regular && (!program_parse(input, size, &program) ||
                      (size > PROGRAM_MAX && program.abi != PROGRAM_LINUX)))

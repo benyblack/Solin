@@ -14,6 +14,7 @@ enum {
     AT_FDCWD = -100,
     AT_SYMLINK_NOFOLLOW = 0x100,
     AT_EACCESS = 0x200,
+    AT_REMOVEDIR = 0x200,
     AT_NO_AUTOMOUNT = 0x800,
     AT_EMPTY_PATH = 0x1000,
 };
@@ -32,6 +33,7 @@ enum {
     O_NOFOLLOW = 0100000,
     O_LARGEFILE = 0400000,
     O_CLOEXEC = 02000000,
+    O_PATH = 010000000,
 };
 
 enum {
@@ -40,6 +42,8 @@ enum {
     F_SETFD = 2,
     F_GETFL = 3,
     F_SETFL = 4,
+    F_GETLK = 5,
+    F_SETLK = 6,
     F_DUPFD_CLOEXEC = 1030,
     FD_CLOEXEC = 1,
 };
@@ -80,11 +84,20 @@ struct linux_iovec {
     size_t size;
 };
 
+struct linux_flock {
+    int16_t type, whence;
+    int64_t start, length;
+    int32_t pid;
+};
+
 struct linux_path {
     struct path disk;
     procfs_node proc;
     enum procfs_type type;
 };
+
+enum { UTIME_NOW = 1073741823, UTIME_OMIT = 1073741822 };
+struct linux_timespec { int64_t seconds, nanoseconds; };
 
 /* Import the full vector before a readv buffer can overwrite part of it. */
 static struct linux_iovec vectors[1024];
@@ -92,6 +105,8 @@ static struct linux_iovec vectors[1024];
 _Static_assert(sizeof(struct linux_stat) == 128 && offsetof(struct linux_stat, size) == 48,
                "AArch64 stat layout");
 _Static_assert(offsetof(struct linux_dirent, name) == 19, "Linux getdents64 layout");
+_Static_assert(sizeof(struct linux_flock) == 32 && offsetof(struct linux_flock, pid) == 24,
+               "AArch64 flock layout");
 
 long linux_file_result(long result)
 {
@@ -105,6 +120,8 @@ long linux_file_result(long result)
     case SOLIN_FILE_NAME_TOO_LONG: return -LINUX_ENAMETOOLONG;
     case SOLIN_FILE_EXISTS: return -LINUX_EEXIST;
     case SOLIN_FILE_NOT_EMPTY: return -LINUX_ENOTEMPTY;
+    case SOLIN_FILE_ROOT: return -LINUX_EBUSY;
+    case SOLIN_FILE_DIRECTORY_ALIAS: return -LINUX_EINVAL;
     case SOLIN_FILE_BUSY: return -LINUX_EBUSY;
     case SOLIN_FILE_INVALID: return -LINUX_EINVAL;
     case SOLIN_FILE_FULL: return -LINUX_ENOSPC;
@@ -112,12 +129,9 @@ long linux_file_result(long result)
     case SOLIN_FD_TABLE_FULL: return -LINUX_EMFILE;
     case SOLIN_FD_BROKEN_PIPE: return -LINUX_EPIPE;
     case FD_NOT_SEEKABLE: return -LINUX_ESPIPE;
-    case SOLIN_NET_UNREACHABLE: return -LINUX_ENETUNREACH;
-    case SOLIN_NET_DOWN: return -LINUX_ENETDOWN;
-    case SOLIN_NET_ADDRESS_NOT_AVAILABLE: return -LINUX_EADDRNOTAVAIL;
-    case SOLIN_NET_CONNECTION_RESET: return -LINUX_ECONNRESET;
-    case SOLIN_NET_NOT_CONNECTED: return -LINUX_ENOTCONN;
-    case SOLIN_NET_CONNECTION_REFUSED: return -LINUX_ECONNREFUSED;
+    case FD_LOCK_CONFLICT: return -LINUX_EAGAIN;
+    case FD_LOCK_FULL: return -LINUX_ENOLCK;
+    case FD_LOCK_OVERFLOW: return -LINUX_EOVERFLOW;
     default: return -LINUX_EIO;
     }
 }
@@ -135,9 +149,9 @@ static long linux_get_name(uintptr_t address, char name[SOLIN_PATH_MAX])
 }
 
 static long linux_disk_lookup(unsigned cwd, const char *name, bool directory_suffix,
-                              struct path *path)
+                              bool follow, struct path *path, const char **suffix)
 {
-    const char *error = store_lookup_at(cwd, name, directory_suffix, path);
+    const char *error = store_walk_at(cwd, name, directory_suffix, follow, path, suffix);
     if (!error)
         return 0;
     if (!strcmp(error, "Not a directory."))
@@ -168,7 +182,9 @@ static const char *proc_mount(unsigned cwd, const char *name)
                 memcpy(prefix, name, length);
                 prefix[length] = 0;
                 struct path path;
-                if (!linux_disk_lookup(cwd, prefix, false, &path) && path.slot == ROOT_SLOT)
+                const char *suffix;
+                if (!linux_disk_lookup(cwd, prefix, false, false, &path, &suffix) &&
+                    !suffix && path.slot == ROOT_SLOT)
                     return end;
             }
         }
@@ -183,7 +199,7 @@ static long linux_lookup_path(unsigned cwd, procfs_node node, const char *name,
     if (*name == '/')
         node = 0;
     bool follow_node = false;
-    unsigned links = 0;
+    unsigned links = 0, proc_links = 0;
     char link_path[SOLIN_PATH_MAX];
     for (;;) {
         if (!node) {
@@ -191,8 +207,27 @@ static long linux_lookup_path(unsigned cwd, procfs_node node, const char *name,
             if (!*name)
                 name = "/";
             const char *mount = proc_mount(cwd, name);
-            if (!mount)
-                return linux_disk_lookup(cwd, name, directory_suffix, &path->disk);
+            if (!mount) {
+                const char *suffix;
+                long result = linux_disk_lookup(cwd, name, directory_suffix, follow,
+                                                &path->disk, &suffix);
+                if (result < 0 || !suffix)
+                    return result;
+                if (links++ == 40)
+                    return -LINUX_ELOOP;
+                char target[SOLIN_PATH_MAX];
+                result = store_readlink(path->disk.slot, target, sizeof(target));
+                if (result <= 0)
+                    return -LINUX_EIO;
+                size_t tail = strlen(suffix) + 1;
+                if ((size_t)result + tail > sizeof(target))
+                    return -LINUX_ENAMETOOLONG;
+                memcpy(target + result, suffix, tail);
+                memcpy(link_path, target, result + tail);
+                name = link_path;
+                cwd = path->disk.parent;
+                continue;
+            }
             node = PROCFS_ROOT;
             name = mount;
         }
@@ -201,7 +236,7 @@ static long linux_lookup_path(unsigned cwd, procfs_node node, const char *name,
         if (result < 0)
             return linux_file_result(result);
         if (path->type == PROCFS_SYMLINK && follow_node) {
-            if (links++ == 8)
+            if (links++ == 40 || proc_links++ == 8)
                 return -LINUX_ELOOP;
             char target[SOLIN_PATH_MAX];
             result = procfs_readlink(node, target, sizeof(target));
@@ -282,6 +317,19 @@ static long linux_existing_path(struct fd_table *table, unsigned cwd, int dirfd,
     return result < 0 ? result : !path->proc && path->disk.slot == NO_SLOT ? -LINUX_ENOENT : 0;
 }
 
+long linux_executable_path(struct fd_table *table, unsigned cwd, uintptr_t address,
+                           struct path *disk)
+{
+    struct linux_path path;
+    long result = linux_existing_path(table, cwd, AT_FDCWD, address, true, &path);
+    if (result < 0)
+        return result;
+    if (path.proc || (store_explicit_mode(path.disk.slot) && !store_executable(path.disk.slot)))
+        return -LINUX_EACCES;
+    *disk = path.disk;
+    return 0;
+}
+
 long linux_disk_path(struct fd_table *table, unsigned cwd, int dirfd, uintptr_t address,
                      struct path *disk, bool directory_suffix)
 {
@@ -289,10 +337,20 @@ long linux_disk_path(struct fd_table *table, unsigned cwd, int dirfd, uintptr_t 
     long result = linux_get_name(address, name);
     if (result < 0)
         return result;
+    bool trailing_slash = result > 1 && name[result - 1] == '/';
+    if (trailing_slash)
+        while (result > 1 && name[result - 1] == '/')
+            name[--result] = 0;
     struct linux_path path;
     result = linux_lookup(table, cwd, dirfd, name, false, directory_suffix, &path);
     if (path.proc)
         return -LINUX_EROFS;
+    if (!result && trailing_slash && !directory_suffix) {
+        if (path.disk.slot == NO_SLOT)
+            return -LINUX_ENOENT;
+        if (!store_directory(path.disk.slot))
+            return -LINUX_ENOTDIR;
+    }
     if (!result)
         *disk = path.disk;
     return result;
@@ -300,17 +358,23 @@ long linux_disk_path(struct fd_table *table, unsigned cwd, int dirfd, uintptr_t 
 
 static unsigned solin_status_flags(unsigned flags)
 {
+    if (flags & O_PATH)
+        return FD_PATH_ONLY;
     return (flags & O_NONBLOCK ? FD_NONBLOCK : 0) |
            (flags & O_APPEND ? SOLIN_FD_APPEND : 0);
 }
 
 static long linux_openat(struct fd_table *table, unsigned cwd, int dirfd, uintptr_t address,
-                         unsigned flags)
+                         unsigned flags, unsigned mode)
 {
     const unsigned supported = O_ACCMODE | O_CREAT | O_EXCL | O_NOCTTY | O_TRUNC | O_APPEND |
-        O_NONBLOCK | O_DIRECTORY | O_NOFOLLOW | O_LARGEFILE | O_CLOEXEC;
+        O_NONBLOCK | O_DIRECTORY | O_NOFOLLOW | O_LARGEFILE | O_CLOEXEC | O_PATH;
+    if (flags & ~supported)
+        return -LINUX_EINVAL;
+    if (flags & O_PATH)
+        flags &= O_PATH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC;
     unsigned access = flags & O_ACCMODE;
-    if ((flags & ~supported) || access == O_ACCMODE)
+    if (access == O_ACCMODE)
         return -LINUX_EINVAL;
     char name[SOLIN_PATH_MAX];
     struct linux_path path;
@@ -329,9 +393,13 @@ static long linux_openat(struct fd_table *table, unsigned cwd, int dirfd, uintpt
             return -LINUX_ELOOP;
         if ((flags & O_DIRECTORY) && !directory)
             return -LINUX_ENOTDIR;
+        if ((flags & O_PATH) && !directory)
+            return -LINUX_EOPNOTSUPP;
         if (access || (flags & (O_CREAT | O_TRUNC)))
             return directory ? -LINUX_EISDIR : -LINUX_EROFS;
         result = fd_open_proc(table, path.proc, directory, solin_status_flags(flags));
+    } else if (store_symlink(path.disk.slot)) {
+        return -LINUX_ELOOP;
     } else if ((flags & O_DIRECTORY) && !store_directory(path.disk.slot)) {
         return path.disk.slot == NO_SLOT ? -LINUX_ENOENT : -LINUX_ENOTDIR;
     } else if (store_directory(path.disk.slot)) {
@@ -339,16 +407,42 @@ static long linux_openat(struct fd_table *table, unsigned cwd, int dirfd, uintpt
             return -LINUX_EISDIR;
         result = fd_open_directory(table, path.disk.slot, solin_status_flags(flags));
     } else {
+        if (flags & O_PATH)
+            return path.disk.slot == NO_SLOT ? -LINUX_ENOENT : -LINUX_EOPNOTSUPP;
         if ((access || (flags & (O_CREAT | O_TRUNC))) &&
             (kernel_boot_protected(&path.disk) || store_package_protected(&path.disk)))
             return -LINUX_EBUSY;
         unsigned open_flags = solin_status_flags(flags) |
             (access == O_WRONLY ? SOLIN_FD_WRONLY : access == O_RDWR ? SOLIN_FD_RDWR : 0) |
             (flags & O_CREAT ? SOLIN_FD_CREAT : 0) | (flags & O_TRUNC ? SOLIN_FD_TRUNC : 0);
-        result = fd_open_file(table, &path.disk, open_flags);
+        result = fd_open_file_mode(table, &path.disk, open_flags, mode);
     }
     if (result >= 0)
         table->close_on_exec[result] = (flags & O_CLOEXEC) != 0;
+    return linux_file_result(result);
+}
+
+static long linux_record_lock(struct fd_table *table, int fd, uintptr_t address, bool query)
+{
+    struct linux_flock flock;
+    if (!user_range(address, sizeof(flock), query))
+        return -LINUX_EFAULT;
+    memcpy(&flock, (const void *)address, sizeof(flock));
+    if (flock.type < FD_LOCK_READ || flock.type > FD_LOCK_UNLOCK)
+        return -LINUX_EINVAL;
+    struct fd_lock_range range = {.type = flock.type, .whence = flock.whence,
+        .start = flock.start, .length = flock.length};
+    long result = fd_record_lock(table, fd, &range, query);
+    if (!result && query) {
+        flock.type = range.type;
+        if (range.type != FD_LOCK_UNLOCK) {
+            flock.whence = range.whence;
+            flock.start = range.start;
+            flock.length = range.length;
+            flock.pid = range.pid;
+        }
+        memcpy((void *)address, &flock, sizeof(flock));
+    }
     return linux_file_result(result);
 }
 
@@ -357,6 +451,9 @@ static long linux_fcntl(struct fd_table *table, int fd, unsigned command, uintpt
     long flags = fd_get_flags(table, fd);
     if (flags < 0)
         return linux_file_result(flags);
+    if ((flags & FD_PATH_ONLY) && command != F_GETFD && command != F_SETFD &&
+        command != F_GETFL && command != F_DUPFD && command != F_DUPFD_CLOEXEC)
+        return -LINUX_EBADF;
     switch (command) {
     case F_DUPFD:
     case F_DUPFD_CLOEXEC: {
@@ -373,6 +470,8 @@ static long linux_fcntl(struct fd_table *table, int fd, unsigned command, uintpt
         table->close_on_exec[fd] = (arg & FD_CLOEXEC) != 0;
         return 0;
     case F_GETFL: {
+        if (flags & FD_PATH_ONLY)
+            return O_PATH | O_DIRECTORY;
         struct fd_info info;
         fd_get_info(table, fd, &info);
         return (flags & SOLIN_FD_WRONLY ? O_WRONLY : flags & SOLIN_FD_RDWR ? O_RDWR : 0) |
@@ -382,6 +481,9 @@ static long linux_fcntl(struct fd_table *table, int fd, unsigned command, uintpt
     }
     case F_SETFL:
         return linux_file_result(fd_set_flags(table, fd, solin_status_flags(arg)));
+    case F_GETLK:
+    case F_SETLK:
+        return linux_record_lock(table, fd, arg, command == F_GETLK);
     default:
         return -LINUX_EINVAL;
     }
@@ -450,12 +552,19 @@ static long linux_stat_info(const struct fd_info *info, uintptr_t address)
         .ino = disk_file ? info->slot + 1 : 0,
         .mode = modes[info->type] | (info->executable ? 0111 : 0),
         .nlink = 1,
+        .uid = info->uid, .gid = info->gid,
         .rdev = info->type == FD_TERMINAL ? (5 << 8) | 1 : 0,
         .size = info->size,
         .blksize = SOLIN_PAGE_SIZE,
         .blocks = (info->size + 511u) / 512u,
         .atime = info->modified, .mtime = info->modified, .ctime = info->modified,
+        .atime_nsec = info->nanoseconds, .mtime_nsec = info->nanoseconds,
+        .ctime_nsec = info->nanoseconds,
     };
+    if (disk_file && info->mode != STORE_DEFAULT_MODE)
+        stat.mode = (stat.mode & 0170000u) | info->mode;
+    if (disk_file && store_symlink(info->slot))
+        stat.mode = MODE_SYMLINK | 0777;
     if (disk_file && info->slot < FILE_COUNT && !store_files()[info->slot].name[0])
         stat.nlink = 0;
     memcpy((void *)address, &stat, sizeof(stat));
@@ -495,10 +604,14 @@ static long linux_fstatat(struct fd_table *table, unsigned cwd, int dirfd, uintp
     }
     if (slot == NO_SLOT)
         return -LINUX_ENOENT;
+    struct store_metadata metadata = store_metadata(slot);
     const struct fd_info info = {
         .type = store_directory(slot) ? FD_DIRECTORY : FD_FILE,
         .slot = slot,
-        .modified = store_modified(slot),
+        .modified = metadata.modified,
+        .nanoseconds = metadata.nanoseconds,
+        .uid = metadata.uid, .gid = metadata.gid,
+        .mode = metadata.mode,
         .size = store_file_size(slot),
         .executable = store_executable(slot),
     };
@@ -582,7 +695,7 @@ static long linux_disk_getdents(struct fd_table *table, int fd, unsigned directo
                 continue;
             }
             inode = slot + 1;
-            type = store_directory(slot) ? DT_DIR : DT_REG;
+            type = store_directory(slot) ? DT_DIR : store_symlink(slot) ? DT_SYMLINK : DT_REG;
         }
         size_t bytes = linux_copy_dirent(buffer + used, count - used, name, inode, type, pos + 1);
         if (!bytes)
@@ -596,6 +709,9 @@ static long linux_disk_getdents(struct fd_table *table, int fd, unsigned directo
 
 static long linux_getdents(struct fd_table *table, int fd, uintptr_t buffer, size_t count)
 {
+    long flags = fd_get_flags(table, fd);
+    if (flags >= 0 && (flags & FD_PATH_ONLY))
+        return -LINUX_EBADF;
     struct fd_info info;
     long result = fd_get_info(table, fd, &info);
     if (result < 0)
@@ -667,7 +783,8 @@ static long linux_access(struct fd_table *table, unsigned cwd, int dirfd, uintpt
             return -LINUX_EROFS;
         return (mode & 1u) && path.type == PROCFS_FILE ? -LINUX_EACCES : 0;
     }
-    if ((mode & 1u) && !store_directory(path.disk.slot) && !store_executable(path.disk.slot))
+    if ((mode & 1u) && !store_directory(path.disk.slot) && !store_symlink(path.disk.slot) &&
+        !store_executable(path.disk.slot))
         return -LINUX_EACCES;
     if ((mode & 2u) && (kernel_boot_protected(&path.disk) || store_package_protected(&path.disk)))
         return -LINUX_EACCES;
@@ -681,12 +798,16 @@ static long linux_readlinkat(struct fd_table *table, unsigned cwd, int dirfd, ui
     long result = linux_existing_path(table, cwd, dirfd, name, false, &path);
     if (result < 0)
         return result;
-    if (!path.proc || path.type != PROCFS_SYMLINK || !count || count > (UINT32_MAX >> 1))
+    if ((path.proc ? path.type != PROCFS_SYMLINK : !store_symlink(path.disk.slot)) ||
+        !count || count > (UINT32_MAX >> 1))
         return -LINUX_EINVAL;
     char target[SOLIN_PATH_MAX];
     if (count > sizeof(target))
         count = sizeof(target);
-    result = procfs_readlink(path.proc, target, count);
+    result = path.proc ? procfs_readlink(path.proc, target, count) :
+             store_readlink(path.disk.slot, target, count);
+    if (!path.proc && result < 0)
+        return -LINUX_EIO;
     if (result < 0)
         return linux_file_result(result);
     if (!user_range(buffer, result, true))
@@ -695,28 +816,198 @@ static long linux_readlinkat(struct fd_table *table, unsigned cwd, int dirfd, ui
     return result;
 }
 
-static long linux_io_result(struct fd_table *table, int fd, long result)
+static bool protected_path(const struct path *path)
 {
-    if (result == SOLIN_FD_BLOCKED && (fd_get_flags(table, fd) & FD_NONBLOCK))
-        return -LINUX_EAGAIN;
-    /* TCP and the filesystem use overlapping native error numbers. */
-    if (result < 0 && result != SOLIN_FD_BLOCKED) {
-        struct fd_info info;
-        if (fd_get_info(table, fd, &info) == 0 && info.type == FD_SOCKET) {
-            switch (result) {
-            case SOLIN_NET_NO_DEVICE: return -LINUX_ENODEV;
-            case SOLIN_NET_INVALID: return -LINUX_EINVAL;
-            case SOLIN_NET_TIMED_OUT: return -LINUX_ETIMEDOUT;
-            }
+    return kernel_boot_protected(path) || store_package_protected(path);
+}
+
+static long linux_mkdirat(struct fd_table *table, unsigned cwd, int dirfd, uintptr_t name,
+                          unsigned mode)
+{
+    struct path path;
+    long result = linux_disk_path(table, cwd, dirfd, name, &path, true);
+    if (result < 0)
+        return result;
+    if (path.slot != NO_SLOT)
+        return -LINUX_EEXIST;
+    if (protected_path(&path))
+        return -LINUX_EBUSY;
+    return store_create_directory(&path, mode, wall_seconds()) ? 0 :
+        linux_file_result(file_mutation_error());
+}
+
+static long linux_unlinkat(struct fd_table *table, unsigned cwd, int dirfd, uintptr_t name,
+                           unsigned flags)
+{
+    if (flags & ~AT_REMOVEDIR)
+        return -LINUX_EINVAL;
+    struct path path;
+    long result = linux_disk_path(table, cwd, dirfd, name, &path, false);
+    if (result < 0)
+        return result;
+    if (path.slot == NO_SLOT)
+        return -LINUX_ENOENT;
+    bool directory = store_directory(path.slot);
+    if (directory != (flags == AT_REMOVEDIR))
+        return directory ? -LINUX_EISDIR : -LINUX_ENOTDIR;
+    return linux_file_result(file_remove_path(&path));
+}
+
+static long linux_symlinkat(struct fd_table *table, unsigned cwd, uintptr_t target, int dirfd,
+                            uintptr_t name)
+{
+    char link[SOLIN_PATH_MAX];
+    long result = linux_get_name(target, link);
+    if (result <= 0)
+        return result ? result : -LINUX_ENOENT;
+    struct path path;
+    result = linux_disk_path(table, cwd, dirfd, name, &path, false);
+    if (result < 0)
+        return result;
+    if (path.slot != NO_SLOT)
+        return -LINUX_EEXIST;
+    if (protected_path(&path))
+        return -LINUX_EBUSY;
+    return store_create_symlink(&path, link, wall_seconds()) ? 0 :
+        linux_file_result(file_mutation_error());
+}
+
+static long metadata_path(struct fd_table *table, unsigned cwd, int dirfd, uintptr_t name,
+                          unsigned flags, struct path *path)
+{
+    if (name) {
+        char buffer[SOLIN_PATH_MAX];
+        long result = linux_get_name(name, buffer);
+        if (result < 0)
+            return result;
+        if (result || !(flags & AT_EMPTY_PATH)) {
+            struct linux_path resolved;
+            result = linux_lookup(table, cwd, dirfd, buffer, !(flags & AT_SYMLINK_NOFOLLOW),
+                                  false, &resolved);
+            if (resolved.proc)
+                return -LINUX_EROFS;
+            if (result < 0)
+                return result;
+            *path = resolved.disk;
+            return path->slot == NO_SLOT ? -LINUX_ENOENT : 0;
         }
     }
+
+    unsigned slot = cwd;
+    if (dirfd != AT_FDCWD || !name) {
+        struct fd_info info;
+        long result = fd_get_info(table, dirfd, &info);
+        if (result < 0)
+            return linux_file_result(result);
+        if (!name && (fd_get_flags(table, dirfd) & FD_PATH_ONLY))
+            return -LINUX_EBADF;
+        if (info.proc_node)
+            return -LINUX_EROFS;
+        if (info.type != FD_FILE && info.type != FD_DIRECTORY)
+            return -LINUX_EOPNOTSUPP;
+        slot = info.slot;
+    }
+    *path = (struct path){.slot = slot, .parent = store_parent(slot)};
+    if (slot < FILE_COUNT)
+        memcpy(path->name, store_files()[slot].name, NAME_SIZE);
+    return 0;
+}
+
+static long linux_chmod(struct fd_table *table, unsigned cwd, int dirfd, uintptr_t name,
+                        unsigned mode, unsigned flags)
+{
+    if (flags & ~(AT_SYMLINK_NOFOLLOW | AT_EMPTY_PATH))
+        return -LINUX_EINVAL;
+    struct path path;
+    long result = metadata_path(table, cwd, dirfd, name, flags, &path);
+    if (result < 0)
+        return result;
+    if (protected_path(&path) || path.slot == ROOT_SLOT)
+        return -LINUX_EBUSY;
+    struct store_metadata metadata = store_metadata(path.slot);
+    if (metadata.symlink)
+        return -LINUX_EOPNOTSUPP;
+    metadata.mode = mode & 07777;
+    return store_set_metadata(path.slot, &metadata) ? 0 : linux_file_result(file_mutation_error());
+}
+
+static long linux_chown(struct fd_table *table, unsigned cwd, int dirfd, uintptr_t name,
+                        uint32_t owner, uint32_t group, unsigned flags)
+{
+    if (flags & ~(AT_SYMLINK_NOFOLLOW | AT_EMPTY_PATH))
+        return -LINUX_EINVAL;
+    struct path path;
+    long result = metadata_path(table, cwd, dirfd, name, flags, &path);
+    if (result < 0)
+        return result;
+    if (path.slot == ROOT_SLOT)
+        return (!owner || owner == UINT32_MAX) && (!group || group == UINT32_MAX)
+            ? 0 : -LINUX_EBUSY;
+    if (protected_path(&path))
+        return -LINUX_EBUSY;
+    struct store_metadata metadata = store_metadata(path.slot);
+    uint32_t uid = owner == UINT32_MAX ? metadata.uid : owner;
+    uint32_t gid = group == UINT32_MAX ? metadata.gid : group;
+    if (metadata.uid == uid && metadata.gid == gid)
+        return 0;
+    metadata.uid = uid;
+    metadata.gid = gid;
+    if (metadata.mode != STORE_DEFAULT_MODE && !store_directory(path.slot))
+        metadata.mode &= ~(04000u | ((metadata.mode & 0010u) ? 02000u : 0));
+    return store_set_metadata(path.slot, &metadata) ? 0 : linux_file_result(file_mutation_error());
+}
+
+static long linux_utimensat(struct fd_table *table, unsigned cwd, int dirfd, uintptr_t name,
+                            uintptr_t address, unsigned flags)
+{
+    if (flags & ~(AT_SYMLINK_NOFOLLOW | AT_EMPTY_PATH))
+        return -LINUX_EINVAL;
+    struct linux_timespec times[2] = {{.nanoseconds = UTIME_NOW}, {.nanoseconds = UTIME_NOW}};
+    if (address) {
+        if (!user_range(address, sizeof(times), false))
+            return -LINUX_EFAULT;
+        memcpy(times, (const void *)address, sizeof(times));
+    }
+    for (unsigned i = 0; i < 2; ++i) {
+        int64_t nsec = times[i].nanoseconds;
+        if (nsec < 0 || (nsec >= 1000000000 && nsec != UTIME_NOW && nsec != UTIME_OMIT))
+            return -LINUX_EINVAL;
+    }
+    if (times[0].nanoseconds == UTIME_OMIT && times[1].nanoseconds == UTIME_OMIT)
+        return 0;
+    struct path path;
+    long result = metadata_path(table, cwd, dirfd, name, flags, &path);
+    if (result < 0)
+        return result;
+    if (protected_path(&path) || path.slot == ROOT_SLOT)
+        return -LINUX_EBUSY;
+    if (times[1].nanoseconds == UTIME_OMIT)
+        return 0;
+    struct store_metadata metadata = store_metadata(path.slot);
+    metadata.modified = times[1].nanoseconds == UTIME_NOW ? wall_seconds() : times[1].seconds;
+    metadata.nanoseconds = times[1].nanoseconds == UTIME_NOW ? 0 : times[1].nanoseconds;
+    return store_set_metadata(path.slot, &metadata) ? 0 : linux_file_result(file_mutation_error());
+}
+
+static long linux_io_result(struct fd_table *table, int fd, long result)
+{
+    if (result >= 0)
+        return result;
+    bool nonblocking = (fd_get_flags(table, fd) & FD_NONBLOCK) != 0;
+    /* TCP and the filesystem use overlapping native error numbers. */
+    struct fd_info info;
+    if (fd_get_info(table, fd, &info) == 0 && info.type == FD_SOCKET)
+        return fd_linux_socket_result(result, nonblocking);
+    if (result == SOLIN_FD_BLOCKED && nonblocking)
+        return -LINUX_EAGAIN;
     return linux_file_result(result);
 }
 
 static long linux_io(struct fd_table *table, int fd, uintptr_t buffer, size_t count,
                      bool write, bool console_input)
 {
-    if (write ? !fd_can_write(table, fd) : fd_get_flags(table, fd) < 0)
+    long flags = fd_get_flags(table, fd);
+    if (flags < 0 || (flags & FD_PATH_ONLY) || (write && !fd_can_write(table, fd)))
         return -LINUX_EBADF;
     if (!user_range(buffer, count, !write))
         return -LINUX_EFAULT;
@@ -813,12 +1104,23 @@ bool linux_files_ready(struct fd_table *table, unsigned long call, int fd, bool 
     }
 }
 
-long linux_files_syscall(struct fd_table *table, unsigned *cwd, unsigned long call,
+long linux_files_syscall(struct fd_table *table, unsigned *cwd, unsigned umask, unsigned long call,
                          const uint64_t args[6], bool console_input)
 {
     uintptr_t a0 = args[0], a1 = args[1], a2 = args[2], a3 = args[3];
     switch (call) {
-    case LINUX_SYS_OPENAT: return linux_openat(table, *cwd, (int)a0, a1, a2);
+    case LINUX_SYS_OPENAT: return linux_openat(table, *cwd, (int)a0, a1, a2, a3 & 07777u & ~umask);
+    case LINUX_SYS_MKDIRAT: return linux_mkdirat(table, *cwd, (int)a0, a1, a2 & 07777u & ~umask);
+    case LINUX_SYS_UNLINKAT: return linux_unlinkat(table, *cwd, (int)a0, a1, a2);
+    case LINUX_SYS_SYMLINKAT: return linux_symlinkat(table, *cwd, a0, (int)a1, a2);
+    case LINUX_SYS_FCHMOD: return linux_chmod(table, *cwd, (int)a0, 0, a1, 0);
+    case LINUX_SYS_FCHMODAT: return a1 ? linux_chmod(table, *cwd, (int)a0, a1, a2, 0) : -LINUX_EFAULT;
+    case LINUX_SYS_FCHMODAT2:
+        return a1 ? linux_chmod(table, *cwd, (int)a0, a1, a2, a3) : -LINUX_EFAULT;
+    case LINUX_SYS_FCHOWN: return linux_chown(table, *cwd, (int)a0, 0, a1, a2, 0);
+    case LINUX_SYS_FCHOWNAT:
+        return a1 ? linux_chown(table, *cwd, (int)a0, a1, a2, a3, args[4]) : -LINUX_EFAULT;
+    case LINUX_SYS_UTIMENSAT: return linux_utimensat(table, *cwd, (int)a0, a1, a2, a3);
     case LINUX_SYS_CLOSE: return linux_file_result(fd_close(table, (int)a0));
     case LINUX_SYS_DUP: return linux_file_result(fd_dup(table, (int)a0, 0));
     case LINUX_SYS_DUP3: {
@@ -840,11 +1142,20 @@ long linux_files_syscall(struct fd_table *table, unsigned *cwd, unsigned long ca
     case LINUX_SYS_WRITEV:
         return linux_iov(table, (int)a0, a1, a2, call == LINUX_SYS_WRITEV, console_input);
     case LINUX_SYS_PREAD64:
+    case LINUX_SYS_PWRITE64: {
+        bool reading = call == LINUX_SYS_PREAD64;
         if ((int64_t)a3 < 0)
             return -LINUX_EINVAL;
-        if (!user_range(a1, a2, true))
+        if (!user_range(a1, a2, reading))
             return -LINUX_EFAULT;
-        return linux_file_result(fd_pread(table, (int)a0, (void *)a1, a2, a3));
+        return linux_file_result(reading ? fd_pread(table, (int)a0, (void *)a1, a2, a3) :
+                                             fd_pwrite(table, (int)a0, (const void *)a1, a2, a3));
+    }
+    case LINUX_SYS_FTRUNCATE:
+        return (int64_t)a1 < 0 ? -LINUX_EINVAL : linux_file_result(fd_truncate(table, (int)a0, a1));
+    case LINUX_SYS_FSYNC:
+    case LINUX_SYS_FDATASYNC:
+        return linux_file_result(fd_sync(table, (int)a0));
     case LINUX_SYS_SENDFILE: return linux_sendfile(table, (int)a0, (int)a1, a2, a3);
     case LINUX_SYS_NEWFSTATAT: return linux_fstatat(table, *cwd, (int)a0, a1, a2, a3);
     case LINUX_SYS_FSTAT: return linux_fstat(table, (int)a0, a1);

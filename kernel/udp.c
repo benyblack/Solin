@@ -1,11 +1,13 @@
 #include "udp.h"
 #include "fd.h"
 #include "ipv4.h"
+#include "solin.h"
 #include <string.h>
 
 enum {
     SOCKET_COUNT = 16,
     RECEIVE_DEPTH = 4,
+    SEND_DEPTH = 2,
     UDP_HEADER_BYTES = 8,
     EPHEMERAL_FIRST = 49152,
     EPHEMERAL_LAST = 65535,
@@ -24,8 +26,12 @@ struct udp_socket {
     bool used, dhcp;
     uint16_t port;
     uint32_t address;
+    struct solin_sockaddr_in peer;
     unsigned head, queued;
     struct datagram queue[RECEIVE_DEPTH];
+    unsigned send_head, send_queued;
+    uint64_t send_deadline;
+    struct datagram send_queue[SEND_DEPTH];
 };
 
 static struct udp_socket sockets[SOCKET_COUNT];
@@ -67,7 +73,9 @@ struct udp_socket *udp_open(bool dhcp)
             socket->dhcp = dhcp;
             socket->address = SOLIN_INADDR_ANY;
             socket->port = 0;
+            socket->peer = (struct solin_sockaddr_in){0};
             socket->head = socket->queued = 0;
+            socket->send_head = socket->send_queued = 0;
             return socket;
         }
     }
@@ -114,6 +122,34 @@ long udp_bind(struct udp_socket *socket, const struct solin_sockaddr_in *local)
     return 0;
 }
 
+long udp_connect(struct udp_socket *socket, const struct solin_sockaddr_in *peer)
+{
+    if (peer->family != SOLIN_AF_INET || !peer->port || socket->dhcp)
+        return SOLIN_NET_INVALID;
+    uint32_t hop;
+    int result = ipv4_route(peer->address, &hop);
+    if (result < 0)
+        return result;
+    if (!socket->port)
+        socket->port = ephemeral_port();
+    socket->peer = *peer;
+    /* Changing the peer also changes which datagrams this socket accepts. */
+    socket->head = socket->queued = 0;
+    return 0;
+}
+
+long udp_address(const struct udp_socket *socket, bool peer, struct solin_sockaddr_in *address)
+{
+    if (peer && !socket->peer.port)
+        return SOLIN_NET_NOT_CONNECTED;
+    uint32_t local = socket->address;
+    if (!local && socket->peer.port)
+        local = ipv4_address();
+    *address = peer ? socket->peer :
+        (struct solin_sockaddr_in){SOLIN_AF_INET, socket->port, local};
+    return 0;
+}
+
 long udp_send(struct udp_socket *socket, const void *buffer, size_t count,
               const struct solin_sockaddr_in *peer)
 {
@@ -149,6 +185,60 @@ long udp_send(struct udp_socket *socket, const void *buffer, size_t count,
     return result < 0 ? (long)result : (long)count;
 }
 
+long udp_send_buffered(struct udp_socket *socket, const void *buffer, size_t count,
+                       const struct solin_sockaddr_in *peer)
+{
+    if (!peer) {
+        peer = &socket->peer;
+        if (!peer->port)
+            return SOLIN_NET_NOT_CONNECTED;
+    }
+    if (peer->family != SOLIN_AF_INET || !peer->port || !peer->address)
+        return SOLIN_NET_INVALID;
+    if (count > SOLIN_UDP_MAX_PAYLOAD)
+        return SOLIN_NET_TOO_BIG;
+    if (!socket->send_queued) {
+        long result = udp_send(socket, buffer, count, peer);
+        if (result != SOLIN_NET_AGAIN)
+            return result;
+        /* Keep a short backlog while IPv4 resolves the next hop's address. */
+        socket->send_deadline = timer_ticks() + timer_frequency();
+    }
+    if (socket->send_queued == SEND_DEPTH)
+        return SOLIN_FD_BLOCKED;
+    struct datagram *entry = &socket->send_queue[(socket->send_head + socket->send_queued) % SEND_DEPTH];
+    entry->peer = *peer;
+    entry->size = count;
+    if (count)
+        memcpy(entry->data, buffer, count);
+    ++socket->send_queued;
+    return count;
+}
+
+bool udp_write_ready(const struct udp_socket *socket)
+{
+    return socket->send_queued < SEND_DEPTH;
+}
+
+void udp_poll(void)
+{
+    for (unsigned i = 0; i < SOCKET_COUNT; ++i) {
+        struct udp_socket *socket = &sockets[i];
+        if (!socket->used || !socket->send_queued)
+            continue;
+        uint64_t now = timer_ticks();
+        if (now >= socket->send_deadline) {
+            socket->send_head = socket->send_queued = 0;
+            continue;
+        }
+        struct datagram *entry = &socket->send_queue[socket->send_head];
+        if (udp_send(socket, entry->data, entry->size, &entry->peer) == SOLIN_NET_AGAIN)
+            continue;
+        socket->send_head = (socket->send_head + 1) % SEND_DEPTH;
+        --socket->send_queued;
+    }
+}
+
 void udp_receive(uint32_t source, uint32_t destination, const uint8_t *payload, unsigned bytes)
 {
     if (bytes < UDP_HEADER_BYTES || bytes > UDP_HEADER_BYTES + SOLIN_UDP_MAX_PAYLOAD ||
@@ -165,6 +255,9 @@ void udp_receive(uint32_t source, uint32_t destination, const uint8_t *payload, 
     if (socket->dhcp ? read16(payload) != 67 :
         (!ipv4_is_configured() || destination != ipv4_address()))
         return;
+    if (socket->peer.port &&
+        (socket->peer.address != source || socket->peer.port != read16(payload)))
+        return;
     if (read16(payload + 6) && udp_checksum(source, destination, payload, bytes))
         return;
 
@@ -177,7 +270,7 @@ void udp_receive(uint32_t source, uint32_t destination, const uint8_t *payload, 
 }
 
 long udp_read(struct udp_socket *socket, void *buffer, size_t count,
-              struct solin_sockaddr_in *peer)
+              struct solin_sockaddr_in *peer, bool peek)
 {
     if (!socket->port)
         return SOLIN_NET_NOT_BOUND;
@@ -188,9 +281,12 @@ long udp_read(struct udp_socket *socket, void *buffer, size_t count,
         count = datagram->size;
     if (count)
         memcpy(buffer, datagram->data, count);
-    *peer = datagram->peer;
-    socket->head = (socket->head + 1) % RECEIVE_DEPTH;
-    --socket->queued;
+    if (peer)
+        *peer = datagram->peer;
+    if (!peek) {
+        socket->head = (socket->head + 1) % RECEIVE_DEPTH;
+        --socket->queued;
+    }
     return count;
 }
 
@@ -201,5 +297,5 @@ bool udp_is_dhcp_client(const struct udp_socket *socket)
 
 bool udp_ready(const struct udp_socket *socket)
 {
-    return !socket->port || socket->queued;
+    return socket->queued != 0;
 }

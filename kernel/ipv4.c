@@ -303,17 +303,27 @@ int ipv4_dhcp_broadcast(const void *payload, unsigned bytes)
     return send_packet(broadcast, UINT32_MAX, IPV4_PROTOCOL_UDP, payload, bytes);
 }
 
-int ipv4_send(uint32_t destination, uint8_t protocol, const void *payload, unsigned bytes)
+int ipv4_route(uint32_t destination, uint32_t *hop)
 {
     if (!configuration.configured) {
         uint8_t mac[6];
         return netdev_mac(mac) ? SOLIN_NET_DOWN : SOLIN_NET_NO_DEVICE;
     }
-    if (bytes > IPV4_PAYLOAD_MAX)
-        return SOLIN_NET_TOO_BIG;
     if (!unicast_address(destination) || (on_link(destination) &&
         !subnet_host(destination, configuration.mask)))
         return SOLIN_NET_INVALID;
+    *hop = on_link(destination) ? destination : configuration.gateway;
+    return *hop ? 0 : SOLIN_NET_UNREACHABLE;
+}
+
+int ipv4_send(uint32_t destination, uint8_t protocol, const void *payload, unsigned bytes)
+{
+    uint32_t hop;
+    int result = ipv4_route(destination, &hop);
+    if (result < 0)
+        return result;
+    if (bytes > IPV4_PAYLOAD_MAX)
+        return SOLIN_NET_TOO_BIG;
     if (destination == configuration.address && protocol == IPV4_PROTOCOL_UDP) {
         udp_receive(destination, destination, payload, bytes);
         return bytes;
@@ -327,11 +337,8 @@ int ipv4_send(uint32_t destination, uint8_t protocol, const void *payload, unsig
         ++local_count;
         return bytes;
     }
-    uint32_t hop = on_link(destination) ? destination : configuration.gateway;
-    if (!hop)
-        return SOLIN_NET_UNREACHABLE;
     uint8_t mac[6];
-    int result = next_hop_mac(hop, mac);
+    result = next_hop_mac(hop, mac);
     return result < 0 ? result : send_packet(mac, destination, protocol, payload, bytes);
 }
 

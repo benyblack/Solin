@@ -6,7 +6,15 @@
 #include <stdint.h>
 
 enum { SOLIN_FD_MAX = 16, SOLIN_FD_BLOCKED = -1000 };
-enum { FD_NOT_SEEKABLE = -1002, FD_NONBLOCK = 32 };
+enum { FD_NOT_SEEKABLE = -1002, FD_NONBLOCK = 32, FD_PATH_ONLY = 64 };
+enum { FD_LOCK_CONFLICT = -1003, FD_LOCK_FULL = -1004, FD_LOCK_OVERFLOW = -1005 };
+enum fd_lock_type { FD_LOCK_READ, FD_LOCK_WRITE, FD_LOCK_UNLOCK };
+struct fd_lock_range {
+    enum fd_lock_type type;
+    unsigned whence;
+    int64_t start, length;
+    uint64_t pid;
+};
 
 struct fd_description;
 struct fd_table {
@@ -19,7 +27,9 @@ enum fd_type {
 struct fd_info {
     enum fd_type type;
     unsigned slot, size;
-    uint32_t modified;
+    int64_t modified;
+    uint32_t nanoseconds, uid, gid;
+    unsigned mode;
     bool executable;
     uint64_t proc_node;
 };
@@ -33,10 +43,16 @@ void fd_close_on_exec(struct fd_table *table);
 void fd_close_all(struct fd_table *table);
 struct path;
 long fd_open_file(struct fd_table *table, const struct path *path, unsigned flags);
+long fd_open_file_mode(struct fd_table *table, const struct path *path, unsigned flags,
+                       unsigned mode);
 long fd_open_directory(struct fd_table *table, unsigned slot, unsigned flags);
 long fd_open_proc(struct fd_table *table, uint64_t node, bool directory, unsigned flags);
 long fd_read(struct fd_table *table, int fd, void *buffer, size_t count, bool console_input);
 long fd_pread(struct fd_table *table, int fd, void *buffer, size_t count, uint64_t offset);
+long fd_pwrite(struct fd_table *table, int fd, const void *buffer, size_t count, uint64_t offset);
+long fd_truncate(struct fd_table *table, int fd, uint64_t size);
+long fd_sync(const struct fd_table *table, int fd);
+long fd_record_lock(const struct fd_table *table, int fd, struct fd_lock_range *range, bool query);
 /* Operations that require a store-backed file (for example mmap). */
 long fd_file_pread(struct fd_table *table, int fd, void *buffer, size_t count, uint64_t offset);
 bool fd_can_write(const struct fd_table *table, int fd);
@@ -54,6 +70,9 @@ size_t fd_service_log_read(unsigned index, char *buffer);
 void fd_service_log_clear(unsigned index);
 bool fd_ready(struct fd_table *table, int fd, bool writing, bool console_input);
 unsigned fd_linux_poll(struct fd_table *table, int fd, unsigned events, bool console_input);
+long fd_linux_socket_result(long result, bool nonblocking);
+long fd_linux_socket_syscall(struct fd_table *table, unsigned long call, const uint64_t args[6]);
+bool fd_linux_socket_ready(const struct fd_table *table, unsigned long call, int fd);
 long fd_syscall(struct fd_table *table, unsigned long call, uintptr_t a0, uintptr_t a1,
                 uintptr_t a2, bool console_input);
 long fd_socket_syscall(struct fd_table *table, unsigned long call, uintptr_t a0, uintptr_t a1,
