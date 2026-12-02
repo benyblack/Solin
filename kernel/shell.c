@@ -72,7 +72,12 @@ static void execute(char *line)
     if (!*cmd)
         return;
     if (equals(cmd, "help")) {
-        print_line("help | uname | uptime | echo TEXT | write NAME TEXT | ls | cat NAME | rm NAME | reboot | poweroff");
+        print_line("help | run hello | uname | uptime | echo TEXT | write NAME TEXT | ls | cat NAME | rm NAME | reboot | poweroff");
+    } else if (equals(cmd, "run")) {
+        if (equals(args, "hello"))
+            run_hello();
+        else
+            print_line("Usage: run hello");
     } else if (equals(cmd, "uname")) {
         print_line("Solin aarch64");
     } else if (equals(cmd, "uptime")) {

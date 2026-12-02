@@ -1,6 +1,6 @@
 ENTRY(_start)
 MEMORY {
-    ram (rwx) : ORIGIN = 0x40080000, LENGTH = 127M
+    ram (rwx) : ORIGIN = 0x40080000, LENGTH = 1536K
 }
 PHDRS {
     code PT_LOAD FLAGS(5);

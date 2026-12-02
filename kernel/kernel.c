@@ -105,6 +105,7 @@ void kernel_main(void)
 {
     boot_ticks = timer_ticks();
     console_init();
+    user_init();
     console_print("Solin | ARM64\nType help for commands.\n");
     if (!store_load())
         console_print("Storage unavailable. File changes are disabled.\n");

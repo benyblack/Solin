@@ -12,6 +12,8 @@ void console_putc(char c);
 void console_print(const char *text);
 char console_getc(void);
 void poweroff(void);
+void user_init(void);
+void run_hello(void);
 void shell_run(void);
 
 #endif

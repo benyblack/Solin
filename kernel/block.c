@@ -2,7 +2,7 @@
 #include "solin.h"
 
 /* Modern virtio-mmio split queue. Solin has one CPU and issues one request
-   at a time. Guest addresses are physical because the MMU is disabled. */
+   at a time. The identity map gives DMA buffers matching physical addresses. */
 enum { QUEUE_SIZE = 8, NEXT = 1, DEVICE_WRITES = 2 };
 enum {
     MAGIC = 0, VERSION = 4, DEVICE = 8, FEATURES = 0x10, FEATURE_SEL = 0x14,
