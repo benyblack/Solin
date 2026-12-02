@@ -7,6 +7,7 @@
 #define UART 0x09000000UL
 #define GIC_DIST 0x08000000UL
 #define GIC_CPU 0x08010000UL
+#define VIRTUAL_TIMER_IRQ 27
 
 static void console_init(void)
 {
@@ -21,6 +22,7 @@ static void console_init(void)
     /* Route the PL011 interrupt (SPI 1, ID 33) to CPU 0. */
     *(volatile unsigned char *)(GIC_DIST + 0x800 + 33) = 1;
     REG32(GIC_DIST + 0x104) = 1 << 1;
+    REG32(GIC_DIST + 0x100) = 1 << VIRTUAL_TIMER_IRQ;
     REG32(GIC_DIST) = 1;
     REG32(GIC_CPU + 4) = 0xff;
     REG32(GIC_CPU) = 1;
@@ -40,14 +42,109 @@ void console_print(const char *text)
         console_putc(*text++);
 }
 
+static bool skip_lf;
+static char input[4096];
+static size_t input_head, input_count;
+static uint64_t input_full_since;
+static bool input_overflow;
+
+static int hardware_poll(void)
+{
+    return REG32(UART + 0x18) & (1 << 4) ? -1 : (int)(REG32(UART) & 255);
+}
+
+void console_rx_irq(bool enabled)
+{
+    REG32(UART + 0x38) = enabled ? 1 << 4 : 0;
+}
+
+bool console_buffer_ready(void)
+{
+    if (input_count < sizeof(input) || input_overflow)
+        return true;
+
+    uint64_t now = timer_ticks();
+    if (!input_full_since)
+        input_full_since = now;
+    /* Let a foreground reader make room before discarding bytes in
+       front of a possible Ctrl-C for a job that never reads input. */
+    return now - input_full_since >= timer_frequency() / 4;
+}
+
+bool console_buffer_input(void)
+{
+    for (size_t i = 0; i < sizeof(input) && console_buffer_ready(); ++i) {
+        int c = hardware_poll();
+        if (c < 0)
+            break;
+        if (c == 3) {
+            input_head = 0;
+            input_count = 0;
+            input_full_since = 0;
+            input_overflow = false;
+            skip_lf = false;
+            return true;
+        }
+        if (input_count == sizeof(input)) {
+            if (!input_overflow)
+                console_print("\nConsole input buffer full. Extra input was dropped.\n");
+            input_overflow = true;
+            continue;
+        }
+        input[(input_head + input_count) % sizeof(input)] = c;
+        ++input_count;
+    }
+    return false;
+}
+
+static char pop_input(void)
+{
+    char c = input[input_head];
+    input_head = (input_head + 1) % sizeof(input);
+    --input_count;
+    input_full_since = 0;
+    input_overflow = false;
+    skip_lf = c == '\r';
+    return c;
+}
+
+bool console_input_ready(void)
+{
+    if (skip_lf && input_count && input[input_head] == '\n')
+        pop_input();
+    return input_count != 0;
+}
+
+size_t console_read_input(char *buffer, size_t capacity)
+{
+    size_t read = 0;
+    while (read < capacity && console_input_ready())
+        buffer[read++] = pop_input();
+    return read;
+}
+
+void console_wait(void)
+{
+    /* A pending receive IRQ wakes WFI even while the kernel masks IRQs. */
+    __asm__ volatile ("dsb sy; wfi" ::: "memory");
+}
+
 char console_getc(void)
 {
-    while (REG32(UART + 0x18) & (1 << 4)) {
-        /* A pending receive IRQ wakes WFI even with IRQ exceptions masked.
-           Reading the byte clears the level interrupt at the device. */
-        __asm__ volatile ("dsb sy\n\twfi" ::: "memory");
+    for (;;) {
+        if (console_input_ready())
+            return pop_input();
+        int c = hardware_poll();
+        if (c >= 0) {
+            bool ignore = skip_lf && c == '\n';
+            skip_lf = c == '\r';
+            if (ignore)
+                continue;
+            return (char)c;
+        }
+        if (!process_step())
+            console_wait();
     }
-    return (char)REG32(UART);
 }
 
 static uint64_t boot_ticks;
@@ -64,6 +161,27 @@ uint64_t timer_frequency(void)
     uint64_t frequency;
     __asm__ volatile ("mrs %0, cntfrq_el0" : "=r"(frequency));
     return frequency;
+}
+
+void timer_arm(void)
+{
+    uint64_t ticks = timer_frequency() / 100;
+    __asm__ volatile ("msr cntv_tval_el0, %0; msr cntv_ctl_el0, %1; isb"
+                      :: "r"(ticks), "r"(1ul) : "memory");
+}
+
+void timer_stop(void)
+{
+    __asm__ volatile ("msr cntv_ctl_el0, xzr; isb" ::: "memory");
+}
+
+void acknowledge_irq(void)
+{
+    uint32_t ack = REG32(GIC_CPU + 0x0c);
+    if ((ack & 0x3ff) == VIRTUAL_TIMER_IRQ)
+        timer_stop();
+    if ((ack & 0x3ff) < 1020)
+        REG32(GIC_CPU + 0x10) = ack;
 }
 
 uint64_t uptime_seconds(void)
@@ -90,13 +208,12 @@ uint32_t wall_seconds(void)
 
 void memory_report(void)
 {
-    extern char __stack_top[];
+    extern char __kernel_code_end[], __kernel_data_base[], __stack_top[];
     const uint64_t total = SOLIN_RAM_MIB * 1024ul;
-    /* The boot reservation starts at RAM base; the linker places the kernel
-       image, static buffers, page tables and kernel stack before __stack_top.
-       The separately mapped user stack is reserved even while the shell runs. */
-    uint64_t reserved = ((uintptr_t)__stack_top - 0x40000000ul + SOLIN_PAGE_SIZE - 1)
-                        / SOLIN_PAGE_SIZE * (SOLIN_PAGE_SIZE / 1024) + SOLIN_STACK_SIZE / 1024;
+    uint64_t low = ((uintptr_t)__kernel_code_end - 0x40000000ul + SOLIN_PAGE_SIZE - 1)
+                   & ~(SOLIN_PAGE_SIZE - 1ul);
+    uint64_t high = (uintptr_t)__stack_top - (uintptr_t)__kernel_data_base;
+    uint64_t reserved = (low + high + process_memory_reserved() + 1023) / 1024;
     console_print("RAM (KiB)  total ");
     console_uint(total);
     console_print("  reserved ");

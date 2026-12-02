@@ -1,0 +1,143 @@
+#include "file_syscalls.h"
+#include "program.h"
+#include "solin.h"
+#include "store.h"
+#include "user_abi.h"
+#include <string.h>
+
+_Static_assert(NAME_SIZE == SOLIN_NAME_MAX, "directory entry name size");
+
+static long user_path(uintptr_t address, struct path *path)
+{
+    char name[SOLIN_PATH_MAX];
+    for (unsigned i = 0; i < sizeof(name); ++i) {
+        if (!user_range(address + i, 1, false))
+            return SOLIN_FILE_INVALID;
+        name[i] = *(const char *)(address + i);
+        if (name[i] == 0) {
+            const char *reason = store_lookup(name, false, path);
+            if (!reason)
+                return 0;
+            if (strcmp(reason, "Directory not found.") == 0)
+                return SOLIN_FILE_PARENT_MISSING;
+            if (strcmp(reason, "Not a directory.") == 0)
+                return SOLIN_FILE_NOT_DIRECTORY;
+            if (strcmp(reason, "Path component exceeds 31 characters.") == 0)
+                return SOLIN_FILE_NAME_TOO_LONG;
+            return SOLIN_FILE_INVALID;
+        }
+    }
+    return SOLIN_FILE_NAME_TOO_LONG;
+}
+
+static unsigned directory_child(unsigned directory, unsigned index)
+{
+    const struct file *files = store_files();
+    for (unsigned i = 0; i < FILE_COUNT; ++i) {
+        if (files[i].name[0] && store_parent(i) == directory) {
+            if (index == 0)
+                return i;
+            --index;
+        }
+    }
+    return NO_SLOT;
+}
+
+static long file_read_call(unsigned slot, uintptr_t buffer, size_t capacity)
+{
+    if (store_directory(slot))
+        return SOLIN_FILE_IS_DIRECTORY;
+    if (capacity && !user_range(buffer, capacity, true))
+        return SOLIN_FILE_INVALID;
+    unsigned size = store_file_size(slot);
+    if (size > capacity)
+        return SOLIN_FILE_BUFFER_SMALL;
+    if (!size)
+        return 0;
+    int bytes = store_read_file(slot, (void *)buffer, size);
+    return bytes < 0 ? SOLIN_FILE_IO : bytes;
+}
+
+static long file_write_call(const struct path *path, uintptr_t buffer, size_t size, unsigned long flags)
+{
+    if (store_directory(path->slot))
+        return SOLIN_FILE_IS_DIRECTORY;
+    if (size > PROGRAM_MAX || flags > 1 || (size && !user_range(buffer, size, false)))
+        return SOLIN_FILE_INVALID;
+    if (flags == 1) {
+        struct program program;
+        if (!size || !program_parse((const void *)buffer, size, &program))
+            return SOLIN_FILE_BAD_EXECUTABLE;
+    }
+    if (path->slot == NO_SLOT && store_full())
+        return SOLIN_FILE_FULL;
+    if (!store_write_file(path, size ? (const void *)buffer : "", size, flags == 1, wall_seconds()))
+        return SOLIN_FILE_IO;
+    return size;
+}
+
+static long dir_entry_call(unsigned directory, unsigned index, uintptr_t buffer, unsigned capacity)
+{
+    if (!store_directory(directory))
+        return SOLIN_FILE_NOT_DIRECTORY;
+    unsigned slot = directory_child(directory, index);
+    if (slot == NO_SLOT)
+        return 0;
+    const char *name = store_files()[slot].name;
+    size_t length = 0;
+    while (length < NAME_SIZE && name[length])
+        ++length;
+    if (length == NAME_SIZE)
+        return SOLIN_FILE_IO;
+    if (capacity <= length)
+        return SOLIN_FILE_BUFFER_SMALL;
+    if (!user_range(buffer, capacity, true))
+        return SOLIN_FILE_INVALID;
+    memcpy((void *)buffer, name, length + 1);
+    return length;
+}
+
+static long file_stat_call(unsigned slot, uintptr_t buffer, unsigned index)
+{
+    if (index != SOLIN_FILE_SELF) {
+        if (!store_directory(slot))
+            return SOLIN_FILE_NOT_DIRECTORY;
+        slot = directory_child(slot, index);
+        if (slot == NO_SLOT)
+            return 0;
+    }
+    struct solin_file_info info = {
+        .size = store_file_size(slot),
+        .modified = store_modified(slot),
+        .kind = store_directory(slot) ? SOLIN_FILE_DIRECTORY :
+                store_program_size(slot) ? SOLIN_FILE_EXECUTABLE : SOLIN_FILE_DATA,
+    };
+    if (!user_range(buffer, sizeof(info), true))
+        return SOLIN_FILE_INVALID;
+    if (slot != ROOT_SLOT)
+        memcpy(info.name, store_files()[slot].name, sizeof(info.name));
+    memcpy((void *)buffer, &info, sizeof(info));
+    return 1;
+}
+
+long file_syscall(unsigned long call, uintptr_t a0, uintptr_t a1, uintptr_t a2, uintptr_t a3)
+{
+    struct path path;
+    long result = user_path(a0, &path);
+    if (result < 0)
+        return result;
+    if (call == SOLIN_SYS_FILE_WRITE)
+        return file_write_call(&path, a1, a2, a3);
+    if (path.slot == NO_SLOT)
+        return SOLIN_FILE_MISSING;
+    switch (call) {
+    case SOLIN_SYS_FILE_READ:
+        return file_read_call(path.slot, a1, a2);
+    case SOLIN_SYS_DIR_ENTRY:
+        return dir_entry_call(path.slot, a1, a2, a3);
+    case SOLIN_SYS_FILE_STAT:
+        return file_stat_call(path.slot, a1, a2);
+    default:
+        return SOLIN_FILE_INVALID;
+    }
+}

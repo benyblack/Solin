@@ -1,4 +1,4 @@
-/* Offline installer. Use the same on-disk structures and ELF checks as the guest. */
+/* Host-side image preparation uses the guest filesystem and ELF parser. */
 #include "block.h"
 #include "program.h"
 #include "store.h"
@@ -9,7 +9,7 @@
 
 static FILE *disk;
 static long disk_bytes;
-static uint8_t image[PROGRAM_MAX];
+static uint8_t input[PROGRAM_MAX];
 
 bool block_init(unsigned sectors)
 {
@@ -31,54 +31,72 @@ static int error(const char *message)
     return 1;
 }
 
+static int create_disk(const char *dest, const char *legacy)
+{
+    disk = fopen(dest, "wb");
+    if (!disk || ftruncate(fileno(disk), DISK_BYTES) != 0)
+        return error("Cannot create disk.");
+    if (legacy) {
+        static uint8_t original[520 * 1024];
+        FILE *old = fopen(legacy, "rb");
+        if (!old)
+            return error("Cannot open old disk.");
+        size_t bytes = fread(original, 1, sizeof(original), old);
+        if (fgetc(old) != EOF || ferror(old) || !store_import_legacy(original, bytes))
+            return error("Unrecognized or damaged old disk.");
+        fclose(old);
+    }
+    return fclose(disk) == 0 ? 0 : error("Cannot finish disk.");
+}
+
 int main(int argc, char **argv)
 {
-    if (argc != 5)
-        return error("Usage: disktool install|upgrade DISK NAME PROGRAM");
-    bool upgrade = strcmp(argv[1], "upgrade") == 0;
-    if (!upgrade && strcmp(argv[1], "install") != 0)
-        return error("Unknown operation.");
+    if (argc >= 2 && strcmp(argv[1], "create") == 0 && (argc == 3 || argc == 4))
+        return create_disk(argv[2], argc == 4 ? argv[3] : NULL);
+    if (argc != 4 && argc != 5)
+        return error("Usage: disktool install|seed|source|mkdir DISK PATH [INPUT]");
+    bool directory = strcmp(argv[1], "mkdir") == 0;
+    bool regular = strcmp(argv[1], "source") == 0;
+    bool preserve = regular || directory || strcmp(argv[1], "seed") == 0;
+    if ((!preserve && strcmp(argv[1], "install") != 0) || argc != (directory ? 4 : 5))
+        return error("Unknown operation or missing argument.");
     const char *name = argv[3];
-    size_t length = strlen(name);
-    if (!length)
-        return error("Use a nonempty program path.");
-    for (size_t i = 0; i < length; ++i)
-        if ((unsigned char)name[i] < 33 || (unsigned char)name[i] > 126)
-            return error("Use a printable name without spaces.");
-
+    for (const unsigned char *p = (const unsigned char *)name; *p; ++p)
+        if (*p < 33 || *p > 126)
+            return error("Use a printable path without spaces.");
     disk = fopen(argv[2], "r+b");
     if (!disk || fseek(disk, 0, SEEK_END) != 0)
         return error("Cannot open disk.");
     disk_bytes = ftell(disk);
-    if ((disk_bytes != LEGACY_BYTES && disk_bytes != DISK_BYTES) || !store_load())
+    if (disk_bytes != DISK_BYTES || !store_load())
         return error("Unrecognized or damaged disk.");
-    if (ftruncate(fileno(disk), DISK_BYTES) != 0)
-        return error("Cannot extend disk.");
-
     struct path path;
-    const char *reason = store_lookup(name, false, &path);
+    const char *reason = store_lookup(name, directory, &path);
     if (reason)
         return error(reason);
     if (path.slot != NO_SLOT) {
-        if (upgrade)
-            return 0; /* Preserve an existing entry with the sample name. */
-        if (store_directory(path.slot))
-            return error("A directory already has that name.");
+        if (directory && !store_directory(path.slot))
+            return error("A file occupies the required directory path.");
+        if (preserve)
+            return 0;
         if (!store_program_size(path.slot))
-            return error("A text file already has that name.");
+            return error("An existing file or directory already has that name.");
     } else if (store_full()) {
-        return upgrade ? 0 : error("Storage is full.");
+        return error("Storage is full.");
     }
-
+    uint32_t now = (uint32_t)time(NULL);
+    if (directory)
+        return store_put(&path, "", true, now) && fclose(disk) == 0 ? 0 : error("Cannot create directory.");
     FILE *source = fopen(argv[4], "rb");
     if (!source)
-        return error("Cannot open program.");
-    size_t size = fread(image, 1, sizeof(image), source);
-    int extra = fgetc(source);
+        return error("Cannot open input.");
+    size_t size = fread(input, 1, sizeof(input), source);
+    if (fgetc(source) != EOF || ferror(source))
+        return error("Unreadable input or file exceeds 512 KiB.");
     struct program program;
-    if (extra != EOF || ferror(source) || !program_parse(image, size, &program))
-        return error("Unsupported executable. Supply a Solin ARM64 ELF up to 16 KiB.");
-    if (!store_install(&path, image, size, (uint32_t)time(NULL)) || fclose(disk) != 0)
-        return error("Program installation failed.");
+    if (!regular && !program_parse(input, size, &program))
+        return error("Unsupported executable. Supply a Solin ARM64 ELF.");
+    if (!store_write_file(&path, input, size, !regular, now) || fclose(disk) != 0)
+        return error("File installation failed.");
     return 0;
 }

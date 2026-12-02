@@ -8,40 +8,53 @@ import uuid
 from contextlib import contextmanager
 
 
+IMAGE = os.environ.get("SOLIN_TEST_IMAGE", "solin-vm")
+
+
+class Console:
+    def __init__(self, vm):
+        self.vm = vm
+        self.pending = bytearray()
+
+    def until(self, marker=b"solin# ", timeout=15):
+        deadline = time.monotonic() + timeout
+        with selectors.DefaultSelector() as selector:
+            selector.register(self.vm.stdout, selectors.EVENT_READ)
+            while marker not in self.pending:
+                assert selector.select(max(0, deadline - time.monotonic())), bytes(self.pending[-1000:])
+                chunk = os.read(self.vm.stdout.fileno(), 4096)
+                assert chunk, bytes(self.pending[-1000:])
+                self.pending.extend(chunk)
+        end = self.pending.index(marker)
+        output = self.pending[:end].decode().replace("\r", "")
+        del self.pending[:end + len(marker)]
+        return output
+
+    def send(self, data):
+        self.vm.stdin.write(data)
+        self.vm.stdin.flush()
+
+    def __call__(self, line, timeout=15):
+        self.send((line + "\n").encode())
+        result = self.until(timeout=timeout)
+        echo = line + "\n"
+        assert result.startswith(echo), result
+        return result[len(echo):]
+
+
 @contextmanager
 def boot(volume):
     name = "solin-test-" + uuid.uuid4().hex
     vm = subprocess.Popen(
         ["docker", "run", "--rm", "-i", "--name", name, "--network", "none",
-         "-v", volume + ":/data", "solin-vm"],
+         "-v", volume + ":/data", IMAGE],
         stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
     )
-
-    def prompt():
-        output = bytearray()
-        deadline = time.monotonic() + 10
-        with selectors.DefaultSelector() as selector:
-            selector.register(vm.stdout, selectors.EVENT_READ)
-            while not output.endswith(b"solin# "):
-                assert selector.select(max(0, deadline - time.monotonic())), bytes(output)
-                chunk = os.read(vm.stdout.fileno(), 4096)
-                assert chunk, bytes(output)
-                output.extend(chunk)
-        return output[:-7].decode().replace("\r", "")
-
-    def command(line):
-        vm.stdin.write((line + "\n").encode())
-        vm.stdin.flush()
-        result = prompt()
-        echo = line + "\n"
-        assert result.startswith(echo), result
-        return result[len(echo):]
-
+    console = Console(vm)
     try:
-        assert "Storage unavailable" not in prompt()
-        yield command
-        vm.stdin.write(b"poweroff\n")
-        vm.stdin.flush()
+        assert "Storage unavailable" not in console.until()
+        yield console
+        console.send(b"poweroff\n")
         assert vm.wait(timeout=10) == 0
     finally:
         if vm.poll() is None:
@@ -55,6 +68,8 @@ def main():
     volume = subprocess.check_output(["docker", "volume", "create"], text=True).strip()
     try:
         with boot(volume) as cmd:
+            initial = cmd("ls")
+            assert "bin/" in initial.splitlines()
             assert cmd("uname") == "Solin aarch64\n"
             assert cmd("echo hello world") == "hello world\n"
             assert cmd("ps").splitlines()[-1].split() == ["1", "running", "shell"]
@@ -81,7 +96,7 @@ def main():
             assert cmd("ls work/sub/note/") == "Not a directory.\n"
             assert "Solin | ARM64" in cmd("reboot")
             assert cmd("cat work/sub/../sub/note") == "important\n"
-        subprocess.run(["docker", "run", "--rm", "-v", volume + ":/data", "solin-vm",
+        subprocess.run(["docker", "run", "--rm", "-v", volume + ":/data", IMAGE,
                         "install", "work/tool"], check=True)
         with boot(volume) as cmd:
             assert cmd("run work/tool") == "Hello from user mode!\n"
@@ -90,7 +105,7 @@ def main():
             assert cmd("rm work/sub") == ""
             assert cmd("rm work/tool") == ""
             assert cmd("rm work") == ""
-            assert cmd("ls") == "hello\n"
+            assert cmd("ls") == initial
     finally:
         subprocess.run(["docker", "volume", "rm", volume], check=True, stdout=subprocess.DEVNULL)
     print("All twelve shell commands passed.")

@@ -1,5 +1,6 @@
 #include "solin.h"
 #include "store.h"
+#include "user_abi.h"
 #include <stdbool.h>
 #include <stddef.h>
 #include <string.h>
@@ -34,34 +35,16 @@ static void print_line(const char *s)
     console_putc('\n');
 }
 
-static void list_entry(unsigned slot, bool details)
-{
-    if (details) {
-        console_print(store_directory(slot) ? "dir  " : store_program_size(slot) ? "exec " : "file ");
-        console_uint(store_modified(slot));
-        console_putc(' ');
-    }
-    console_print(store_files()[slot].name);
-    if (store_directory(slot))
-        console_putc('/');
-    console_putc('\n');
-}
-
 static void file_command(const char *cmd, char *args)
 {
-    bool list = equals(cmd, "ls"), write = equals(cmd, "write"), mkdir = equals(cmd, "mkdir");
+    bool write = equals(cmd, "write"), mkdir = equals(cmd, "mkdir");
     char *name = take_word(&args);
-    bool details = list && equals(name, "-l");
-    if (details)
-        name = take_word(&args);
     if (!write && *args) {
         print_line("Expected a single path.");
         return;
     }
-    struct path path = {.parent = ROOT_SLOT, .slot = ROOT_SLOT};
-    const char *reason = NULL;
-    if (!list || *name)
-        reason = store_lookup(name, mkdir, &path);
+    struct path path;
+    const char *reason = store_lookup(name, mkdir, &path);
     if (reason) {
         print_line(reason);
         return;
@@ -78,15 +61,7 @@ static void file_command(const char *cmd, char *args)
         return;
     }
 
-    if (list) {
-        if (directory) {
-            for (unsigned i = 0; i < FILE_COUNT; ++i)
-                if (store_files()[i].name[0] && store_parent(i) == slot)
-                    list_entry(i, details);
-        } else {
-            list_entry(slot, details);
-        }
-    } else if (mkdir) {
+    if (mkdir) {
         print_line("File exists.");
     } else if (equals(cmd, "touch")) {
         if (slot == ROOT_SLOT)
@@ -107,27 +82,115 @@ static void file_command(const char *cmd, char *args)
     } else if (write) {
         if (!store_put(&path, args, false, wall_seconds()))
             print_line("Write failed. Check the disk.");
-    } else if (equals(cmd, "run")) {
-        run_program(slot);
-    } else if (store_program_size(slot)) {
-        print_line("Executable file.");
-    } else if (store_files()[slot].text[0]) {
-        print_line(store_files()[slot].text);
+    }
+}
+
+static void kill_command(char *args)
+{
+    const char *arg = take_word(&args);
+    uint64_t pid = 0;
+    while (*arg >= '0' && *arg <= '9') {
+        unsigned digit = *arg++ - '0';
+        if (pid > (UINT64_MAX - digit) / 10) {
+            print_line("Usage: kill PID");
+            return;
+        }
+        pid = pid * 10 + digit;
+    }
+    if (*arg || *args || !pid)
+        print_line("Usage: kill PID");
+    else if (!process_kill(pid))
+        print_line("No such user process.");
+}
+
+static bool take_background(char *text)
+{
+    char *end = text;
+    while (*end)
+        ++end;
+    while (end > text && (end[-1] == ' ' || end[-1] == '\t'))
+        --end;
+    if (end == text || end[-1] != '&')
+        return false;
+    *--end = 0;
+    return true;
+}
+
+static void launch_command(char *cmd, char *args, bool explicit_run)
+{
+    bool background = take_background(*args ? args : cmd);
+    if (explicit_run)
+        cmd = take_word(&args);
+    if (!*cmd) {
+        print_line("A path is required.");
+        return;
+    }
+
+    const char *argv[SOLIN_ARG_MAX];
+    unsigned argc = 0;
+    argv[argc++] = cmd;
+    args = skip_spaces(args);
+    while (*args) {
+        if (argc == SOLIN_ARG_MAX) {
+            print_line("Too many arguments.");
+            return;
+        }
+        argv[argc++] = take_word(&args);
+    }
+
+    const char *end = cmd;
+    while (*end && *end != '/')
+        ++end;
+    bool search_bin = !explicit_run && !*end;
+    char bin_path[SOLIN_NAME_MAX + sizeof("/bin/")];
+    const char *path_name = cmd;
+    if (search_bin) {
+        size_t length = end - cmd;
+        if (length >= SOLIN_NAME_MAX) {
+            print_line("Unknown command. Type help.");
+            return;
+        }
+        memcpy(bin_path, "/bin/", sizeof("/bin/") - 1);
+        memcpy(bin_path + sizeof("/bin/") - 1, cmd, length + 1);
+        path_name = bin_path;
+    }
+
+    struct path path;
+    const char *reason = store_lookup(path_name, false, &path);
+    if (reason || path.slot == NO_SLOT) {
+        if (search_bin)
+            print_line("Unknown command. Type help.");
+        else
+            print_line(reason ? reason : "File not found.");
+        return;
+    }
+    if (store_directory(path.slot)) {
+        print_line("Is a directory.");
+        return;
+    }
+    int status;
+    if (run_program(path.slot, background, argc, argv, &status) &&
+        explicit_run && !background && status > 0) {
+        console_print("Program exited with status ");
+        console_uint(status);
+        console_putc('\n');
     }
 }
 
 static void execute(char *line)
 {
     char *args = line;
-    const char *cmd = take_word(&args);
+    char *cmd = take_word(&args);
     if (!*cmd)
         return;
     if (equals(cmd, "help")) {
         print_line("ls [-l] [PATH] | cat PATH | echo TEXT | mkdir PATH | rm PATH | touch PATH");
-        print_line("ps | uname | free | uptime | poweroff | reboot");
-        print_line("write PATH TEXT | run PATH | help");
+        print_line("ps | kill PID | uname | free | uptime | poweroff | reboot");
+        print_line("write PATH TEXT | run PATH [ARGS] [&] | COMMAND [ARGS] [&] | help");
     } else if (equals(cmd, "ps")) {
         process_report();
+    } else if (equals(cmd, "kill")) {
+        kill_command(args);
     } else if (equals(cmd, "free")) {
         memory_report();
     } else if (equals(cmd, "uname")) {
@@ -137,15 +200,14 @@ static void execute(char *line)
         print_line(" seconds");
     } else if (equals(cmd, "echo")) {
         print_line(args);
-    } else if (equals(cmd, "ls") || equals(cmd, "cat") || equals(cmd, "mkdir") ||
-               equals(cmd, "rm") || equals(cmd, "touch") || equals(cmd, "write") || equals(cmd, "run")) {
+    } else if (equals(cmd, "mkdir") || equals(cmd, "rm") || equals(cmd, "touch") || equals(cmd, "write")) {
         file_command(cmd, args);
     } else if (equals(cmd, "reboot")) {
         reboot();
     } else if (equals(cmd, "poweroff")) {
         poweroff();
     } else {
-        print_line("Unknown command. Type help.");
+        launch_command(cmd, args, equals(cmd, "run"));
     }
 }
 
@@ -154,15 +216,9 @@ void shell_run(void)
     char line[LINE_SIZE];
     size_t length = 0;
     bool overflow = false;
-    bool after_cr = false;
     console_print("solin# ");
     for (;;) {
         char c = console_getc();
-        if (after_cr && c == '\n') {
-            after_cr = false;
-            continue;
-        }
-        after_cr = c == '\r';
         if (c == '\r' || c == '\n' || c == 3) {
             console_putc('\n');
             line[length] = 0;

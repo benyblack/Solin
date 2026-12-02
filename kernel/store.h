@@ -4,7 +4,8 @@
 #include <stdbool.h>
 #include <stdint.h>
 
-enum { NAME_SIZE = 32, LINE_SIZE = 192, FILE_COUNT = 16, PROGRAM_MAX = 16384 };
+enum { NAME_SIZE = 32, LINE_SIZE = 192, FILE_COUNT = 64, PROGRAM_MAX = 512 * 1024, SNAPSHOT_BYTES = 16384,
+       DISK_BYTES = 2 * SNAPSHOT_BYTES + 2 * FILE_COUNT * PROGRAM_MAX };
 enum { ROOT_SLOT = FILE_COUNT, NO_SLOT };
 struct path { unsigned parent, slot; char name[NAME_SIZE]; bool directory_alias; };
 struct file { char name[NAME_SIZE], text[LINE_SIZE]; };
@@ -23,8 +24,12 @@ bool store_remove(unsigned slot);
 unsigned store_program_size(unsigned slot);
 bool store_read_program(unsigned slot, uint8_t buffer[PROGRAM_MAX]);
 
+unsigned store_file_size(unsigned slot);
+int store_read_file(unsigned slot, void *buffer, unsigned capacity);
+bool store_write_file(const struct path *path, const void *buffer, unsigned size,
+                      bool executable, uint32_t now);
+
 #ifdef SOLIN_IMAGE_TOOL
-enum { LEGACY_BYTES = 8192, DISK_BYTES = LEGACY_BYTES + 2 * FILE_COUNT * PROGRAM_MAX };
-bool store_install(const struct path *path, uint8_t buffer[PROGRAM_MAX], unsigned size, uint32_t now);
+bool store_import_legacy(const uint8_t *old_disk, unsigned size);
 #endif
 #endif

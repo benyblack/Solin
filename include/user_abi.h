@@ -1,13 +1,49 @@
 #ifndef SOLIN_USER_ABI_H
 #define SOLIN_USER_ABI_H
 
-#define SOLIN_USER_TEXT 0x40200000
-#define SOLIN_PAGE_SIZE 4096
-#define SOLIN_USER_STACK (SOLIN_USER_TEXT + 4 * SOLIN_PAGE_SIZE)
-#define SOLIN_STACK_SIZE (4 * SOLIN_PAGE_SIZE)
+#include "process_abi.h"
 
 #define SOLIN_SYS_WRITE 1
 #define SOLIN_SYS_EXIT  2
 #define SOLIN_SYS_PS    3
+#define SOLIN_SYS_FILE_READ 4
+#define SOLIN_SYS_FILE_WRITE 5
+#define SOLIN_SYS_DIR_ENTRY 6
+#define SOLIN_SYS_CONSOLE_READ 7
+#define SOLIN_SYS_FILE_STAT 8
+
+#define SOLIN_ARG_MAX 16
+#define SOLIN_PATH_MAX 192
+#define SOLIN_NAME_MAX 32
+
+#ifndef __ASSEMBLER__
+#define SOLIN_FILE_SELF (~0u)
+
+enum solin_file_kind {
+    SOLIN_FILE_DATA,
+    SOLIN_FILE_EXECUTABLE,
+    SOLIN_FILE_DIRECTORY,
+};
+
+struct solin_file_info {
+    unsigned size;
+    unsigned modified;
+    unsigned kind;
+    char name[SOLIN_NAME_MAX];
+};
+
+enum solin_file_error {
+    SOLIN_FILE_INVALID = -1,
+    SOLIN_FILE_MISSING = -2,
+    SOLIN_FILE_PARENT_MISSING = -3,
+    SOLIN_FILE_NOT_DIRECTORY = -4,
+    SOLIN_FILE_IS_DIRECTORY = -5,
+    SOLIN_FILE_NAME_TOO_LONG = -6,
+    SOLIN_FILE_BUFFER_SMALL = -7,
+    SOLIN_FILE_IO = -8,
+    SOLIN_FILE_FULL = -9,
+    SOLIN_FILE_BAD_EXECUTABLE = -10,
+};
+#endif
 
 #endif

@@ -4,13 +4,13 @@
 #include "block.h"
 #include "store.h"
 
-/* Two independent 4 KiB snapshots on a write-through disk. A successful
+/* Two independent directory snapshots on a write-through disk. A successful
    mutation publishes the other copy, leaving the previous generation intact. */
-enum { SNAPSHOT_BYTES = 4096, SECTORS = SNAPSHOT_BYTES / 512 };
+enum { SECTORS = SNAPSHOT_BYTES / 512 };
 struct extent { uint32_t size, checksum, bank; };
 /* A zero parent identifies the root, otherwise the value is slot + 1.
    Earlier formats zero-filled the area now occupied by these attributes. */
-struct attributes { uint32_t modified; uint8_t parent, directory, reserved[2]; };
+struct attributes { uint32_t modified; uint8_t parent, directory, regular_payload, reserved; };
 struct snapshot {
     uint32_t magic, checksum;
     uint64_t generation;
@@ -39,17 +39,17 @@ static uint32_t checksum(const struct snapshot *s)
     return hash_bytes((const uint8_t *)s + offset, sizeof(*s) - offset);
 }
 
-enum { TEXT_FORMAT = 0x314e4c53, PROGRAM_FORMAT = 0x324e4c53, DIRECTORY_FORMAT = 0x334e4c53 };
+enum { TEXT_FORMAT = 0x314e4c53, PROGRAM_FORMAT = 0x324e4c53, DIRECTORY_FORMAT = 0x334e4c53, LARGE_FORMAT = 0x344e4c53 };
 
 static bool valid(const struct snapshot *s)
 {
-    if ((s->magic != TEXT_FORMAT && s->magic != PROGRAM_FORMAT && s->magic != DIRECTORY_FORMAT) || !s->generation || s->checksum != checksum(s))
+    if (s->magic != LARGE_FORMAT || !s->generation || s->checksum != checksum(s))
         return false;
     for (unsigned i = 0; i < FILE_COUNT; ++i) {
         if (s->files[i].name[NAME_SIZE - 1] || s->files[i].text[LINE_SIZE - 1])
             return false;
         const struct attributes *attr = &s->attrs[i];
-        if (attr->directory > 1 || (attr->directory && (!s->files[i].name[0] || s->programs[i].size)))
+        if (attr->regular_payload > 1 || attr->directory > 1 || (attr->directory && (!s->files[i].name[0] || s->programs[i].size)))
             return false;
         unsigned parent = attr->parent;
         for (unsigned depth = 0; parent; ++depth) {
@@ -59,7 +59,7 @@ static bool valid(const struct snapshot *s)
         }
         const struct extent *extent = &s->programs[i];
         if (extent->size > PROGRAM_MAX || extent->bank > 1 ||
-            (extent->size && (!s->files[i].name[0] || s->magic == TEXT_FORMAT)))
+            (extent->size && !s->files[i].name[0]))
             return false;
     }
     return true;
@@ -67,7 +67,7 @@ static bool valid(const struct snapshot *s)
 
 bool store_load(void)
 {
-    if (!block_init(2 * SECTORS))
+    if (!block_init(DISK_BYTES / 512))
         return false;
     for (unsigned i = 0; i < 2; ++i)
         if (!block_transfer(false, i * SECTORS, &copies[i], SNAPSHOT_BYTES))
@@ -187,7 +187,7 @@ static struct snapshot *edit(void)
 static bool publish(struct snapshot *s)
 {
     unsigned next = active ^ 1;
-    s->magic = DIRECTORY_FORMAT;
+    s->magic = LARGE_FORMAT;
     ++s->generation;
     s->checksum = checksum(s);
     if (!block_transfer(true, next * SECTORS, s, sizeof(*s))) {
@@ -209,7 +209,7 @@ static unsigned target_slot(const struct path *path)
 }
 
 static bool put(const struct path *path, unsigned slot, const char *text, bool directory,
-                struct extent extent, uint32_t now)
+                struct extent extent, bool regular_payload, uint32_t now)
 {
     if (slot >= FILE_COUNT || store_directory(slot) || !store_directory(path->parent))
         return false;
@@ -225,7 +225,7 @@ static bool put(const struct path *path, unsigned slot, const char *text, bool d
             return false;
         f->text[i] = text[i];
     }
-    s->attrs[slot] = (struct attributes){.modified = now, .directory = directory,
+    s->attrs[slot] = (struct attributes){.modified = now, .directory = directory, .regular_payload = regular_payload,
         .parent = path->parent == ROOT_SLOT ? 0 : path->parent + 1};
     s->programs[slot] = extent;
     return publish(s);
@@ -233,7 +233,7 @@ static bool put(const struct path *path, unsigned slot, const char *text, bool d
 
 bool store_put(const struct path *path, const char *text, bool directory, uint32_t now)
 {
-    return put(path, target_slot(path), text, directory, (struct extent){0}, now);
+    return put(path, target_slot(path), text, directory, (struct extent){0}, false, now);
 }
 
 bool store_touch(unsigned slot, uint32_t now)
@@ -260,7 +260,8 @@ bool store_remove(unsigned slot)
 
 unsigned store_program_size(unsigned slot)
 {
-    return mounted && slot < FILE_COUNT ? copies[active].programs[slot].size : 0;
+    return mounted && slot < FILE_COUNT && !copies[active].attrs[slot].regular_payload
+        ? copies[active].programs[slot].size : 0;
 }
 
 static unsigned payload_sector(unsigned slot, unsigned bank)
@@ -268,24 +269,139 @@ static unsigned payload_sector(unsigned slot, unsigned bank)
     return 2 * SECTORS + (2 * slot + bank) * (PROGRAM_MAX / 512);
 }
 
+unsigned store_file_size(unsigned slot)
+{
+    if (!mounted || slot >= FILE_COUNT)
+        return 0;
+    const struct snapshot *s = &copies[active];
+    if (s->programs[slot].size)
+        return s->programs[slot].size;
+    unsigned n = 0;
+    while (s->files[slot].text[n])
+        ++n;
+    return n;
+}
+
+/* VirtIO DMA requires a physical address, sector padding and a buffer that
+   stays resident on timeout. User buffers need none of those properties. */
+static _Alignas(512) uint8_t transfer_page[4096];
+
+static bool transfer_payload(bool writing, unsigned sector, uint8_t *out, const uint8_t *in,
+                             unsigned size)
+{
+    for (unsigned offset = 0; offset < size; offset += sizeof(transfer_page)) {
+        unsigned bytes = size - offset;
+        if (bytes > sizeof(transfer_page))
+            bytes = sizeof(transfer_page);
+        unsigned padded = (bytes + 511u) & ~511u;
+        if (writing) {
+            memcpy(transfer_page, in + offset, bytes);
+            memset(transfer_page + bytes, 0, padded - bytes);
+        }
+        if (!block_transfer(writing, sector + offset / 512, transfer_page, padded))
+            return false;
+        if (!writing)
+            memcpy(out + offset, transfer_page, bytes);
+    }
+    return true;
+}
+
+int store_read_file(unsigned slot, void *buffer, unsigned capacity)
+{
+    if (!mounted || slot >= FILE_COUNT || !store_files()[slot].name[0] || store_directory(slot))
+        return -1;
+    unsigned size = store_file_size(slot);
+    if (capacity < size)
+        return -1;
+    struct extent e = copies[active].programs[slot];
+    if (e.size == 0) {
+        if (size)
+            memcpy(buffer, store_files()[slot].text, size);
+    } else if (!transfer_payload(false, payload_sector(slot, e.bank), buffer, NULL, size) ||
+               hash_bytes(buffer, size) != e.checksum) {
+        return -1;
+    }
+    return (int)size;
+}
+
 bool store_read_program(unsigned slot, uint8_t buffer[PROGRAM_MAX])
 {
-    if (!store_program_size(slot))
+    return store_program_size(slot) && store_read_file(slot, buffer, PROGRAM_MAX) >= 0;
+}
+
+bool store_write_file(const struct path *path, const void *buffer, unsigned size,
+                      bool executable, uint32_t now)
+{
+    unsigned slot = target_slot(path);
+    if (!mounted || write_failed || slot >= FILE_COUNT || store_directory(slot) ||
+        size > PROGRAM_MAX || (executable && !size))
         return false;
-    struct extent e = copies[active].programs[slot];
-    return block_transfer(false, payload_sector(slot, e.bank), buffer, (e.size + 511) & ~511u) &&
-           hash_bytes(buffer, e.size) == e.checksum;
+    struct extent e = {size, hash_bytes(buffer, size), copies[active].programs[slot].bank ^ 1u};
+    if (!transfer_payload(true, payload_sector(slot, e.bank), NULL, buffer, size)) {
+        write_failed = true;
+        return false;
+    }
+    return put(path, slot, "", false, e, !executable, now);
 }
 
 #ifdef SOLIN_IMAGE_TOOL
-bool store_install(const struct path *path, uint8_t buffer[PROGRAM_MAX], unsigned size, uint32_t now)
+/* The offline upgrader works on a fresh sparse image, preserving slot numbers
+   (including directory parent IDs), generations and both payload banks. */
+enum { OLD_COUNT = 16, OLD_BANK = 16384, OLD_PAGE = 4096 };
+struct old_snapshot {
+    uint32_t magic, checksum;
+    uint64_t generation;
+    struct file files[OLD_COUNT];
+    struct extent extents[OLD_COUNT];
+    struct attributes attrs[OLD_COUNT];
+};
+
+bool store_import_legacy(const uint8_t *old_disk, unsigned size)
 {
-    unsigned slot = target_slot(path);
-    if (!mounted || slot >= FILE_COUNT || !size || size > PROGRAM_MAX)
+    if (size != 2 * OLD_PAGE && size != 2 * OLD_PAGE + 2 * OLD_COUNT * OLD_BANK)
         return false;
-    struct extent e = {size, hash_bytes(buffer, size), copies[active].programs[slot].bank ^ 1u};
-    if (!block_transfer(true, payload_sector(slot, e.bank), buffer, (size + 511) & ~511u))
-        return false;
-    return put(path, slot, "", false, e, now);
+    bool recovered = false;
+    for (unsigned page = 0; page < 2; ++page) {
+        const uint8_t *raw = old_disk + page * OLD_PAGE;
+        struct old_snapshot old;
+        memcpy(&old, raw, sizeof(old));
+        if ((old.magic != TEXT_FORMAT && old.magic != PROGRAM_FORMAT && old.magic != DIRECTORY_FORMAT) ||
+            old.checksum != hash_bytes(raw + 8, OLD_PAGE - 8))
+            continue;
+        struct snapshot *s = &copies[page];
+        memset(s, 0, sizeof(*s));
+        s->magic = LARGE_FORMAT;
+        s->generation = old.generation;
+        memcpy(s->files, old.files, sizeof(old.files));
+        memcpy(s->programs, old.extents, sizeof(old.extents));
+        memcpy(s->attrs, old.attrs, sizeof(old.attrs));
+        bool bounds_ok = true;
+        for (unsigned i = 0; i < OLD_COUNT; ++i) {
+            if (s->programs[i].size > (size == 2 * OLD_PAGE ? 0u : (unsigned)OLD_BANK) ||
+                s->attrs[i].parent > OLD_COUNT || s->attrs[i].regular_payload ||
+                (old.magic == TEXT_FORMAT && s->programs[i].size))
+                bounds_ok = false;
+        }
+        s->checksum = checksum(s);
+        if (!bounds_ok || !valid(s))
+            continue;
+        if (!block_transfer(true, page * SECTORS, s, sizeof(*s)))
+            return false;
+        recovered = true;
+    }
+    if (!recovered) {
+        for (unsigned i = 0; i < 2 * OLD_PAGE; ++i)
+            if (old_disk[i])
+                return false;
+    }
+    if (size > 2 * OLD_PAGE) {
+        for (unsigned i = 0; i < OLD_COUNT; ++i)
+            for (unsigned bank = 0; bank < 2; ++bank) {
+                unsigned offset = 2 * OLD_PAGE + (2 * i + bank) * OLD_BANK;
+                if (!transfer_payload(true, payload_sector(i, bank), NULL, old_disk + offset, OLD_BANK))
+                    return false;
+            }
+    }
+    return true;
 }
 #endif
