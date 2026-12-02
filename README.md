@@ -311,7 +311,22 @@ solin# busybox sh -c '/bin/busybox cat /message | /bin/busybox wc -c'
 
 `busybox ls -1 --color=never /lib` lists the installed loader and library. Both the replacement and the executables survive a cold boot.
 
-**Compatibility limits.** The VM defaults to 128 MiB of RAM. The process pool and image staging area require a VM configured with at least 100 MiB. Each Linux process has an 8 MiB address window. The kernel supports fixed-address executables at the GNU and LLD layouts, position-independent executables with an interpreter, private file and anonymous mappings, a guarded stack, single-thread TLS, and ARM64 floating-point and vector registers. It translates file descriptors, directory reads, pipes, fork-style `clone`, `execve`, `wait4`, and the one-argument child-exit signal handler used by BusyBox's noninteractive shell. SolinFS path and file limits still apply. Unknown Linux system calls return `-ENOSYS`. Threads, shared mappings, general signal handling, Linux sockets, and Linux device files remain outside this subset. Glibc programs and the full BusyBox applet collection are unverified.
+**Compatibility limits.** The VM defaults to 128 MiB of RAM. The process pool and image staging area require a VM configured with at least 100 MiB. Each Linux process has an 8 MiB address window. The kernel supports fixed-address executables at the GNU and LLD layouts, position-independent executables with an interpreter, private file and anonymous mappings, a 512 KiB guarded Linux stack, single-thread TLS, and ARM64 floating-point and vector registers. It translates file descriptors, directory reads, pipes, fork-style `clone`, `execve`, `wait4`, and the one-argument child-exit signal handler used by BusyBox's noninteractive shell. SolinFS path and file limits still apply. Unknown Linux system calls return `-ENOSYS`. Threads, shared mappings, general signal handling, Linux sockets, and Linux device files remain outside this subset. Glibc programs and the full BusyBox applet collection are unverified.
+
+### Run interactive htop
+
+With the VM powered off, install the original ARM64 `htop` 3.4.1 package from Alpine, its musl loader, the wide-character ncurses library, and the xterm description. The installer stages all four files on the same disk before publishing the update. It can reuse a matching loader already installed for BusyBox.
+
+```sh
+make install-htop
+make run
+```
+
+At the Solin prompt, type `htop`. The process table and CPU meters refresh automatically. Use the Up and Down arrows to move the highlighted row and press `q` to return to the shell. To see a CPU-bound job in the list, start `spin &` first. The Linux serial terminal reports 80 columns and 24 rows.
+
+Linux programs see a read-only `/proc` view generated from Solin's scheduler and page tables. It exposes CPU time, uptime, load averages, memory, and per-process records such as `stat`, `statm`, and `cmdline`. On a disk with BusyBox installed, `busybox cat /proc/uptime` reads this view directly. Native Solin commands continue to access the disk filesystem and use `ps` for process information.
+
+The interactive test checks the executable against the distribution's SHA-256, watches a native process appear and disappear without keyboard input, checks which PID each arrow selects, and runs a shell command after quitting. It repeats the checks after booting a kernel and userland built inside Solin.
 
 ## Background jobs
 
@@ -691,6 +706,7 @@ python3 tests/service_restore.py
 python3 tests/restore_recovery.py
 python3 tests/linux_compat.py
 python3 tests/linux_dynamic.py
+uv run tests/htop.py
 ```
 
 The two signing tests use OpenSSL 3 as an independent implementation. If the default `openssl` is LibreSSL, set `OPENSSL` to the OpenSSL 3 executable before running them.
@@ -701,7 +717,7 @@ The native toolchain tests compare two compiler generations, inspect the ELF obj
 
 The kernel build test edits the banner in Solin, compiles all units, boots a second VM with the resulting ELF, then stages a kernel that hangs before init. It verifies automatic rollback and reads a saved file afterward. With `--regressions`, it runs the earlier suites on fresh disks seeded with the guest-built kernel.
 
-The SDK and userland tests run the guest-built `ls`, check same-second edits and header dependencies, and exercise staged pipelines. The system release test cold-boots a guest-built kernel and shell, then tries a shell that exits before showing a prompt. It also interrupts the filesystem checkpoint that switches `/bin`, then checks the recovered commands and user files. To exercise a milestone-12, milestone-15, milestone-18, milestone-21, milestone-24, milestone-27, milestone-30, milestone-33, milestone-36, or static Linux compatibility disk upgrade, pass a Docker image built from that release to `python3 tests/system_upgrade.py IMAGE`.
+The SDK and userland tests run the guest-built `ls`, check same-second edits and header dependencies, and exercise staged pipelines. The system release test cold-boots a guest-built kernel and shell, then tries a shell that exits before showing a prompt. It also interrupts the filesystem checkpoint that switches `/bin`, then checks the recovered commands and user files. To exercise a milestone-12, milestone-15, milestone-18, milestone-21, milestone-24, milestone-27, milestone-30, milestone-33, milestone-36, static Linux compatibility, or dynamic Linux compatibility disk upgrade, pass a Docker image built from that release to `python3 tests/system_upgrade.py IMAGE`.
 
 The networking test connects two disposable VMs, sends Ethernet frames in both directions, rebuilds and boots both kernels inside Solin, and compiles the UDP tools in the guests. It checks full-size binary, odd-length, and empty datagrams, then verifies the packets and checksums from a capture of the private link.
 

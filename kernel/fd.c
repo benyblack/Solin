@@ -2,6 +2,8 @@
 #include "fd_abi.h"
 #include "file_syscalls.h"
 #include "kernel_boot.h"
+#include "linux_terminal.h"
+#include "procfs.h"
 #include "solin.h"
 #include "store.h"
 #include "tcp.h"
@@ -11,7 +13,8 @@
 
 enum { DESCRIPTION_COUNT = SOLIN_PROCESS_MAX * SOLIN_FD_MAX, PIPE_COUNT = 16, PIPE_BYTES = 4096 };
 enum fd_kind {
-    REGULAR, DIRECTORY, CONSOLE_IN, CONSOLE_OUT, PIPE_IN, PIPE_OUT, UDP_SOCKET, TCP_SOCKET, SERVICE_LOG
+    REGULAR, DIRECTORY, CONSOLE_IN, CONSOLE_OUT, PIPE_IN, PIPE_OUT, UDP_SOCKET, TCP_SOCKET,
+    SERVICE_LOG, PROC_FILE, PROC_DIRECTORY
 };
 
 struct pipe {
@@ -32,6 +35,7 @@ struct fd_description {
     unsigned refs, flags;
     union {
         struct { uint64_t offset; unsigned slot; uint32_t modified; bool executable; } file;
+        struct { uint64_t offset; procfs_node node; } proc;
         struct pipe *pipe;
         struct udp_socket *udp;
         struct tcp_socket *tcp;
@@ -186,6 +190,18 @@ long fd_open_directory(struct fd_table *table, unsigned slot, unsigned flags)
     return fd;
 }
 
+long fd_open_proc(struct fd_table *table, uint64_t node, bool directory, unsigned flags)
+{
+    int fd = find_fd(table, 0);
+    struct fd_description *description = find_description(0);
+    if (fd < 0 || !description)
+        return SOLIN_FD_TABLE_FULL;
+    *description = (struct fd_description){.kind = directory ? PROC_DIRECTORY : PROC_FILE,
+        .refs = 1, .flags = flags, .proc = {.node = node}};
+    table->entries[fd] = description;
+    return fd;
+}
+
 static long duplicate_description(struct fd_table *table, struct fd_description *description, int dest)
 {
     if (!is_console(description))
@@ -236,6 +252,11 @@ long fd_get_info(const struct fd_table *table, int fd, struct fd_info *info)
     case UDP_SOCKET:
     case TCP_SOCKET: info->type = FD_SOCKET; break;
     case SERVICE_LOG: info->type = FD_LOG; break;
+    case PROC_FILE:
+    case PROC_DIRECTORY:
+        info->type = description->kind == PROC_FILE ? FD_PROC_FILE : FD_PROC_DIRECTORY;
+        info->proc_node = description->proc.node;
+        break;
     }
     if (info->type == FD_FILE || info->type == FD_DIRECTORY) {
         info->slot = description->file.slot;
@@ -266,14 +287,18 @@ long fd_seek(struct fd_table *table, int fd, int64_t offset, unsigned whence)
     struct fd_description *description = lookup(table, fd);
     if (!description)
         return SOLIN_FD_BAD_FD;
-    if (description->kind != REGULAR && description->kind != DIRECTORY)
+    bool proc = description->kind == PROC_FILE || description->kind == PROC_DIRECTORY;
+    if (!proc && description->kind != REGULAR && description->kind != DIRECTORY)
         return FD_NOT_SEEKABLE;
     uint64_t position;
     switch (whence) {
     case 0: position = 0; break;
-    case 1: position = description->file.offset; break;
+    case 1: position = proc ? description->proc.offset : description->file.offset; break;
     case 2:
-        position = description->kind == DIRECTORY ? FILE_COUNT + 2u :
+        if (proc)
+            return SOLIN_FILE_INVALID;
+        position = description->kind == DIRECTORY ?
+            FILE_COUNT + 2u + (description->file.slot == ROOT_SLOT) :
             store_stream_size(description->file.slot);
         break;
     default: return SOLIN_FILE_INVALID;
@@ -281,7 +306,10 @@ long fd_seek(struct fd_table *table, int fd, int64_t offset, unsigned whence)
     uint64_t next = position + (uint64_t)offset;
     if (next > UINT64_MAX >> 1)
         return SOLIN_FILE_INVALID;
-    description->file.offset = next;
+    if (proc)
+        description->proc.offset = next;
+    else
+        description->file.offset = next;
     return next;
 }
 
@@ -404,12 +432,12 @@ long fd_read(struct fd_table *table, int fd, void *buffer, size_t count, bool co
         description->kind == UDP_SOCKET || description->kind == SERVICE_LOG ||
         (description->kind == REGULAR && (description->flags & SOLIN_FD_WRONLY)))
         return SOLIN_FD_BAD_FD;
-    if (description->kind == DIRECTORY)
+    if (description->kind == DIRECTORY || description->kind == PROC_DIRECTORY)
         return SOLIN_FILE_IS_DIRECTORY;
     if (!count)
         return 0;
     if (description->kind == CONSOLE_IN) {
-        if (!console_input || !console_input_ready())
+        if (!console_input || !console_read_ready(count))
             return SOLIN_FD_BLOCKED;
         return console_read_input(buffer, count);
     }
@@ -417,10 +445,10 @@ long fd_read(struct fd_table *table, int fd, void *buffer, size_t count, bool co
         return pipe_read(description->pipe, buffer, count);
     if (description->kind == TCP_SOCKET)
         return tcp_read(description->tcp, buffer, count);
-
-    long bytes = fd_file_pread(table, fd, buffer, count, description->file.offset);
+    uint64_t *offset = description->kind == PROC_FILE ? &description->proc.offset : &description->file.offset;
+    long bytes = fd_pread(table, fd, buffer, count, *offset);
     if (bytes > 0)
-        description->file.offset += bytes;
+        *offset += bytes;
     return bytes;
 }
 
@@ -429,7 +457,7 @@ long fd_file_pread(struct fd_table *table, int fd, void *buffer, size_t count, u
     struct fd_description *description = lookup(table, fd);
     if (!description || (description->flags & SOLIN_FD_WRONLY))
         return SOLIN_FD_BAD_FD;
-    if (description->kind == DIRECTORY)
+    if (description->kind == DIRECTORY || description->kind == PROC_DIRECTORY)
         return SOLIN_FILE_IS_DIRECTORY;
     if (description->kind != REGULAR)
         return FD_NOT_SEEKABLE;
@@ -441,11 +469,20 @@ long fd_file_pread(struct fd_table *table, int fd, void *buffer, size_t count, u
     return bytes < 0 ? SOLIN_FILE_IO : bytes;
 }
 
+long fd_pread(struct fd_table *table, int fd, void *buffer, size_t count, uint64_t offset)
+{
+    const struct fd_description *description = lookup(table, fd);
+    if (description && description->kind == PROC_FILE)
+        return count ? procfs_read(description->proc.node, buffer, count, offset) : 0;
+    return fd_file_pread(table, fd, buffer, count, offset);
+}
+
 static struct fd_description *writable_description(const struct fd_table *table, int fd)
 {
     struct fd_description *description = lookup(table, fd);
     if (!description || description->kind == CONSOLE_IN || description->kind == PIPE_IN ||
         description->kind == UDP_SOCKET || description->kind == DIRECTORY ||
+        description->kind == PROC_FILE || description->kind == PROC_DIRECTORY ||
         (description->kind == REGULAR && !(description->flags & (SOLIN_FD_WRONLY | SOLIN_FD_RDWR))))
         return NULL;
     return description;
@@ -465,7 +502,7 @@ long fd_write(struct fd_table *table, int fd, const void *buffer, size_t count)
         return 0;
     if (description->kind == CONSOLE_OUT) {
         for (size_t i = 0; i < count; ++i)
-            console_putc(((const char *)buffer)[i]);
+            console_terminal_putc(((const char *)buffer)[i]);
         return count;
     }
     if (description->kind == PIPE_OUT)
@@ -506,6 +543,52 @@ bool fd_ready(struct fd_table *table, int fd, bool writing, bool console_input)
     if (description->kind == TCP_SOCKET)
         return tcp_ready(description->tcp, writing);
     return true;
+}
+
+unsigned fd_linux_poll(struct fd_table *table, int fd, unsigned events, bool console_input)
+{
+    enum {
+        POLLIN = 0x001, POLLOUT = 0x004, POLLERR = 0x008, POLLHUP = 0x010, POLLNVAL = 0x020,
+        POLLRDNORM = 0x040, POLLWRNORM = 0x100,
+    };
+    struct fd_description *description = lookup(table, fd);
+    if (!description)
+        return fd < 0 ? 0 : POLLNVAL;
+
+    unsigned available = POLLIN | POLLRDNORM | POLLOUT | POLLWRNORM;
+    switch (description->kind) {
+    case CONSOLE_IN:
+        available = console_input && console_poll_ready() ? POLLIN | POLLRDNORM : 0;
+        break;
+    case CONSOLE_OUT:
+        available = POLLOUT | POLLWRNORM;
+        break;
+    case PIPE_IN:
+        available = description->pipe->length ? POLLIN | POLLRDNORM : 0;
+        if (!description->pipe->writer)
+            available |= POLLHUP;
+        break;
+    case PIPE_OUT:
+        available = description->pipe->length < PIPE_BYTES ? POLLOUT | POLLWRNORM : 0;
+        if (!description->pipe->reader)
+            available |= POLLERR;
+        break;
+    case TCP_SOCKET:
+        available = 0;
+        if (tcp_ready(description->tcp, false))
+            available |= POLLIN | POLLRDNORM;
+        if (tcp_ready(description->tcp, true))
+            available |= POLLOUT | POLLWRNORM;
+        break;
+    case UDP_SOCKET:
+        available = POLLOUT | POLLWRNORM;
+        if (udp_ready(description->udp))
+            available |= POLLIN | POLLRDNORM;
+        break;
+    default:
+        break;
+    }
+    return available & (events | POLLERR | POLLHUP);
 }
 
 long fd_syscall(struct fd_table *table, unsigned long call, uintptr_t a0, uintptr_t a1,

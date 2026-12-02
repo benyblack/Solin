@@ -4,6 +4,7 @@
 #include "file_syscalls.h"
 #include "kernel_boot.h"
 #include "linux_abi.h"
+#include "procfs.h"
 #include "solin.h"
 #include "store.h"
 #include "user_abi.h"
@@ -48,9 +49,11 @@ enum {
     MODE_CHAR = 0020000,
     MODE_DIR = 0040000,
     MODE_REG = 0100000,
+    MODE_SYMLINK = 0120000,
     MODE_SOCKET = 0140000,
     DT_DIR = 4,
     DT_REG = 8,
+    DT_SYMLINK = 10,
 };
 
 /* AArch64's kernel stat and linux_dirent64 wire layouts. */
@@ -75,6 +78,12 @@ struct linux_dirent {
 struct linux_iovec {
     uintptr_t base;
     size_t size;
+};
+
+struct linux_path {
+    struct path disk;
+    procfs_node proc;
+    enum procfs_type type;
 };
 
 /* Import the full vector before a readv buffer can overwrite part of it. */
@@ -125,23 +134,10 @@ static long linux_get_name(uintptr_t address, char name[SOLIN_PATH_MAX])
     return -LINUX_ENAMETOOLONG;
 }
 
-static long linux_lookup(struct fd_table *table, unsigned cwd, int dirfd, const char *name,
-                         struct path *path)
+static long linux_disk_lookup(unsigned cwd, const char *name, bool directory_suffix,
+                              struct path *path)
 {
-    if (!name[0])
-        return -LINUX_ENOENT;
-    if (name[0] != '/' && dirfd != AT_FDCWD) {
-        struct fd_info info;
-        long result = fd_get_info(table, dirfd, &info);
-        if (result < 0)
-            return linux_file_result(result);
-        if (info.type != FD_DIRECTORY)
-            return -LINUX_ENOTDIR;
-        if (!store_directory(info.slot))
-            return -LINUX_ENOENT;
-        cwd = info.slot;
-    }
-    const char *error = store_lookup_at(cwd, name, false, path);
+    const char *error = store_lookup_at(cwd, name, directory_suffix, path);
     if (!error)
         return 0;
     if (!strcmp(error, "Not a directory."))
@@ -151,14 +147,155 @@ static long linux_lookup(struct fd_table *table, unsigned cwd, int dirfd, const 
     return -LINUX_ENOENT;
 }
 
+static const char *proc_mount(unsigned cwd, const char *name)
+{
+    /* Resolve the native prefix so only a root-level proc component enters procfs. */
+    const char *component = name;
+    while (*component) {
+        while (*component == '/')
+            ++component;
+        const char *end = component;
+        while (*end && *end != '/')
+            ++end;
+        if (end - component == 4 && component[0] == 'p' && component[1] == 'r' &&
+            component[2] == 'o' && component[3] == 'c') {
+            if (component == name) {
+                if (cwd == ROOT_SLOT)
+                    return end;
+            } else {
+                char prefix[SOLIN_PATH_MAX];
+                size_t length = component - name;
+                memcpy(prefix, name, length);
+                prefix[length] = 0;
+                struct path path;
+                if (!linux_disk_lookup(cwd, prefix, false, &path) && path.slot == ROOT_SLOT)
+                    return end;
+            }
+        }
+        component = end;
+    }
+    return NULL;
+}
+
+static long linux_lookup_path(unsigned cwd, procfs_node node, const char *name,
+                              bool follow, bool directory_suffix, struct linux_path *path)
+{
+    if (*name == '/')
+        node = 0;
+    bool follow_node = false;
+    unsigned links = 0;
+    char link_path[SOLIN_PATH_MAX];
+    for (;;) {
+        if (!node) {
+            path->proc = 0;
+            if (!*name)
+                name = "/";
+            const char *mount = proc_mount(cwd, name);
+            if (!mount)
+                return linux_disk_lookup(cwd, name, directory_suffix, &path->disk);
+            node = PROCFS_ROOT;
+            name = mount;
+        }
+        path->proc = node;
+        long result = procfs_type(node, &path->type);
+        if (result < 0)
+            return linux_file_result(result);
+        if (path->type == PROCFS_SYMLINK && follow_node) {
+            if (links++ == 8)
+                return -LINUX_ELOOP;
+            char target[SOLIN_PATH_MAX];
+            result = procfs_readlink(node, target, sizeof(target));
+            if (result < 0)
+                return linux_file_result(result);
+            size_t suffix = strlen(name) + 1;
+            if ((size_t)result + suffix > sizeof(target))
+                return -LINUX_ENAMETOOLONG;
+            memcpy(target + result, name, suffix);
+            if (target[0] != '/')
+                return -LINUX_ENOENT;
+            memcpy(link_path, target, result + suffix);
+            name = link_path;
+            node = 0;
+            cwd = ROOT_SLOT;
+            continue;
+        }
+        if (!*name)
+            return 0;
+        if (path->type != PROCFS_DIRECTORY)
+            return -LINUX_ENOTDIR;
+        while (*name == '/')
+            ++name;
+        if (!*name)
+            return 0;
+
+        char component[NAME_SIZE];
+        size_t length = 0;
+        while (*name && *name != '/') {
+            if (length == sizeof(component) - 1)
+                return -LINUX_ENAMETOOLONG;
+            component[length++] = *name++;
+        }
+        component[length] = 0;
+        if (node == PROCFS_ROOT && !strcmp(component, "..")) {
+            node = 0;
+            cwd = ROOT_SLOT;
+            continue;
+        }
+        follow_node = follow || *name == '/';
+        result = procfs_lookup(node, component, follow_node, &node);
+        if (result < 0)
+            return linux_file_result(result);
+    }
+}
+
+static long linux_lookup(struct fd_table *table, unsigned cwd, int dirfd, const char *name,
+                         bool follow, bool directory_suffix, struct linux_path *path)
+{
+    *path = (struct linux_path){0};
+    if (!name[0])
+        return -LINUX_ENOENT;
+    procfs_node node = 0;
+    if (name[0] != '/' && dirfd != AT_FDCWD) {
+        struct fd_info info;
+        long result = fd_get_info(table, dirfd, &info);
+        if (result < 0)
+            return linux_file_result(result);
+        if (info.type == FD_PROC_DIRECTORY)
+            node = info.proc_node;
+        else if (info.type != FD_DIRECTORY)
+            return -LINUX_ENOTDIR;
+        else if (!store_directory(info.slot))
+            return -LINUX_ENOENT;
+        else
+            cwd = info.slot;
+    }
+    return linux_lookup_path(cwd, node, name, follow, directory_suffix, path);
+}
+
 static long linux_existing_path(struct fd_table *table, unsigned cwd, int dirfd,
-                                uintptr_t address, struct path *path)
+                                uintptr_t address, bool follow, struct linux_path *path)
 {
     char name[SOLIN_PATH_MAX];
     long result = linux_get_name(address, name);
     if (result >= 0)
-        result = linux_lookup(table, cwd, dirfd, name, path);
-    return result < 0 ? result : path->slot == NO_SLOT ? -LINUX_ENOENT : 0;
+        result = linux_lookup(table, cwd, dirfd, name, follow, false, path);
+    return result < 0 ? result : !path->proc && path->disk.slot == NO_SLOT ? -LINUX_ENOENT : 0;
+}
+
+long linux_disk_path(struct fd_table *table, unsigned cwd, int dirfd, uintptr_t address,
+                     struct path *disk, bool directory_suffix)
+{
+    char name[SOLIN_PATH_MAX];
+    long result = linux_get_name(address, name);
+    if (result < 0)
+        return result;
+    struct linux_path path;
+    result = linux_lookup(table, cwd, dirfd, name, false, directory_suffix, &path);
+    if (path.proc)
+        return -LINUX_EROFS;
+    if (!result)
+        *disk = path.disk;
+    return result;
 }
 
 static unsigned solin_status_flags(unsigned flags)
@@ -176,28 +313,39 @@ static long linux_openat(struct fd_table *table, unsigned cwd, int dirfd, uintpt
     if ((flags & ~supported) || access == O_ACCMODE)
         return -LINUX_EINVAL;
     char name[SOLIN_PATH_MAX];
-    struct path path;
+    struct linux_path path;
     long result = linux_get_name(address, name);
-    if (result >= 0)
-        result = linux_lookup(table, cwd, dirfd, name, &path);
     if (result < 0)
         return result;
-    if ((flags & (O_CREAT | O_EXCL)) == (O_CREAT | O_EXCL) && path.slot != NO_SLOT)
+    bool exclusive = (flags & (O_CREAT | O_EXCL)) == (O_CREAT | O_EXCL);
+    result = linux_lookup(table, cwd, dirfd, name, !(flags & O_NOFOLLOW) && !exclusive, false, &path);
+    if (result < 0)
+        return path.proc && result == -LINUX_ENOENT && (flags & O_CREAT) ? -LINUX_EROFS : result;
+    if (exclusive && (path.proc || path.disk.slot != NO_SLOT))
         return -LINUX_EEXIST;
-    if ((flags & O_DIRECTORY) && !store_directory(path.slot))
-        return path.slot == NO_SLOT ? -LINUX_ENOENT : -LINUX_ENOTDIR;
-    if (store_directory(path.slot)) {
+    if (path.proc) {
+        bool directory = path.type == PROCFS_DIRECTORY;
+        if (path.type == PROCFS_SYMLINK)
+            return -LINUX_ELOOP;
+        if ((flags & O_DIRECTORY) && !directory)
+            return -LINUX_ENOTDIR;
+        if (access || (flags & (O_CREAT | O_TRUNC)))
+            return directory ? -LINUX_EISDIR : -LINUX_EROFS;
+        result = fd_open_proc(table, path.proc, directory, solin_status_flags(flags));
+    } else if ((flags & O_DIRECTORY) && !store_directory(path.disk.slot)) {
+        return path.disk.slot == NO_SLOT ? -LINUX_ENOENT : -LINUX_ENOTDIR;
+    } else if (store_directory(path.disk.slot)) {
         if (access || (flags & (O_CREAT | O_TRUNC)))
             return -LINUX_EISDIR;
-        result = fd_open_directory(table, path.slot, solin_status_flags(flags));
+        result = fd_open_directory(table, path.disk.slot, solin_status_flags(flags));
     } else {
         if ((access || (flags & (O_CREAT | O_TRUNC))) &&
-            (kernel_boot_protected(&path) || store_package_protected(&path)))
+            (kernel_boot_protected(&path.disk) || store_package_protected(&path.disk)))
             return -LINUX_EBUSY;
         unsigned open_flags = solin_status_flags(flags) |
             (access == O_WRONLY ? SOLIN_FD_WRONLY : access == O_RDWR ? SOLIN_FD_RDWR : 0) |
             (flags & O_CREAT ? SOLIN_FD_CREAT : 0) | (flags & O_TRUNC ? SOLIN_FD_TRUNC : 0);
-        result = fd_open_file(table, &path, open_flags);
+        result = fd_open_file(table, &path.disk, open_flags);
     }
     if (result >= 0)
         table->close_on_exec[result] = (flags & O_CLOEXEC) != 0;
@@ -229,7 +377,8 @@ static long linux_fcntl(struct fd_table *table, int fd, unsigned command, uintpt
         fd_get_info(table, fd, &info);
         return (flags & SOLIN_FD_WRONLY ? O_WRONLY : flags & SOLIN_FD_RDWR ? O_RDWR : 0) |
                (flags & SOLIN_FD_APPEND ? O_APPEND : 0) | (flags & FD_NONBLOCK ? O_NONBLOCK : 0) |
-               (info.type == FD_DIRECTORY ? O_DIRECTORY : O_LARGEFILE);
+               (info.type == FD_DIRECTORY || info.type == FD_PROC_DIRECTORY
+                    ? O_DIRECTORY : O_LARGEFILE);
     }
     case F_SETFL:
         return linux_file_result(fd_set_flags(table, fd, solin_status_flags(arg)));
@@ -257,8 +406,37 @@ static long linux_pipe2(struct fd_table *table, uintptr_t address, unsigned flag
     return 0;
 }
 
+static uint64_t proc_inode(procfs_node node)
+{
+    return PROCFS_INODE_BASE + node;
+}
+
+static long linux_stat_proc(procfs_node node, enum procfs_type type, uintptr_t address)
+{
+    if (!user_range(address, sizeof(struct linux_stat), true))
+        return -LINUX_EFAULT;
+    static const unsigned modes[] = {
+        [PROCFS_FILE] = MODE_REG | 0444,
+        [PROCFS_DIRECTORY] = MODE_DIR | 0555,
+        [PROCFS_SYMLINK] = MODE_SYMLINK | 0777,
+    };
+    struct linux_stat stat = {
+        .dev = 2,
+        .ino = proc_inode(node),
+        .mode = modes[type],
+        .nlink = type == PROCFS_DIRECTORY ? 2 : 1,
+        .blksize = SOLIN_PAGE_SIZE,
+    };
+    memcpy((void *)address, &stat, sizeof(stat));
+    return 0;
+}
+
 static long linux_stat_info(const struct fd_info *info, uintptr_t address)
 {
+    if (info->proc_node)
+        return linux_stat_proc(info->proc_node,
+                               info->type == FD_PROC_DIRECTORY ? PROCFS_DIRECTORY : PROCFS_FILE,
+                               address);
     if (!user_range(address, sizeof(struct linux_stat), true))
         return -LINUX_EFAULT;
     static const unsigned modes[] = {
@@ -306,11 +484,14 @@ static long linux_fstatat(struct fd_table *table, unsigned cwd, int dirfd, uintp
             return linux_fstat(table, dirfd, address);
         slot = cwd;
     } else {
-        struct path path;
-        result = linux_lookup(table, cwd, dirfd, path_name, &path);
+        struct linux_path path;
+        result = linux_lookup(table, cwd, dirfd, path_name, !(flags & AT_SYMLINK_NOFOLLOW),
+                              false, &path);
         if (result < 0)
             return result;
-        slot = path.slot;
+        if (path.proc)
+            return linux_stat_proc(path.proc, path.type, address);
+        slot = path.disk.slot;
     }
     if (slot == NO_SLOT)
         return -LINUX_ENOENT;
@@ -324,55 +505,109 @@ static long linux_fstatat(struct fd_table *table, unsigned cwd, int dirfd, uintp
     return linux_stat_info(&info, address);
 }
 
+static size_t linux_copy_dirent(uintptr_t buffer, size_t capacity, const char *name,
+                                uint64_t inode, unsigned type, uint64_t next)
+{
+    size_t length = strlen(name) + 1;
+    size_t reclen = (offsetof(struct linux_dirent, name) + length + 7) & ~7ul;
+    if (reclen > capacity)
+        return 0;
+    struct linux_dirent dirent;
+    memset(&dirent, 0, sizeof(dirent));
+    dirent.ino = inode;
+    dirent.off = next;
+    dirent.reclen = reclen;
+    dirent.type = type;
+    memcpy(dirent.name, name, length);
+    memcpy((void *)buffer, &dirent, reclen);
+    return reclen;
+}
+
+static long linux_proc_getdents(struct fd_table *table, int fd, procfs_node dir,
+                                uintptr_t buffer, size_t count)
+{
+    uint64_t pos = fd_seek(table, fd, 0, 1);
+    size_t used = 0;
+    for (;;) {
+        char name[NAME_SIZE];
+        procfs_node node;
+        long result = procfs_readdir(dir, pos, name, &node);
+        if (result <= 0)
+            return used ? (long)used : linux_file_result(result);
+        bool root_parent = dir == PROCFS_ROOT && !strcmp(name, "..");
+        enum procfs_type type = PROCFS_DIRECTORY;
+        if (!root_parent) {
+            result = procfs_type(node, &type);
+            if (result < 0)
+                return used ? (long)used : linux_file_result(result);
+        }
+        static const unsigned types[] = {
+            [PROCFS_FILE] = DT_REG, [PROCFS_DIRECTORY] = DT_DIR, [PROCFS_SYMLINK] = DT_SYMLINK,
+        };
+        uint64_t inode = root_parent ? ROOT_SLOT + 1 : proc_inode(node);
+        size_t bytes = linux_copy_dirent(buffer + used, count - used, name, inode, types[type], pos + 1);
+        if (!bytes)
+            return used ? (long)used : -LINUX_EINVAL;
+        used += bytes;
+        fd_seek(table, fd, ++pos, 0);
+    }
+}
+
+static long linux_disk_getdents(struct fd_table *table, int fd, unsigned directory,
+                                uintptr_t buffer, size_t count)
+{
+    uint64_t pos = fd_seek(table, fd, 0, 1);
+    size_t used = 0;
+    uint64_t end = FILE_COUNT + 2u + (directory == ROOT_SLOT);
+    const struct file *files = store_files();
+    while (pos < end) {
+        const char *name;
+        uint64_t inode;
+        unsigned type = DT_DIR;
+        if (pos == 0) {
+            name = ".";
+            inode = directory + 1;
+        } else if (pos == 1) {
+            name = "..";
+            inode = store_parent(directory) + 1;
+        } else if (pos == FILE_COUNT + 2u) {
+            name = "proc";
+            inode = proc_inode(PROCFS_ROOT);
+        } else {
+            unsigned slot = pos - 2;
+            name = files[slot].name;
+            if (!name[0] || store_parent(slot) != directory ||
+                (directory == ROOT_SLOT && !strcmp(name, "proc"))) {
+                ++pos;
+                continue;
+            }
+            inode = slot + 1;
+            type = store_directory(slot) ? DT_DIR : DT_REG;
+        }
+        size_t bytes = linux_copy_dirent(buffer + used, count - used, name, inode, type, pos + 1);
+        if (!bytes)
+            break;
+        used += bytes;
+        ++pos;
+    }
+    fd_seek(table, fd, pos, 0);
+    return !used && pos < end ? -LINUX_EINVAL : (long)used;
+}
+
 static long linux_getdents(struct fd_table *table, int fd, uintptr_t buffer, size_t count)
 {
     struct fd_info info;
     long result = fd_get_info(table, fd, &info);
     if (result < 0)
         return linux_file_result(result);
-    if (info.type != FD_DIRECTORY)
+    if (info.type != FD_DIRECTORY && info.type != FD_PROC_DIRECTORY)
         return -LINUX_ENOTDIR;
-    if (!store_directory(info.slot))
+    if (info.type == FD_DIRECTORY && !store_directory(info.slot))
         return -LINUX_ENOENT;
     if (!user_range(buffer, count, true))
         return -LINUX_EFAULT;
-
-    uint64_t pos = fd_seek(table, fd, 0, 1);
-    size_t used = 0;
-    const struct file *files = store_files();
-    while (pos < FILE_COUNT + 2u) {
-        const char *name;
-        unsigned slot;
-        if (pos == 0) {
-            name = ".";
-            slot = info.slot;
-        } else if (pos == 1) {
-            name = "..";
-            slot = store_parent(info.slot);
-        } else {
-            slot = pos - 2;
-            name = files[slot].name;
-            if (!name[0] || store_parent(slot) != info.slot) {
-                ++pos;
-                continue;
-            }
-        }
-        size_t length = strlen(name) + 1;
-        size_t reclen = (offsetof(struct linux_dirent, name) + length + 7) & ~7ul;
-        if (reclen > count - used)
-            break;
-        struct linux_dirent dirent;
-        memset(&dirent, 0, sizeof(dirent));
-        dirent.ino = slot + 1;
-        dirent.off = ++pos;
-        dirent.reclen = reclen;
-        dirent.type = store_directory(slot) ? DT_DIR : DT_REG;
-        memcpy(dirent.name, name, length);
-        memcpy((void *)(buffer + used), &dirent, reclen);
-        used += reclen;
-    }
-    fd_seek(table, fd, pos, 0);
-    return !used && pos < FILE_COUNT + 2u ? -LINUX_EINVAL : (long)used;
+    return info.proc_node ? linux_proc_getdents(table, fd, info.proc_node, buffer, count) :
+        linux_disk_getdents(table, fd, info.slot, buffer, count);
 }
 
 static long linux_getcwd(unsigned cwd, uintptr_t address, size_t capacity)
@@ -393,19 +628,23 @@ static long linux_chdir(struct fd_table *table, unsigned *cwd, uintptr_t target,
         long result = fd_get_info(table, (int)target, &info);
         if (result < 0)
             return linux_file_result(result);
+        if (info.type == FD_PROC_DIRECTORY)
+            return -LINUX_EACCES;
         if (info.type != FD_DIRECTORY)
             return -LINUX_ENOTDIR;
         if (!store_directory(info.slot))
             return -LINUX_ENOENT;
         slot = info.slot;
     } else {
-        struct path path;
-        long result = linux_existing_path(table, *cwd, AT_FDCWD, target, &path);
+        struct linux_path path;
+        long result = linux_existing_path(table, *cwd, AT_FDCWD, target, true, &path);
         if (result < 0)
             return result;
-        if (!store_directory(path.slot))
+        if (path.proc)
+            return path.type == PROCFS_DIRECTORY ? -LINUX_EACCES : -LINUX_ENOTDIR;
+        if (!store_directory(path.disk.slot))
             return -LINUX_ENOTDIR;
-        slot = path.slot;
+        slot = path.disk.slot;
     }
     if (store_package_trial_hidden(slot))
         return -LINUX_EBUSY;
@@ -418,15 +657,42 @@ static long linux_access(struct fd_table *table, unsigned cwd, int dirfd, uintpt
 {
     if ((mode & ~7u) || (flags & ~(AT_EACCESS | AT_SYMLINK_NOFOLLOW)))
         return -LINUX_EINVAL;
-    struct path path;
-    long result = linux_existing_path(table, cwd, dirfd, name, &path);
+    struct linux_path path;
+    long result = linux_existing_path(table, cwd, dirfd, name, !(flags & AT_SYMLINK_NOFOLLOW),
+                                      &path);
     if (result < 0)
         return result;
-    if ((mode & 1u) && !store_directory(path.slot) && !store_executable(path.slot))
+    if (path.proc) {
+        if (mode & 2u)
+            return -LINUX_EROFS;
+        return (mode & 1u) && path.type == PROCFS_FILE ? -LINUX_EACCES : 0;
+    }
+    if ((mode & 1u) && !store_directory(path.disk.slot) && !store_executable(path.disk.slot))
         return -LINUX_EACCES;
-    if ((mode & 2u) && (kernel_boot_protected(&path) || store_package_protected(&path)))
+    if ((mode & 2u) && (kernel_boot_protected(&path.disk) || store_package_protected(&path.disk)))
         return -LINUX_EACCES;
     return 0;
+}
+
+static long linux_readlinkat(struct fd_table *table, unsigned cwd, int dirfd, uintptr_t name,
+                             uintptr_t buffer, size_t count)
+{
+    struct linux_path path;
+    long result = linux_existing_path(table, cwd, dirfd, name, false, &path);
+    if (result < 0)
+        return result;
+    if (!path.proc || path.type != PROCFS_SYMLINK || !count || count > (UINT32_MAX >> 1))
+        return -LINUX_EINVAL;
+    char target[SOLIN_PATH_MAX];
+    if (count > sizeof(target))
+        count = sizeof(target);
+    result = procfs_readlink(path.proc, target, count);
+    if (result < 0)
+        return linux_file_result(result);
+    if (!user_range(buffer, result, true))
+        return -LINUX_EFAULT;
+    memcpy((void *)buffer, target, result);
+    return result;
 }
 
 static long linux_io_result(struct fd_table *table, int fd, long result)
@@ -578,7 +844,7 @@ long linux_files_syscall(struct fd_table *table, unsigned *cwd, unsigned long ca
             return -LINUX_EINVAL;
         if (!user_range(a1, a2, true))
             return -LINUX_EFAULT;
-        return linux_file_result(fd_file_pread(table, (int)a0, (void *)a1, a2, a3));
+        return linux_file_result(fd_pread(table, (int)a0, (void *)a1, a2, a3));
     case LINUX_SYS_SENDFILE: return linux_sendfile(table, (int)a0, (int)a1, a2, a3);
     case LINUX_SYS_NEWFSTATAT: return linux_fstatat(table, *cwd, (int)a0, a1, a2, a3);
     case LINUX_SYS_FSTAT: return linux_fstat(table, (int)a0, a1);
@@ -588,11 +854,7 @@ long linux_files_syscall(struct fd_table *table, unsigned *cwd, unsigned long ca
     case LINUX_SYS_FACCESSAT:
     case LINUX_SYS_FACCESSAT2:
         return linux_access(table, *cwd, (int)a0, a1, a2, call == LINUX_SYS_FACCESSAT2 ? a3 : 0);
-    case LINUX_SYS_READLINKAT: {
-        struct path path;
-        long result = linux_existing_path(table, *cwd, (int)a0, a1, &path);
-        return result < 0 ? result : -LINUX_EINVAL;
-    }
+    case LINUX_SYS_READLINKAT: return linux_readlinkat(table, *cwd, (int)a0, a1, a2, a3);
     default:
         return -LINUX_ENOSYS;
     }

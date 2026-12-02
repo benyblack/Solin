@@ -5,8 +5,12 @@
 #include <stdint.h>
 
 struct fd_table;
+struct path;
 
 long linux_file_result(long result);
+/* Resolve a native mutation target, including an unused leaf, while enforcing the proc mount. */
+long linux_disk_path(struct fd_table *table, unsigned cwd, int dirfd, uintptr_t address,
+                     struct path *path, bool directory_suffix);
 long linux_files_syscall(struct fd_table *table, unsigned *cwd, unsigned long call,
                          const uint64_t args[6], bool console_input);
 bool linux_files_ready(struct fd_table *table, unsigned long call, int fd, bool console_input);

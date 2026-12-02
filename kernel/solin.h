@@ -9,6 +9,7 @@ struct solin_memory_info;
 
 uint64_t timer_ticks(void);
 uint64_t timer_frequency(void);
+uint64_t uptime_ticks(void);
 uint64_t uptime_seconds(void);
 uint64_t uptime_millis(void);
 bool process_pid_alive(uint64_t pid);

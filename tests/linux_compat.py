@@ -13,6 +13,7 @@ DOCKER = ["docker", "run", "--rm", "--platform", "linux/arm64", "--network", "no
 HELLO = b"Hello from Linux\n"
 PAYLOAD = b"a" * 8192
 PROCESS_CHECK = b"Linux process checks passed.\n"
+PROC_CHECK = "Proc descriptor checks passed.\n"
 
 
 def build_fixtures(directory):
@@ -33,6 +34,9 @@ def build_fixtures(directory):
         ld -static -Ttext-segment=0x200000 -z separate-code -o linux-process process.o
         as -o vm.o /fixtures/linux_vm.S
         ld -static -Ttext-segment=0x200000 -z separate-code -o linux-vm vm.o
+        gcc -O1 -Wall -Wextra -Werror -fno-builtin -mgeneral-regs-only -ffreestanding \
+            -fno-stack-protector -static -nostdlib -no-pie \
+            -Wl,-Ttext-segment=0x200000,-z,separate-code -o linux-proc /fixtures/linux_proc.c
 
         status=0
         ./linux-hello > linux-hello.out || status=$?
@@ -75,7 +79,8 @@ def make_invalid_interpreter_path(directory):
 
 
 def check_solin(volume, directory):
-    for name in ("linux-hello", "linux-startup", "linux-process", "linux-vm", "linux-dynamic"):
+    for name in ("linux-hello", "linux-startup", "linux-process", "linux-vm", "linux-dynamic",
+                 "linux-proc"):
         result = install(volume, directory, name)
         assert result.returncode == 0, (name, result.stderr)
         assert extract(volume, name) == (directory / name).read_bytes(), name
@@ -95,6 +100,7 @@ def check_solin(volume, directory):
         assert shell("./linux-startup x | cat > pipe.out") == ""
         assert shell("./linux-process") == (directory / "linux-process.out").read_text()
         assert shell("run linux-vm") == "Linux memory mapping and SIMD checks passed.\n"
+        assert shell("run linux-proc") == PROC_CHECK
         assert shell("run hello") == "Hello from user mode!\n"
 
         assert shell("pkg build linuxhello 1.0 /linux-hello /linux.spkg") == ""

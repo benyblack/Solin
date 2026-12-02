@@ -1,4 +1,4 @@
-"""Upgrade a milestone-12, milestone-15, milestone-18, milestone-21, milestone-24, milestone-27, milestone-30, milestone-33, milestone-36 or static Linux compatibility disk using the new image. Pass the previous Docker image as argv[1]."""
+"""Upgrade a milestone-12, milestone-15, milestone-18, milestone-21, milestone-24, milestone-27, milestone-30, milestone-33, milestone-36, static Linux compatibility or dynamic Linux compatibility disk using the new image. Pass the previous Docker image as argv[1]."""
 import argparse
 import subprocess
 

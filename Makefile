@@ -52,3 +52,10 @@ install-file:
 	docker run --rm --platform linux/arm64 --network none -v "$(SOLIN_VOLUME):/data" \
 		--mount "type=bind,source=$$(realpath "$$FILE"),target=/input,readonly" \
 		solin-vm install-file "$$NAME" /input
+
+.PHONY: install-htop
+install-htop: build
+	@set -eu; files=$$(mktemp -d); trap 'rm -rf "$$files"' EXIT; \
+		docker build --platform linux/arm64 -f tools/htop.Dockerfile --output "type=local,dest=$$files" tools; \
+		docker run --rm --platform linux/arm64 --network none -v "$(SOLIN_VOLUME):/data" \
+			--mount "type=bind,source=$$files,target=/htop-files,readonly" solin-vm install-htop

@@ -204,41 +204,64 @@ static long rename_compare(unsigned slot, uintptr_t expected, size_t size, uint8
     return 0;
 }
 
+long file_create_entry(const struct path *path, bool directory)
+{
+    if (kernel_boot_protected(path) || store_package_protected(path))
+        return SOLIN_FILE_BUSY;
+    if (path->slot != NO_SLOT)
+        return SOLIN_FILE_EXISTS;
+    if (store_full())
+        return SOLIN_FILE_FULL;
+    return store_put(path, "", directory, wall_seconds()) ? 0 : file_mutation_error();
+}
+
+static long rename_checked(const struct path *source, const struct path *target, uint8_t *scratch,
+                           uintptr_t expected, size_t size)
+{
+    if (source->slot == NO_SLOT)
+        return SOLIN_FILE_MISSING;
+    if (kernel_boot_protected(source) || store_package_protected(source) ||
+        kernel_boot_protected(target) || store_package_protected(target))
+        return SOLIN_FILE_BUSY;
+    if (source->slot == ROOT_SLOT || target->slot == ROOT_SLOT)
+        return SOLIN_FILE_ROOT;
+    if (source->directory_alias || target->directory_alias)
+        return SOLIN_FILE_DIRECTORY_ALIAS;
+    if (scratch) {
+        long result = rename_compare(target->slot, expected, size, scratch);
+        if (result < 0)
+            return result;
+    }
+    if (source->slot == target->slot)
+        return 0;
+    bool directory = store_directory(source->slot);
+    if (target->slot != NO_SLOT) {
+        if (directory != store_directory(target->slot))
+            return directory ? SOLIN_FILE_NOT_DIRECTORY : SOLIN_FILE_IS_DIRECTORY;
+        if (directory && store_has_children(target->slot))
+            return SOLIN_FILE_NOT_EMPTY;
+        if (directory && process_uses_directory(target->slot))
+            return SOLIN_FILE_BUSY;
+    }
+    if (directory) {
+        for (unsigned parent = target->parent; parent != ROOT_SLOT; parent = store_parent(parent))
+            if (parent == source->slot)
+                return SOLIN_FILE_INVALID;
+    }
+    return store_rename(source, target) ? 0 : file_mutation_error();
+}
+
+long file_rename_paths(const struct path *source, const struct path *target)
+{
+    return rename_checked(source, target, NULL, 0, 0);
+}
+
 static long rename_call(const struct path *source, uintptr_t destination, uint8_t *scratch,
                         uintptr_t expected, size_t size)
 {
     struct path target;
     long result = user_path(destination, false, &target);
-    if (result < 0)
-        return result;
-    if (kernel_boot_protected(&target) || store_package_protected(&target))
-        return SOLIN_FILE_BUSY;
-    if (source->slot == ROOT_SLOT || target.slot == ROOT_SLOT)
-        return SOLIN_FILE_ROOT;
-    if (source->directory_alias || target.directory_alias)
-        return SOLIN_FILE_DIRECTORY_ALIAS;
-    if (scratch) {
-        result = rename_compare(target.slot, expected, size, scratch);
-        if (result < 0)
-            return result;
-    }
-    if (source->slot == target.slot)
-        return 0;
-    bool directory = store_directory(source->slot);
-    if (target.slot != NO_SLOT) {
-        if (directory != store_directory(target.slot))
-            return directory ? SOLIN_FILE_NOT_DIRECTORY : SOLIN_FILE_IS_DIRECTORY;
-        if (directory && store_has_children(target.slot))
-            return SOLIN_FILE_NOT_EMPTY;
-        if (directory && process_uses_directory(target.slot))
-            return SOLIN_FILE_BUSY;
-    }
-    if (directory) {
-        for (unsigned parent = target.parent; parent != ROOT_SLOT; parent = store_parent(parent))
-            if (parent == source->slot)
-                return SOLIN_FILE_INVALID;
-    }
-    return store_rename(source, &target) ? 0 : file_mutation_error();
+    return result < 0 ? result : rename_checked(source, &target, scratch, expected, size);
 }
 
 static bool package_field(const char *text, unsigned capacity, bool version)
@@ -542,13 +565,8 @@ long file_syscall(unsigned long call, uintptr_t a0, uintptr_t a1, uintptr_t a2, 
         return SOLIN_FILE_BUSY;
     if (call == SOLIN_SYS_FILE_WRITE)
         return file_write_call(&path, a1, a2, a3, false);
-    if (call == SOLIN_SYS_MKDIR || (call == SOLIN_SYS_TOUCH && path.slot == NO_SLOT)) {
-        if (path.slot != NO_SLOT)
-            return SOLIN_FILE_EXISTS;
-        if (store_full())
-            return SOLIN_FILE_FULL;
-        return store_put(&path, "", call == SOLIN_SYS_MKDIR, wall_seconds()) ? 0 : file_mutation_error();
-    }
+    if (call == SOLIN_SYS_MKDIR || (call == SOLIN_SYS_TOUCH && path.slot == NO_SLOT))
+        return file_create_entry(&path, call == SOLIN_SYS_MKDIR);
     if (path.slot == NO_SLOT)
         return SOLIN_FILE_MISSING;
     switch (call) {
