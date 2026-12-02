@@ -1,4 +1,5 @@
 #include "api.h"
+#include "service_runtime.h"
 
 int main(void)
 {
@@ -6,6 +7,12 @@ int main(void)
     long network = process_spawn("/bin/netup", 1, network_args, 0);
     if (network > 0)
         process_wait(network, 0, 0);
+
+    const char *service_args[] = {"svcd"};
+    const struct solin_spawn_options service = {-1, 1, 2, 0, 0};
+    long supervisor = process_spawn("/bin/svcd", 1, service_args, &service);
+    if (supervisor <= 0 || service_wait_ready(supervisor) < 0)
+        print("init: Service supervisor unavailable.\n");
 
     const char *args[] = {"sh"};
     const struct solin_spawn_options shell = {0, 1, 2, SOLIN_SPAWN_FOREGROUND, 0};

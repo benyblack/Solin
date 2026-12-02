@@ -51,6 +51,15 @@ bool store_package_protected(const struct path *path);
 unsigned store_package_directory(const char *name);
 long store_package_install(const struct solin_pkg_install *plans, const unsigned sources[],
                            unsigned count, uint32_t now, struct solin_pkg_info *blocked);
+long store_package_trial_install(const struct solin_pkg_install *plans, const unsigned sources[],
+                                 unsigned count, uint32_t now, struct solin_pkg_info *blocked,
+                                 const char *executable);
+long store_package_trial_finish(bool confirm);
+bool store_package_trial_pending(void);
+bool store_package_trial_hidden(unsigned slot);
+bool store_package_trial_recover(void);
+bool store_package_trial_blocks_program(unsigned slot);
+bool store_package_uses_executable(const char *name, bool (*running)(unsigned));
 long store_package_remove(const char *name, struct solin_pkg_info *blocked);
 long store_package_list(struct solin_pkg_info *records, unsigned capacity);
 

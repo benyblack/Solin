@@ -6,6 +6,7 @@
 #include "pkg-format.h"
 #include "pkg-index.h"
 #include "pkg-local.h"
+#include "pkg-trial.h"
 #include "stream.h"
 
 #define PKG_REPO_CONFIG "/etc/pkg.repo"
@@ -253,7 +254,8 @@ static int pkg_repo_resolve(struct pkg_repo_install *install, struct pkg_repo_re
 }
 
 static int pkg_install_from_index(const char *name, const char *url, unsigned prefix_size,
-                                  const char *index, unsigned long size, const char *stage)
+                                  const char *index, unsigned long size, const char *stage,
+                                  struct pkg_trial *trial)
 {
     struct pkg_repo_install install = {0};
     install.url = url;
@@ -275,7 +277,8 @@ static int pkg_install_from_index(const char *name, const char *url, unsigned pr
         return pkg_repo_error("pkg: Not enough memory to resolve repository packages.\n");
     int result = pkg_repo_resolve(&install, record);
     if (!result)
-        result = pkg_install_plan(install.plans, install.plan_count);
+        result = trial ? pkg_trial_activate(trial, install.plans, install.plan_count) :
+                         pkg_install_plan(install.plans, install.plan_count);
     for (unsigned i = 0; i < install.plan_count; ++i) {
         char path[PKG_REPO_STAGE_SIZE];
         pkg_repo_package_path(path, stage, i);
@@ -298,20 +301,22 @@ static int pkg_install_from_repo(const char *name, const char *url, unsigned pre
     pkg_repo_hash(index, size, digest);
     if (strcmp(digest, pin))
         return pkg_repo_error("pkg: Repository index SHA-256 mismatch.\n");
-    return pkg_install_from_index(name, url, prefix_size, index, size, stage);
+    return pkg_install_from_index(name, url, prefix_size, index, size, stage, NULL);
 }
 
-static int pkg_install_named(const char *name)
+static int pkg_install_named(const char *name, struct pkg_trial *trial)
 {
     if (!pkg_name_valid(name))
         return pkg_repo_error("pkg: Invalid package name.\n");
     char config[PKG_REPO_CONFIG_LIMIT + 1];
-    const char *pin;
+    const char *pin = NULL;
     char *component, *index;
     unsigned long size;
     int signed_repo = pkg_signed_index(config, &component, &index, &size);
     if (signed_repo < 0)
         return 1;
+    if (trial && !signed_repo)
+        return pkg_repo_error("pkg: Service trials require a trusted signed repository.\n");
     if (!signed_repo) {
         component = pkg_read_repo_config(config, &pin);
         if (!component)
@@ -321,10 +326,10 @@ static int pkg_install_named(const char *name)
     char stage[] = PKG_REPO_STAGE;
     if (!pkg_repo_reserve(stage))
         return 1;
-    int result = signed_repo ? pkg_install_from_index(name, config, component - config, index, size, stage) :
+    int result = signed_repo ? pkg_install_from_index(name, config, component - config, index, size, stage, trial) :
                                pkg_install_from_repo(name, config, component - config, pin, stage);
     pkg_repo_release(stage);
-    return result;
+    return !result && trial ? pkg_trial_check(trial) : result;
 }
 
 static int pkg_repo_digest(const char *path)

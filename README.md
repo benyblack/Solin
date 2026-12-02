@@ -121,6 +121,36 @@ The example program exits with status 7. The HTTP server serves regular files un
 
 In C, create a stream descriptor with `socket(SOLIN_AF_INET, SOLIN_SOCK_STREAM, SOLIN_IPPROTO_TCP)`. A server uses `bind`, `listen`, then `accept` to obtain a separate descriptor for each connection. A client uses `connect`. Both sides loop over `fd_read` and `fd_write` to handle partial transfers. After an orderly peer close, a reader drains buffered data and then receives zero. TCP checksums each segment, retransmits unacknowledged bytes, and honors the receiver's advertised window. This implementation keeps one data segment in flight per connection. A connection attempt or an unacknowledged transmission times out after 12 seconds without progress. An idle reader blocks until data, EOF, or a connection error arrives.
 
+### Start a packaged web service at boot
+
+In this example peer B is the server at `10.0.0.2`, and peer A is the client at `10.0.0.1`. Save those addresses on their respective disks as described above. On the server, build the sample package and select it for boot.
+
+```text
+solin# pkg build /user/greet-web.manifest /greet-web.spkg
+solin# pkg install /greet-web.spkg
+solin# svc enable greet-web
+solin# poweroff
+```
+
+Start the server again with `make peer-b`. Leave its console untouched. On peer A, fetch the file.
+
+```text
+solin# fetch http://10.0.0.2:8080/message.txt /received
+solin# cat /received
+Hello from Solin
+```
+
+The package supplies the server executable, the 16-byte message, and `/share/services/greet-web.svc`. The definition launches the executable directly with whitespace-separated arguments.
+
+```text
+exec /bin/greet-httpd 8080 /share/greet-web
+restart on-failure
+```
+
+Installing a service leaves its boot selection up to the operator. `svc enable NAME` creates a persistent marker under `/etc/services`. `svc disable NAME` removes it. To change the running service immediately, use `svc start NAME`, `svc stop NAME`, or `svc restart NAME`. Stop also cleans up processes the service launched. Use `svc list` to see installed definitions, `svc status NAME` for the state and PID, and `svc log NAME` for the last 4 KiB of output, errors, and supervisor events from this boot.
+
+With `restart on-failure`, the supervisor retries after 0.5, 1, and 2 seconds. A fourth consecutive failure leaves the service in the failed state until an explicit start or restart. A run lasting at least ten seconds resets the failure count. The default policy is `restart never`.
+
 ## Shell tools
 
 Type `help` at the `solin#` prompt for shell commands. For an external command such as `cat`, the shell searches `/bin` and passes the command name and arguments to the program. A path containing `/` runs directly. Use `run PATH [ARGS]` for lookup in the current directory and to display a nonzero exit status.
@@ -144,6 +174,7 @@ Type `help` at the `solin#` prompt for shell commands. For an external command s
 | `reboot` | Restarts the VM with the same disk. |
 | `cc --user INPUT.c -o PROGRAM` | Compiles a C program and links Solin's startup code, syscall wrappers, and memory routines. |
 | `pkg` | Builds and inspects packages, installs a local archive or resolves exact dependencies from a repository, refreshes signed indexes, and lists or removes installed packages. |
+| `svc` | Lists services, selects them for boot, starts, stops or restarts them, and shows their state and recent output. |
 | `build-userland` | Builds the shell and utilities into `/ubuild/bin` and reuses up-to-date objects and programs. |
 | `release-install KERNEL.elf BIN-DIRECTORY` | Stages a kernel and the required user programs for a matched trial boot. |
 | `as INPUT.S -o OUTPUT.o` | Assembles a source file into an AArch64 ELF relocatable object. |
@@ -214,7 +245,7 @@ Each process has 16 descriptor slots. Standard input, output, and error use slot
 
 Append `&` to an external command to launch a background job. For example, `spin &` starts a CPU-bound loop and prints its PID. Run `ps`, then `kill PID` using the number it reports. A foreground `spin` can be interrupted with Ctrl-C.
 
-The 100 Hz scheduler shares one CPU among ten user processes. Init and the interactive shell occupy two slots, leaving eight available for jobs and pipeline stages. Each process has private registers, memory, and a zero-initialized bump-allocated heap that is reclaimed on exit. Only the foreground process group can read the serial console. Ctrl-C interrupts the foreground pipeline. Background output shares that console with the shell.
+The 100 Hz scheduler shares one CPU among eleven user processes. Init, the service supervisor and the interactive shell normally occupy three slots, leaving eight available for jobs and pipeline stages. Each process has private registers, memory, and a zero-initialized bump-allocated heap that is reclaimed on exit. Only the foreground process group can read the serial console. Ctrl-C interrupts the foreground pipeline. Background output shares that console with the shell.
 
 ## Edit, compile, and run inside Solin
 
@@ -380,6 +411,19 @@ greet 3.0
 
 For each new publication, sign the updated rows using a higher generation. Clients keep the publisher key and use `pkg update` to refresh their index, followed by `pkg install NAME` to install a package from it. The signature covers the format header, generation and full index. Solin saves the accepted signed index and generation together. With that state on disk, an older signed index, different contents at the same generation, or a signature from a different key is rejected even after a cold boot.
 
+### Try a signed service update
+
+With a working `greet-web` service running, publish the next version and its exact dependencies in a higher signed index generation. Configure the client with `pkg trust` as above. If the candidate should return the 15 bytes `Healthy release`, run these commands on the service VM.
+
+```text
+solin# pkg update
+solin# pkg trial greet-web greet-web http://10.0.0.2:8080/message.txt 'Healthy release'
+```
+
+The arguments are the service name, the package that owns its executable, the local HTTP URL, and the exact expected body. Solin downloads and checks the signed index’s package digests before stopping the old service. It activates the candidate and its exact dependencies together, while retaining the previous files and package records on disk. A successful trial requires HTTP 200, the expected content length and bytes, and a listening socket owned by the supervised service or a descendant. The service PID must stay the same throughout the successful check.
+
+Solin allows one active trial. Each of up to three HTTP probes has a three-second deadline. A failed check restores the previous packages and restarts the previous service. If the updater exits during the check, the supervisor performs recovery. After a power loss, the kernel recovers the pending trial before init starts enabled services. Unrelated files written during the trial survive rollback.
+
 ## Build a program from several C files
 
 A fresh disk contains the source for `cat` and its stream library under `/src`. The two compile commands produce separate AArch64 ELF relocatable objects. The linker resolves the reference to `write_all` in the stream library and writes the executable. Try it under a new name first.
@@ -486,13 +530,13 @@ Updates write changed blocks before publishing a checksummed checkpoint. Two alt
 
 `make run` and `make install` use the Docker volume `solin-data`. Files survive reboot, shutdown, and image rebuilds. To use a separate disk, pass the same `SOLIN_VOLUME=solin-second` to both targets.
 
-The launcher converts earlier disk formats offline, including the previous 64-entry filesystem. It migrates into a temporary image and replaces the original after conversion and installation succeed. Upgrades refresh recognized stock tools and sources, preserve user replacements and deletions, and add the SDK and userland sources. On milestone-12, milestone-15, milestone-18, milestone-21, milestone-24, and milestone-27 disks with a sole, unmodified factory kernel, the launcher stages the new kernel for a trial boot. If your disk already has a custom kernel or a previous kernel slot, boot your updated kernel with `build-kernel`, `kernel-install /kbuild/solin.elf`, and `reboot` before using `release-install`.
+The launcher converts earlier disk formats offline, including the previous 64-entry filesystem. It migrates into a temporary image and replaces the original after conversion and installation succeed. Upgrades refresh recognized stock tools and sources, preserve user replacements and deletions, and add the SDK and userland sources. On milestone-12, milestone-15, milestone-18, milestone-21, milestone-24, milestone-27, and milestone-30 disks with a sole, unmodified factory kernel, the launcher stages the new kernel for a trial boot. If your disk already has a custom kernel or a previous kernel slot, boot your updated kernel with `build-kernel`, `kernel-install /kbuild/solin.elf`, and `reboot` before using `release-install`.
 
 ## How it boots
 
 QEMU loads a small bootstrap ELF, `/boot.elf`. The loader mounts the Solin filesystem, reads the selected kernel file from `/boot`, verifies its checksum and ELF load ranges, and transfers control to its entry point. Installation writes the inactive slot before publishing a pending trial. The trial becomes the confirmed kernel when init’s foreground shell reaches its first terminal read. If a candidate hangs first, QEMU’s watchdog resets the VM after about ten seconds. An interrupted or failed trial returns to the previous confirmed kernel on the next boot. User files stay on the same filesystem.
 
-After the loader hands over, the assembly entry point in `kernel/start.S` sets up the stack, clears static storage, and calls the C kernel. The kernel initializes the PL011 serial port, installs exception vectors and identity-mapped page tables, mounts storage, and loads `/bin/init` as PID 1 in ARM64 user mode. Init runs `/bin/netup`, starts `/bin/sh`, reaps exited children, and restarts the shell when it exits. Replace the shell executable on disk and init loads the replacement the next time it starts a shell. This version targets QEMU's fixed hardware layout and uses its own system call interface.
+After the loader hands over, the assembly entry point in `kernel/start.S` sets up the stack, clears static storage, and calls the C kernel. The kernel initializes the PL011 serial port, installs exception vectors and identity-mapped page tables, mounts storage, and loads `/bin/init` as PID 1 in ARM64 user mode. Init runs `/bin/netup`, starts `/bin/svcd` to launch enabled services, opens the interactive shell `/bin/sh`, reaps exited children, and restarts the shell when it exits. Replace the shell executable on disk and init loads the replacement the next time it starts a shell. This version targets QEMU's fixed hardware layout and uses its own system call interface.
 
 Docker uses Debian for the host bootstrap toolchain and QEMU. The running Solin kernel, loader, shell, and guest build tools use Solin’s own freestanding runtime routines.
 
@@ -523,6 +567,9 @@ python3 tests/package_files.py
 python3 tests/package_dependencies.py
 python3 tests/signed_repo.py
 python3 tests/package_publisher.py
+python3 tests/services.py
+python3 tests/service_supervision.py
+python3 tests/service_trials.py
 ```
 
 The two signing tests use OpenSSL 3 as an independent implementation. If the default `openssl` is LibreSSL, set `OPENSSL` to the OpenSSL 3 executable before running them.
@@ -533,7 +580,7 @@ The native toolchain tests compare two compiler generations, inspect the ELF obj
 
 The kernel build test edits the banner in Solin, compiles all units, boots a second VM with the resulting ELF, then stages a kernel that hangs before init. It verifies automatic rollback and reads a saved file afterward. With `--regressions`, it runs the earlier suites on fresh disks seeded with the guest-built kernel.
 
-The SDK and userland tests run the guest-built `ls`, check same-second edits and header dependencies, and exercise staged pipelines. The system release test cold-boots a guest-built kernel and shell, then tries a shell that exits before showing a prompt. It also interrupts the filesystem checkpoint that switches `/bin`, then checks the recovered commands and user files. To exercise a milestone-12, milestone-15, milestone-18, milestone-21, milestone-24, or milestone-27 disk upgrade, pass a Docker image built from that release to `python3 tests/system_upgrade.py IMAGE`.
+The SDK and userland tests run the guest-built `ls`, check same-second edits and header dependencies, and exercise staged pipelines. The system release test cold-boots a guest-built kernel and shell, then tries a shell that exits before showing a prompt. It also interrupts the filesystem checkpoint that switches `/bin`, then checks the recovered commands and user files. To exercise a milestone-12, milestone-15, milestone-18, milestone-21, milestone-24, milestone-27, or milestone-30 disk upgrade, pass a Docker image built from that release to `python3 tests/system_upgrade.py IMAGE`.
 
 The networking test connects two disposable VMs, sends Ethernet frames in both directions, rebuilds and boots both kernels inside Solin, and compiles the UDP tools in the guests. It checks full-size binary, odd-length, and empty datagrams, then verifies the packets and checksums from a capture of the private link.
 

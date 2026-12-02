@@ -45,6 +45,10 @@ struct user_context {
 _Static_assert(sizeof(struct user_context) == 288 && offsetof(struct user_context, tpidr) == 272,
                "assembly context layout");
 
+enum service_request_state {
+    SERVICE_REQUEST_NONE, SERVICE_REQUEST_QUEUED, SERVICE_REQUEST_IN_FLIGHT, SERVICE_REQUEST_REPLIED
+};
+
 struct process {
     struct user_context context;
     struct fd_table descriptors;
@@ -53,9 +57,12 @@ struct process {
     uint64_t pid, parent, group, group_owner;
     size_t heap_used, heap_mapped, legacy_written;
     struct ipv4_ping_state ping;
-    uint64_t socket_deadline;
-    unsigned cwd;
+    uint64_t socket_deadline, alarm_deadline;
+    uint64_t service_root, service_deadline;
+    unsigned cwd, executable;
     bool blocked, exited, terminal_raw, boot_shell;
+    bool service_daemon;
+    enum service_request_state service_request;
     int status;
     char name[NAME_SIZE];
 };
@@ -66,6 +73,9 @@ static struct process processes[SOLIN_PROCESS_MAX];
 static struct process *current;
 static unsigned scheduler_next;
 static uint64_t next_pid = 1, foreground_group, foreground_owner;
+static uint64_t service_manager;
+static bool service_manager_ready;
+static unsigned service_process_limit;
 
 static uint8_t image[PROGRAM_MAX];
 
@@ -230,6 +240,8 @@ static long select_foreground(uint64_t group)
     return 0;
 }
 
+static void stop_service_tree(uint64_t root);
+
 static void finish(struct process *process, int status)
 {
     if (process->pid == 1 || process->boot_shell)
@@ -237,16 +249,27 @@ static void finish(struct process *process, int status)
     process->status = status;
     process->exited = true;
     process->blocked = false;
+    process->service_request = SERVICE_REQUEST_NONE;
     ipv4_ping_cancel(&process->ping);
     fd_close_all(&process->descriptors);
+
+    if (process->pid == service_manager) {
+        service_manager = 0;
+        service_manager_ready = false;
+        stop_service_tree(0);
+        store_package_trial_recover();
+    }
 
     struct process *init = find_process(1);
     bool init_alive = init && !init->exited;
     for (unsigned i = 0; i < SOLIN_PROCESS_MAX; ++i) {
         struct process *child = &processes[i];
         if (child->pid && child->parent == process->pid) {
-            child->parent = init_alive ? 1 : 0;
-            if (!init_alive && child->exited)
+            if (child->service_root && service_manager)
+                child->parent = service_manager;
+            else
+                child->parent = init_alive ? 1 : 0;
+            if (!child->parent && child->exited)
                 child->pid = 0;
         }
     }
@@ -260,6 +283,20 @@ static void finish(struct process *process, int status)
     }
     if (!process->parent || !find_process(process->parent))
         process->pid = 0;
+}
+
+static void stop_service_tree(uint64_t root)
+{
+    for (unsigned i = 0; i < SOLIN_PROCESS_MAX; ++i) {
+        struct process *p = &processes[i];
+        if (p->pid && p->service_root && (!root || p->service_root == root) && !p->exited)
+            finish(p, SOLIN_PROCESS_INTERRUPTED);
+    }
+    for (unsigned i = 0; i < SOLIN_PROCESS_MAX; ++i) {
+        struct process *p = &processes[i];
+        if (p->pid && p->service_root && (!root || p->service_root == root))
+            p->pid = 0;
+    }
 }
 
 static void service_console(void)
@@ -285,13 +322,14 @@ static void service_console(void)
 static long process_kill(uint64_t pid)
 {
     struct process *p = find_process(pid);
-    if (pid <= 1 || !p || p->exited)
+    if (pid <= 1 || pid == service_manager || !p || p->exited)
         return -1;
     finish(p, SOLIN_PROCESS_INTERRUPTED);
     return 0;
 }
 
 enum { PROCESS_WAIT_BLOCKED = -1001 };
+enum { SERVICE_TIMEOUT_MS = 10000 };
 
 static struct process *wait_child(const struct process *parent, uint64_t pid, bool *has_child)
 {
@@ -322,6 +360,181 @@ static long process_wait(uint64_t pid, uintptr_t address, unsigned long flags)
     uint64_t reaped = p->pid;
     p->pid = 0;
     return reaped;
+}
+
+bool process_pid_alive(uint64_t pid)
+{
+    const struct process *p = find_process(pid);
+    return p && !p->exited;
+}
+
+/* A local TCP port has exactly one listener. A health probe may wait for
+   startup, but another service already owning the port is a definitive miss. */
+static long service_listener(unsigned long pid, unsigned long port, bool wait)
+{
+    const struct process *root = find_process(pid);
+    if (!pid || !port || port > UINT16_MAX || !root || root->exited || root->service_root != pid)
+        return 0;
+    for (unsigned i = 0; i < SOLIN_PROCESS_MAX; ++i) {
+        const struct process *p = &processes[i];
+        if (p->pid && !p->exited && fd_listens_on(&p->descriptors, port))
+            return p->service_root == pid;
+    }
+    return wait ? SOLIN_FD_BLOCKED : 0;
+}
+
+bool process_is_service_manager(void)
+{
+    return current && current->pid && current->pid == service_manager;
+}
+
+static struct process *service_next_client(void)
+{
+    struct process *first = NULL;
+    uint64_t now = uptime_millis();
+    for (unsigned i = 0; i < SOLIN_PROCESS_MAX; ++i) {
+        struct process *p = &processes[i];
+        if (p->service_request == SERVICE_REQUEST_QUEUED && p->service_deadline > now &&
+            (!first || p->service_deadline < first->service_deadline))
+            first = p;
+    }
+    return first;
+}
+
+static long service_call(uintptr_t request, uintptr_t result)
+{
+    if (current->service_request == SERVICE_REQUEST_REPLIED) {
+        current->service_request = SERVICE_REQUEST_NONE;
+        return 0;
+    }
+    if (!service_manager_ready || process_is_service_manager()) {
+        current->service_request = SERVICE_REQUEST_NONE;
+        return SOLIN_SERVICE_OFFLINE;
+    }
+    uint64_t now = uptime_millis();
+    if (current->service_request == SERVICE_REQUEST_NONE) {
+        if (!user_range(request, sizeof(struct solin_service_request), false) ||
+            !user_range(result, sizeof(struct solin_service_result), true))
+            return SOLIN_FILE_INVALID;
+        current->service_deadline = now + SERVICE_TIMEOUT_MS;
+        current->service_request = SERVICE_REQUEST_QUEUED;
+    } else if (now >= current->service_deadline) {
+        current->service_request = SERVICE_REQUEST_NONE;
+        return SOLIN_SERVICE_TIMEOUT;
+    }
+    return PROCESS_WAIT_BLOCKED;
+}
+
+static bool service_ready_changed(uint64_t pid)
+{
+    const struct process *manager = find_process(pid);
+    return !manager || manager->exited || !manager->service_daemon ||
+           (service_manager == pid && service_manager_ready);
+}
+
+static long service_wait_ready(uint64_t pid)
+{
+    if (current->pid != 1)
+        return SOLIN_FILE_INVALID;
+    uint64_t now = uptime_millis();
+    if (!current->service_deadline)
+        current->service_deadline = now + SERVICE_TIMEOUT_MS;
+    if (!service_ready_changed(pid) && now < current->service_deadline)
+        return PROCESS_WAIT_BLOCKED;
+    current->service_deadline = 0;
+    if (service_manager_ready && service_manager == pid)
+        return 0;
+    return service_ready_changed(pid) ? SOLIN_SERVICE_OFFLINE : SOLIN_SERVICE_TIMEOUT;
+}
+
+static bool service_event(const struct process *manager, uint64_t deadline, uint64_t owner)
+{
+    bool has_child;
+    return (deadline && uptime_millis() >= deadline) || (owner && !process_pid_alive(owner)) ||
+           wait_child(manager, 0, &has_child);
+}
+
+static long service_receive(uintptr_t address, uint64_t deadline, uint64_t owner)
+{
+    if (!user_range(address, sizeof(struct solin_service_request), true))
+        return SOLIN_FILE_INVALID;
+    if (service_event(current, deadline, owner))
+        return 0;
+    struct process *client = service_next_client();
+    if (!client)
+        return PROCESS_WAIT_BLOCKED;
+    /* A blocked client cannot change its validated request or release its buffers. */
+    memcpy((void *)address, backing_address(client, client->context.x[0]),
+           sizeof(struct solin_service_request));
+    client->service_request = SERVICE_REQUEST_IN_FLIGHT;
+    return client->pid;
+}
+
+static long service_reply(uint64_t pid, uintptr_t address)
+{
+    struct process *client = find_process(pid);
+    if (!client || client->service_request != SERVICE_REQUEST_IN_FLIGHT ||
+        !user_range(address, sizeof(struct solin_service_result), false))
+        return SOLIN_FILE_INVALID;
+    const struct solin_service_result *result = (const void *)address;
+    if (result->length > sizeof(result->text))
+        return SOLIN_FILE_INVALID;
+    memcpy(backing_address(client, client->context.x[1]), result, sizeof(*result));
+    client->service_request = SERVICE_REQUEST_REPLIED;
+    return 0;
+}
+
+static long service_control(unsigned long call, uintptr_t a0, uintptr_t a1, uintptr_t a2)
+{
+    if (call == SOLIN_SERVICE_WAIT_READY)
+        return service_wait_ready(a0);
+    if (call == SOLIN_SERVICE_REGISTER) {
+        if (service_manager || !current->service_daemon || current->parent != 1)
+            return SOLIN_FILE_INVALID;
+        for (unsigned i = 0; i < SOLIN_SERVICE_MAX; ++i)
+            fd_service_log_clear(i);
+        /* Reserve the boot processes, the upcoming shell, and one control client.
+           The client can use the otherwise free slot while replacing a service. */
+        unsigned reserved = 2;
+        for (unsigned i = 0; i < SOLIN_PROCESS_MAX; ++i)
+            if (processes[i].pid)
+                ++reserved;
+        service_process_limit = reserved < SOLIN_PROCESS_MAX ? SOLIN_PROCESS_MAX - reserved : 0;
+        service_manager = current->pid;
+        return 0;
+    }
+    if (!process_is_service_manager())
+        return SOLIN_SERVICE_OFFLINE;
+    switch (call) {
+    case SOLIN_SERVICE_READY:
+        service_manager_ready = true;
+        return 0;
+    case SOLIN_SERVICE_RECEIVE:
+        return service_receive(a0, a1, a2);
+    case SOLIN_SERVICE_REPLY:
+        return service_reply(a0, a1);
+    case SOLIN_SERVICE_STOP_TREE:
+        if (!a0)
+            return SOLIN_FILE_INVALID;
+        stop_service_tree(a0);
+        return 0;
+    case SOLIN_SERVICE_LOG_OPEN:
+        return a0 < SOLIN_SERVICE_MAX ? fd_service_log_open(&current->descriptors, a0) :
+                                       SOLIN_FILE_INVALID;
+    case SOLIN_SERVICE_LOG_READ:
+        if (a0 >= SOLIN_SERVICE_MAX || !user_range(a1, SOLIN_SERVICE_LOG_MAX, true))
+            return SOLIN_FILE_INVALID;
+        return fd_service_log_read(a0, (char *)a1);
+    case SOLIN_SERVICE_LOG_CLEAR:
+        if (a0 >= SOLIN_SERVICE_MAX)
+            return SOLIN_FILE_INVALID;
+        fd_service_log_clear(a0);
+        return 0;
+    case SOLIN_SERVICE_OWNER_ALIVE:
+        return process_pid_alive(a0);
+    default:
+        return SOLIN_FILE_INVALID;
+    }
 }
 
 static unsigned process_state(const struct process *p)
@@ -385,6 +598,21 @@ bool process_uses_directory(unsigned slot)
     return false;
 }
 
+bool process_uses_executable(unsigned slot)
+{
+    for (unsigned i = 0; i < SOLIN_PROCESS_MAX; ++i) {
+        const struct process *p = &processes[i];
+        if (p->pid && !p->exited && p->executable == slot)
+            return true;
+    }
+    return false;
+}
+
+uint64_t process_current_pid(void)
+{
+    return current->pid;
+}
+
 static long process_chdir(uintptr_t address)
 {
     struct path path;
@@ -395,6 +623,8 @@ static long process_chdir(uintptr_t address)
         return SOLIN_FILE_MISSING;
     if (!store_directory(path.slot))
         return SOLIN_FILE_NOT_DIRECTORY;
+    if (store_package_trial_hidden(path.slot))
+        return SOLIN_FILE_BUSY;
     current->cwd = path.slot;
     return 0;
 }
@@ -472,6 +702,8 @@ static long spawn_program(unsigned slot, unsigned argc, const char *const argv[]
 {
     if (slot == NO_SLOT)
         return SOLIN_FILE_MISSING;
+    if (store_package_trial_blocks_program(slot))
+        return SOLIN_FILE_BUSY;
     if (store_directory(slot))
         return SOLIN_FILE_IS_DIRECTORY;
     unsigned size = store_program_size(slot);
@@ -479,13 +711,17 @@ static long spawn_program(unsigned slot, unsigned argc, const char *const argv[]
         return SOLIN_PROCESS_NOT_EXECUTABLE;
 
     struct process *process = NULL;
+    unsigned service_processes = 0;
     for (unsigned i = 0; i < SOLIN_PROCESS_MAX; ++i) {
-        if (!processes[i].pid) {
-            process = &processes[i];
-            break;
-        }
+        struct process *candidate = &processes[i];
+        if (candidate->pid && candidate->service_root)
+            ++service_processes;
+        if (!candidate->pid && !process)
+            process = candidate;
     }
-    if (!process)
+    bool supervised = (options->flags & SOLIN_SPAWN_SUPERVISED) ||
+                      (current && current->service_root);
+    if (!process || (supervised && service_processes >= service_process_limit))
         return SOLIN_PROCESS_FULL;
 
     if (!store_read_program(slot, image))
@@ -516,6 +752,10 @@ static long spawn_program(unsigned slot, unsigned argc, const char *const argv[]
     arch_sync_instructions();
     process->heap_used = 0;
     process->socket_deadline = 0;
+    process->service_deadline = 0;
+    process->service_request = SERVICE_REQUEST_NONE;
+    process->service_daemon = false;
+    process->alarm_deadline = 0;
     process->ping = (struct ipv4_ping_state){0};
     process->heap_mapped = 0;
     process->legacy_written = 0;
@@ -524,8 +764,12 @@ static long spawn_program(unsigned slot, unsigned argc, const char *const argv[]
     process->terminal_raw = false;
     process->boot_shell = false;
     process->cwd = current ? current->cwd : ROOT_SLOT;
+    process->executable = slot;
     process->parent = current ? current->pid : 0;
     process->pid = next_pid++;
+    process->service_root = current ? current->service_root : 0;
+    if (options->flags & SOLIN_SPAWN_SUPERVISED)
+        process->service_root = process->pid;
     process->group = options->group ? options->group : process->pid;
     process->group_owner = process->parent;
     if (options->flags & SOLIN_SPAWN_SAME_GROUP)
@@ -550,7 +794,10 @@ static long process_spawn(uintptr_t name, unsigned long argc, uintptr_t addresse
             return SOLIN_PROCESS_ARGUMENTS;
         memcpy(&options, (const void *)settings, sizeof(options));
     }
-    if (options.flags & ~(SOLIN_SPAWN_FOREGROUND | SOLIN_SPAWN_SAME_GROUP))
+    if (options.flags & ~(SOLIN_SPAWN_FOREGROUND | SOLIN_SPAWN_SAME_GROUP | SOLIN_SPAWN_SUPERVISED))
+        return SOLIN_PROCESS_GROUP;
+    if ((options.flags & SOLIN_SPAWN_SUPERVISED) &&
+        (!process_is_service_manager() || options.flags != SOLIN_SPAWN_SUPERVISED || options.group))
         return SOLIN_PROCESS_GROUP;
     if (options.flags & SOLIN_SPAWN_SAME_GROUP) {
         if (options.group || (options.flags & SOLIN_SPAWN_FOREGROUND))
@@ -583,6 +830,11 @@ static long process_spawn(uintptr_t name, unsigned long argc, uintptr_t addresse
     }
 
     result = spawn_program(path.slot, argc, argv, &options);
+    if (result > 0 && current->pid == 1) {
+        struct path manager;
+        if (!store_lookup("/bin/svcd", false, &manager) && manager.slot == path.slot)
+            find_process(result)->service_daemon = true;
+    }
     if (result > 0 && (options.flags & SOLIN_SPAWN_FOREGROUND)) {
         select_foreground(options.group ? options.group : (uint64_t)result);
         struct path shell;
@@ -699,6 +951,15 @@ static long dispatch(const struct user_context *frame)
     case SOLIN_SYS_FD_PIPE:
     case SOLIN_SYS_FD_ISATTY:
         return fd_syscall(&current->descriptors, call, a0, a1, a2, process_terminal_foreground());
+    case SOLIN_SYS_SERVICE_LISTENS:
+        return service_listener(a0, a1, a2 != 0);
+    case SOLIN_SYS_PROCESS_ALARM: {
+        if (a0 > UINT32_MAX)
+            return SOLIN_FILE_INVALID;
+        uint64_t ticks = (a0 / 1000) * timer_frequency() + ((a0 % 1000) * timer_frequency() + 999) / 1000;
+        current->alarm_deadline = a0 ? timer_ticks() + ticks : 0;
+        return 0;
+    }
     case SOLIN_SYS_ALLOC:
         return user_allocate(a0);
     case SOLIN_SYS_FILE_READ:
@@ -716,6 +977,8 @@ static long dispatch(const struct user_context *frame)
     case SOLIN_SYS_PKG_LIST:
     case SOLIN_SYS_PKG_INSTALL_BATCH:
     case SOLIN_SYS_PKG_REMOVE_CHECKED:
+    case SOLIN_SYS_PKG_TRIAL_INSTALL:
+    case SOLIN_SYS_PKG_TRIAL_FINISH:
         return file_syscall(call, a0, a1, a2, a3, image);
     case SOLIN_SYS_SPAWN:
         return process_spawn(a0, a1, a2, a3);
@@ -731,6 +994,12 @@ static long dispatch(const struct user_context *frame)
         return process_getcwd(a0, a1);
     case SOLIN_SYS_UPTIME:
         return uptime_seconds();
+    case SOLIN_SYS_UPTIME_MS:
+        return uptime_millis();
+    case SOLIN_SYS_SERVICE_CALL:
+        return service_call(a0, a1);
+    case SOLIN_SYS_SERVICE_CONTROL:
+        return service_control(a0, a1, a2, a3);
     case SOLIN_SYS_MEMORY: {
         struct solin_memory_info info;
         if (!user_range(a0, sizeof(info), true))
@@ -793,7 +1062,11 @@ bool user_trap(struct user_context *frame, bool irq)
 
     uint64_t syndrome = arch_exception_syndrome();
     if ((syndrome >> 26) != 0x15 || (syndrome & 0xffff) != 0) {
-        console_print("Program stopped on a user exception.\n");
+        static const char message[] = "Program stopped on a user exception.\n";
+        if (current->service_root)
+            fd_write(&current->descriptors, 2, message, sizeof(message) - 1);
+        else
+            console_print(message);
         finish(current, -1);
         return false;
     }
@@ -838,6 +1111,15 @@ static bool blocked_ready(struct process *p)
         bool has_child;
         return wait_child(p, p->context.x[0], &has_child) || !has_child;
     }
+    case SOLIN_SYS_SERVICE_LISTENS:
+        return service_listener(p->context.x[0], p->context.x[1], true) != SOLIN_FD_BLOCKED;
+    case SOLIN_SYS_SERVICE_CALL:
+        return !service_manager_ready || p->service_request == SERVICE_REQUEST_REPLIED ||
+               uptime_millis() >= p->service_deadline;
+    case SOLIN_SYS_SERVICE_CONTROL:
+        if (p->context.x[0] == SOLIN_SERVICE_WAIT_READY)
+            return service_ready_changed(p->context.x[1]) || uptime_millis() >= p->service_deadline;
+        return service_event(p, p->context.x[2], p->context.x[3]) || service_next_client();
     case SOLIN_SYS_WRITE:
         return fd_ready(&p->descriptors, 1, true, console_input);
     case SOLIN_SYS_CONSOLE_READ:
@@ -855,6 +1137,9 @@ static bool process_step(void)
     for (unsigned i = 0; i < SOLIN_PROCESS_MAX; ++i) {
         unsigned index = (scheduler_next + i) % SOLIN_PROCESS_MAX;
         struct process *process = &processes[index];
+        if (process->pid && !process->exited && process->alarm_deadline &&
+            timer_ticks() >= process->alarm_deadline)
+            finish(process, SOLIN_PROCESS_TIMED_OUT);
         if (!process->pid || process->exited || (process->blocked && !blocked_ready(process)))
             continue;
         current = process;
@@ -881,11 +1166,21 @@ static bool process_step(void)
     return false;
 }
 
-static bool timed_receive_pending(void)
+static bool timed_process_pending(void)
 {
-    for (unsigned i = 0; i < SOLIN_PROCESS_MAX; ++i)
-        if (processes[i].blocked && processes[i].context.x[8] == SOLIN_SYS_RECVFROM_TIMEOUT)
+    for (unsigned i = 0; i < SOLIN_PROCESS_MAX; ++i) {
+        const struct process *p = &processes[i];
+        if (p->pid && !p->exited && p->alarm_deadline)
             return true;
+        if (!p->blocked)
+            continue;
+        unsigned long call = p->context.x[8];
+        if (call == SOLIN_SYS_RECVFROM_TIMEOUT || call == SOLIN_SYS_SERVICE_CALL)
+            return true;
+        if (call == SOLIN_SYS_SERVICE_CONTROL &&
+            (p->context.x[0] == SOLIN_SERVICE_WAIT_READY || p->context.x[2]))
+            return true;
+    }
     return false;
 }
 
@@ -912,7 +1207,7 @@ void process_boot(void)
         if (!process_step()) {
             bool rx = console_buffer_ready();
             console_rx_irq(rx);
-            if (!rx || netdev_present() || timed_receive_pending())
+            if (!rx || netdev_present() || timed_process_pending())
                 timer_arm();
             console_wait();
             timer_stop();

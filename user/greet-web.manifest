@@ -1,0 +1,4 @@
+package greet-web 1.0
+exec /bin/greet-httpd /bin/httpd
+data /share/services/greet-web.svc /user/greet-web.svc
+data /share/greet-web/message.txt /user/greet-web.txt

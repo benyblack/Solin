@@ -19,11 +19,15 @@ long fd_read(struct fd_table *table, int fd, void *buffer, size_t count, bool co
 long fd_write(struct fd_table *table, int fd, const void *buffer, size_t count);
 long fd_close(struct fd_table *table, int fd);
 long fd_pipe(struct fd_table *table, int out[2]);
+long fd_service_log_open(struct fd_table *table, unsigned index);
+size_t fd_service_log_read(unsigned index, char *buffer);
+void fd_service_log_clear(unsigned index);
 bool fd_ready(struct fd_table *table, int fd, bool writing, bool console_input);
 long fd_syscall(struct fd_table *table, unsigned long call, uintptr_t a0, uintptr_t a1,
                 uintptr_t a2, bool console_input);
 long fd_socket_syscall(struct fd_table *table, unsigned long call, uintptr_t a0, uintptr_t a1,
                        uintptr_t a2, uintptr_t a3, uint64_t *send_deadline);
+bool fd_listens_on(const struct fd_table *table, unsigned port);
 bool fd_has_dhcp_client(const struct fd_table *table);
 bool fd_socket_ready(const struct fd_table *table, int fd, unsigned long call);
 

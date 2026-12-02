@@ -10,12 +10,19 @@
 #include <string.h>
 
 enum { DESCRIPTION_COUNT = SOLIN_PROCESS_MAX * SOLIN_FD_MAX, PIPE_COUNT = 16, PIPE_BYTES = 4096 };
-enum fd_kind { REGULAR, CONSOLE_IN, CONSOLE_OUT, PIPE_IN, PIPE_OUT, UDP_SOCKET, TCP_SOCKET };
+enum fd_kind {
+    REGULAR, CONSOLE_IN, CONSOLE_OUT, PIPE_IN, PIPE_OUT, UDP_SOCKET, TCP_SOCKET, SERVICE_LOG
+};
 
 struct pipe {
     bool reader, writer;
     unsigned head, length;
     char data[PIPE_BYTES];
+};
+
+struct service_log {
+    unsigned head, length;
+    char data[SOLIN_SERVICE_LOG_MAX];
 };
 
 /* Inherited descriptors retain the open description, sharing its offset or
@@ -28,11 +35,13 @@ struct fd_description {
         struct pipe *pipe;
         struct udp_socket *udp;
         struct tcp_socket *tcp;
+        struct service_log *log;
     };
 };
 
 static struct fd_description descriptions[DESCRIPTION_COUNT];
 static struct pipe pipes[PIPE_COUNT];
+static struct service_log service_logs[SOLIN_SERVICE_MAX];
 static struct fd_description console_in = {.kind = CONSOLE_IN};
 static struct fd_description console_out = {.kind = CONSOLE_OUT};
 
@@ -177,6 +186,56 @@ long fd_pipe(struct fd_table *table, int out[2])
     return SOLIN_FD_TABLE_FULL;
 }
 
+long fd_service_log_open(struct fd_table *table, unsigned index)
+{
+    int fd = find_fd(table, 0);
+    struct fd_description *description = find_description(0);
+    if (fd < 0 || !description)
+        return SOLIN_FD_TABLE_FULL;
+    *description = (struct fd_description){.kind = SERVICE_LOG, .refs = 1,
+        .log = &service_logs[index]};
+    table->entries[fd] = description;
+    return fd;
+}
+
+void fd_service_log_clear(unsigned index)
+{
+    service_logs[index].head = service_logs[index].length = 0;
+}
+
+size_t fd_service_log_read(unsigned index, char *buffer)
+{
+    const struct service_log *log = &service_logs[index];
+    unsigned first = SOLIN_SERVICE_LOG_MAX - log->head;
+    if (first > log->length)
+        first = log->length;
+    memcpy(buffer, log->data + log->head, first);
+    memcpy(buffer + first, log->data, log->length - first);
+    return log->length;
+}
+
+static void service_log_write(struct service_log *log, const char *buffer, size_t count)
+{
+    if (count >= SOLIN_SERVICE_LOG_MAX) {
+        memcpy(log->data, buffer + count - SOLIN_SERVICE_LOG_MAX, SOLIN_SERVICE_LOG_MAX);
+        log->head = 0;
+        log->length = SOLIN_SERVICE_LOG_MAX;
+        return;
+    }
+
+    unsigned tail = (log->head + log->length) % SOLIN_SERVICE_LOG_MAX;
+    unsigned first = SOLIN_SERVICE_LOG_MAX - tail;
+    if (first > count)
+        first = count;
+    memcpy(log->data + tail, buffer, first);
+    memcpy(log->data, buffer + first, count - first);
+    log->length += count;
+    if (log->length > SOLIN_SERVICE_LOG_MAX) {
+        log->head = (log->head + log->length - SOLIN_SERVICE_LOG_MAX) % SOLIN_SERVICE_LOG_MAX;
+        log->length = SOLIN_SERVICE_LOG_MAX;
+    }
+}
+
 static long pipe_read(struct pipe *pipe, void *buffer, size_t count)
 {
     if (!pipe->length)
@@ -216,7 +275,7 @@ long fd_read(struct fd_table *table, int fd, void *buffer, size_t count, bool co
 {
     struct fd_description *description = lookup(table, fd);
     if (!description || description->kind == CONSOLE_OUT || description->kind == PIPE_OUT ||
-        description->kind == UDP_SOCKET ||
+        description->kind == UDP_SOCKET || description->kind == SERVICE_LOG ||
         (description->kind == REGULAR && (description->file.flags & SOLIN_FD_WRONLY)))
         return SOLIN_FD_BAD_FD;
     if (!count)
@@ -258,6 +317,10 @@ long fd_write(struct fd_table *table, int fd, const void *buffer, size_t count)
         return pipe_write(description->pipe, buffer, count);
     if (description->kind == TCP_SOCKET)
         return tcp_write(description->tcp, buffer, count);
+    if (description->kind == SERVICE_LOG) {
+        service_log_write(description->log, buffer, count);
+        return count;
+    }
 
     unsigned slot = description->file.slot;
     unsigned offset = (description->file.flags & SOLIN_FD_APPEND) ?
@@ -458,6 +521,16 @@ long fd_socket_syscall(struct fd_table *table, unsigned long call, uintptr_t a0,
     default:
         return SOLIN_NET_INVALID;
     }
+}
+
+bool fd_listens_on(const struct fd_table *table, unsigned port)
+{
+    for (unsigned i = 0; i < SOLIN_FD_MAX; ++i) {
+        const struct fd_description *fd = table->entries[i];
+        if (fd && fd->kind == TCP_SOCKET && tcp_listens_on(fd->tcp, port))
+            return true;
+    }
+    return false;
 }
 
 bool fd_has_dhcp_client(const struct fd_table *table)

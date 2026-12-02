@@ -1,0 +1,2 @@
+exec /bin/greet-httpd 8080 /share/greet-web
+restart on-failure

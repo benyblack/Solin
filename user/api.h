@@ -7,6 +7,9 @@ long console_write(const char *text, unsigned long length);
 /* Foreground input returns available bytes, blocking until at least one arrives. */
 long console_read(char *buf, unsigned long cap);
 long process_list(void);
+/* Exit with status 124 at the deadline, including during blocked I/O. Zero cancels. */
+long process_alarm(unsigned milliseconds);
+long process_service_listens(unsigned long root_pid, unsigned port, unsigned wait_for_listener);
 void *user_alloc(unsigned long bytes);
 
 /* Spawn copies argv and the three selected standard descriptors into the child.
@@ -30,12 +33,15 @@ long file_rename_if(const char *from, const char *to, const void *expected, unsi
 long file_check(void);
 long file_touch(const char *path);
 long system_uptime(void);
+unsigned long system_uptime_ms(void);
 long system_memory(struct solin_memory_info *info);
 long system_poweroff(void);
 long system_reboot(void);
 long kernel_install(const char *path);
 long release_install(const char *kernel, const char *tools);
 long shell_ready(void);
+long solin_service_call(const struct solin_service_request *request, struct solin_service_result *result);
+long solin_service_control(unsigned action, unsigned long a0, unsigned long a1, unsigned long a2);
 /* Package mutations publish owned files and installed records in one checkpoint. */
 long package_install(const struct solin_pkg_info *info, const void *elf, unsigned long size);
 long package_remove(const struct solin_pkg_info *info);
@@ -43,6 +49,9 @@ long package_remove(const struct solin_pkg_info *info);
 long package_install_batch(const struct solin_pkg_install *plans, unsigned long count,
                            struct solin_pkg_info *blocked);
 long package_remove_checked(const struct solin_pkg_info *info, struct solin_pkg_info *blocked);
+long package_trial_install(const struct solin_pkg_install *plans, unsigned long count,
+                            struct solin_pkg_info *blocked, const char *executable);
+long package_trial_finish(unsigned confirm);
 /* Returns the number of records copied or a negative file error. */
 long package_list(struct solin_pkg_info *records, unsigned long capacity);
 

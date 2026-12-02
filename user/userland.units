@@ -1,38 +1,43 @@
 # Declare objects first with their source and all headers they read.
-as start /user/start.S /include/user_abi.h /include/process_abi.h /include/fd_abi.h /include/net_abi.h /include/netdev_abi.h /include/ipv4_abi.h
+as start /user/start.S /include/user_abi.h /include/service_abi.h /include/process_abi.h /include/fd_abi.h /include/net_abi.h /include/netdev_abi.h /include/ipv4_abi.h
 cc memory /kernel/memory.c /include/stddef.h /include/stdint.h
-cc init /user/init.c /user/api.h /include/user_abi.h /include/process_abi.h /include/fd_abi.h /include/net_abi.h /include/netdev_abi.h /include/ipv4_abi.h /include/stdint.h
-cc sh /user/sh.c /user/stream.h /user/api.h /include/user_abi.h /include/process_abi.h /include/fd_abi.h /include/stdbool.h /include/stdint.h /include/net_abi.h /include/netdev_abi.h /include/ipv4_abi.h
-cc core /user/core.c /user/stream.h /user/api.h /include/user_abi.h /include/process_abi.h /include/fd_abi.h /include/stdbool.h /include/stddef.h /include/net_abi.h /include/netdev_abi.h /include/ipv4_abi.h /include/stdint.h
+cc init /user/init.c /user/service_runtime.h /user/api.h /include/user_abi.h /include/service_abi.h /include/process_abi.h /include/fd_abi.h /include/net_abi.h /include/netdev_abi.h /include/ipv4_abi.h /include/stdint.h
+cc svc /user/svc.c /user/service.h /user/stream.h /include/package_paths.h /include/string.h /include/stddef.h /include/stdbool.h /user/service_runtime.h /user/api.h /include/user_abi.h /include/service_abi.h /include/process_abi.h /include/fd_abi.h /include/net_abi.h /include/netdev_abi.h /include/ipv4_abi.h /include/stdint.h
+cc svcd /user/svcd.c /user/service.h /user/stream.h /include/package_paths.h /include/string.h /include/stddef.h /include/stdbool.h /user/service_runtime.h /user/api.h /include/user_abi.h /include/service_abi.h /include/process_abi.h /include/fd_abi.h /include/net_abi.h /include/netdev_abi.h /include/ipv4_abi.h /include/stdint.h
+cc sh /user/sh.c /user/stream.h /user/api.h /include/user_abi.h /include/service_abi.h /include/process_abi.h /include/fd_abi.h /include/stdbool.h /include/stdint.h /include/net_abi.h /include/netdev_abi.h /include/ipv4_abi.h
+cc core /user/core.c /user/stream.h /user/api.h /include/user_abi.h /include/service_abi.h /include/process_abi.h /include/fd_abi.h /include/stdbool.h /include/stddef.h /include/net_abi.h /include/netdev_abi.h /include/ipv4_abi.h /include/stdint.h
 cc cat /user/guest/cat.c /user/guest/stream.h
 cc stream /user/guest/stream.c /user/guest/stream.h
-cc ls /user/ls.c /user/api.h /include/user_abi.h /include/process_abi.h /include/fd_abi.h /include/stdbool.h /include/net_abi.h /include/netdev_abi.h /include/ipv4_abi.h /include/stdint.h
-cc ed /user/ed.c /user/api.h /include/user_abi.h /include/process_abi.h /include/fd_abi.h /include/net_abi.h /include/netdev_abi.h /include/ipv4_abi.h /include/stdint.h
-cc grep /user/grep.c /user/stream.h /user/api.h /include/user_abi.h /include/process_abi.h /include/fd_abi.h /include/stdbool.h /include/net_abi.h /include/netdev_abi.h /include/ipv4_abi.h /include/stdint.h
-cc wc /user/wc.c /user/stream.h /user/api.h /include/user_abi.h /include/process_abi.h /include/fd_abi.h /include/stdbool.h /include/net_abi.h /include/netdev_abi.h /include/ipv4_abi.h /include/stdint.h
+cc ls /user/ls.c /user/api.h /include/user_abi.h /include/service_abi.h /include/process_abi.h /include/fd_abi.h /include/stdbool.h /include/net_abi.h /include/netdev_abi.h /include/ipv4_abi.h /include/stdint.h
+cc ed /user/ed.c /user/api.h /include/user_abi.h /include/service_abi.h /include/process_abi.h /include/fd_abi.h /include/net_abi.h /include/netdev_abi.h /include/ipv4_abi.h /include/stdint.h
+cc grep /user/grep.c /user/stream.h /user/api.h /include/user_abi.h /include/service_abi.h /include/process_abi.h /include/fd_abi.h /include/stdbool.h /include/net_abi.h /include/netdev_abi.h /include/ipv4_abi.h /include/stdint.h
+cc wc /user/wc.c /user/stream.h /user/api.h /include/user_abi.h /include/service_abi.h /include/process_abi.h /include/fd_abi.h /include/stdbool.h /include/net_abi.h /include/netdev_abi.h /include/ipv4_abi.h /include/stdint.h
 cc spin /user/spin.c
 cc hello /user/hello.c /include/stddef.h
 
-cc ether /user/ether.c /user/api.h /include/user_abi.h /include/process_abi.h /include/fd_abi.h /user/stream.h /include/stdbool.h /include/net_abi.h /include/netdev_abi.h /include/ipv4_abi.h /include/stdint.h
-cc netstat /user/netstat.c /user/api.h /include/user_abi.h /include/process_abi.h /include/fd_abi.h /user/stream.h /include/stdbool.h /include/net_abi.h /include/netdev_abi.h /include/ipv4_abi.h /include/stdint.h
-cc ifconfig /user/ifconfig.c /user/api.h /include/user_abi.h /include/process_abi.h /include/fd_abi.h /user/ipv4_text.h /user/stream.h /include/stdbool.h /include/net_abi.h /include/netdev_abi.h /include/ipv4_abi.h /include/stdint.h
-cc ping /user/ping.c /user/api.h /include/user_abi.h /include/process_abi.h /include/fd_abi.h /user/dns.h /user/ipv4_text.h /user/stream.h /include/stdbool.h /include/net_abi.h /include/netdev_abi.h /include/ipv4_abi.h /include/stdint.h
-cc udp-echo /user/udp-echo.c /user/api.h /include/user_abi.h /include/process_abi.h /include/fd_abi.h /user/udp-tools.h /user/socket-tools.h /include/stdbool.h /include/net_abi.h /include/netdev_abi.h /include/ipv4_abi.h /include/stdint.h
-cc udp-send /user/udp-send.c /user/api.h /include/user_abi.h /include/process_abi.h /include/fd_abi.h /user/udp-tools.h /user/socket-tools.h /user/ipv4_text.h /user/stream.h /include/stdbool.h /include/net_abi.h /include/netdev_abi.h /include/ipv4_abi.h /include/stdint.h
+cc ether /user/ether.c /user/api.h /include/user_abi.h /include/service_abi.h /include/process_abi.h /include/fd_abi.h /user/stream.h /include/stdbool.h /include/net_abi.h /include/netdev_abi.h /include/ipv4_abi.h /include/stdint.h
+cc netstat /user/netstat.c /user/api.h /include/user_abi.h /include/service_abi.h /include/process_abi.h /include/fd_abi.h /user/stream.h /include/stdbool.h /include/net_abi.h /include/netdev_abi.h /include/ipv4_abi.h /include/stdint.h
+cc ifconfig /user/ifconfig.c /user/api.h /include/user_abi.h /include/service_abi.h /include/process_abi.h /include/fd_abi.h /user/ipv4_text.h /user/stream.h /include/stdbool.h /include/net_abi.h /include/netdev_abi.h /include/ipv4_abi.h /include/stdint.h
+cc ping /user/ping.c /user/api.h /include/user_abi.h /include/service_abi.h /include/process_abi.h /include/fd_abi.h /user/dns.h /user/ipv4_text.h /user/stream.h /include/stdbool.h /include/net_abi.h /include/netdev_abi.h /include/ipv4_abi.h /include/stdint.h
+cc udp-echo /user/udp-echo.c /user/api.h /include/user_abi.h /include/service_abi.h /include/process_abi.h /include/fd_abi.h /user/udp-tools.h /user/socket-tools.h /include/stdbool.h /include/net_abi.h /include/netdev_abi.h /include/ipv4_abi.h /include/stdint.h
+cc udp-send /user/udp-send.c /user/api.h /include/user_abi.h /include/service_abi.h /include/process_abi.h /include/fd_abi.h /user/udp-tools.h /user/socket-tools.h /user/ipv4_text.h /user/stream.h /include/stdbool.h /include/net_abi.h /include/netdev_abi.h /include/ipv4_abi.h /include/stdint.h
 
-cc tcp-echo /user/tcp-echo.c /user/api.h /user/tcp-tools.h /user/socket-tools.h /user/stream.h /include/user_abi.h /include/process_abi.h /include/fd_abi.h /include/stdbool.h /include/net_abi.h /include/netdev_abi.h /include/ipv4_abi.h /include/stdint.h
-cc tcp-send /user/tcp-send.c /user/api.h /user/tcp-tools.h /user/socket-tools.h /user/stream.h /user/ipv4_text.h /include/user_abi.h /include/process_abi.h /include/fd_abi.h /include/stdbool.h /include/net_abi.h /include/netdev_abi.h /include/ipv4_abi.h /include/stdint.h
-cc httpd /user/httpd.c /user/api.h /user/http-tools.h /user/socket-tools.h /user/stream.h /include/user_abi.h /include/process_abi.h /include/fd_abi.h /include/stdbool.h /include/net_abi.h /include/netdev_abi.h /include/ipv4_abi.h /include/stdint.h
-cc fetch /user/fetch.c /user/api.h /user/http-tools.h /user/socket-tools.h /user/stream.h /user/dns.h /user/ipv4_text.h /include/user_abi.h /include/process_abi.h /include/fd_abi.h /include/stdbool.h /include/net_abi.h /include/netdev_abi.h /include/ipv4_abi.h /include/stdint.h
+cc tcp-echo /user/tcp-echo.c /user/api.h /user/tcp-tools.h /user/socket-tools.h /user/stream.h /include/user_abi.h /include/service_abi.h /include/process_abi.h /include/fd_abi.h /include/stdbool.h /include/net_abi.h /include/netdev_abi.h /include/ipv4_abi.h /include/stdint.h
+cc tcp-send /user/tcp-send.c /user/api.h /user/tcp-tools.h /user/socket-tools.h /user/stream.h /user/ipv4_text.h /include/user_abi.h /include/service_abi.h /include/process_abi.h /include/fd_abi.h /include/stdbool.h /include/net_abi.h /include/netdev_abi.h /include/ipv4_abi.h /include/stdint.h
+cc httpd /user/httpd.c /user/api.h /user/http-tools.h /user/socket-tools.h /user/stream.h /include/user_abi.h /include/service_abi.h /include/process_abi.h /include/fd_abi.h /include/stdbool.h /include/net_abi.h /include/netdev_abi.h /include/ipv4_abi.h /include/stdint.h
+cc fetch /user/fetch.c /user/http-client.h /user/api.h /user/http-tools.h /user/socket-tools.h /user/stream.h /user/dns.h /user/ipv4_text.h /include/user_abi.h /include/service_abi.h /include/process_abi.h /include/fd_abi.h /include/stdbool.h /include/net_abi.h /include/netdev_abi.h /include/ipv4_abi.h /include/stdint.h
+cc health /user/health.c /user/http-client.h /user/api.h /user/http-tools.h /user/socket-tools.h /user/stream.h /user/ipv4_text.h /include/user_abi.h /include/service_abi.h /include/process_abi.h /include/fd_abi.h /include/stdbool.h /include/net_abi.h /include/netdev_abi.h /include/ipv4_abi.h /include/stdint.h
 
-cc netup /user/netup.c /user/api.h /include/user_abi.h /include/process_abi.h /include/fd_abi.h /user/net-config.h /user/ipv4_text.h /user/stream.h /include/stdbool.h /include/net_abi.h /include/netdev_abi.h /include/ipv4_abi.h /include/stdint.h
-cc dhcp /user/dhcp.c /user/api.h /include/user_abi.h /include/process_abi.h /include/fd_abi.h /user/net-config.h /user/ipv4_text.h /user/stream.h /include/stdbool.h /include/net_abi.h /include/netdev_abi.h /include/ipv4_abi.h /include/stdint.h
-cc lookup /user/lookup.c /user/api.h /include/user_abi.h /include/process_abi.h /include/fd_abi.h /user/dns.h /user/ipv4_text.h /user/stream.h /include/stdbool.h /include/net_abi.h /include/netdev_abi.h /include/ipv4_abi.h /include/stdint.h
-cc pkg-sign /user/pkg-sign.c /user/pkg-stage.h /user/pkg-index.h /user/pkg-ed25519.h /user/stream.h /user/api.h /include/user_abi.h /include/fd_abi.h /include/net_abi.h /include/netdev_abi.h /include/ipv4_abi.h /include/process_abi.h /include/stdint.h /include/stdbool.h /include/string.h /include/stddef.h
-cc pkg /user/pkg.c /user/pkg-stage.h /user/pkg-index.h /include/package_sha256.h /user/pkg-signed.h /user/pkg-ed25519.h /include/package_paths.h /user/pkg-bundle.h /user/pkg-format.h /user/pkg-sha256.h /user/pkg-local.h /user/pkg-repo.h /user/stream.h /user/api.h /include/program_format.h /include/elf.h /include/string.h /include/stddef.h /include/stdbool.h /include/stdint.h /include/user_abi.h /include/process_abi.h /include/fd_abi.h /include/net_abi.h /include/netdev_abi.h /include/ipv4_abi.h
+cc netup /user/netup.c /user/api.h /include/user_abi.h /include/service_abi.h /include/process_abi.h /include/fd_abi.h /user/net-config.h /user/ipv4_text.h /user/stream.h /include/stdbool.h /include/net_abi.h /include/netdev_abi.h /include/ipv4_abi.h /include/stdint.h
+cc dhcp /user/dhcp.c /user/api.h /include/user_abi.h /include/service_abi.h /include/process_abi.h /include/fd_abi.h /user/net-config.h /user/ipv4_text.h /user/stream.h /include/stdbool.h /include/net_abi.h /include/netdev_abi.h /include/ipv4_abi.h /include/stdint.h
+cc lookup /user/lookup.c /user/api.h /include/user_abi.h /include/service_abi.h /include/process_abi.h /include/fd_abi.h /user/dns.h /user/ipv4_text.h /user/stream.h /include/stdbool.h /include/net_abi.h /include/netdev_abi.h /include/ipv4_abi.h /include/stdint.h
+cc pkg-sign /user/pkg-sign.c /user/pkg-stage.h /user/pkg-index.h /user/pkg-ed25519.h /user/stream.h /user/api.h /include/user_abi.h /include/service_abi.h /include/fd_abi.h /include/net_abi.h /include/netdev_abi.h /include/ipv4_abi.h /include/process_abi.h /include/stdint.h /include/stdbool.h /include/string.h /include/stddef.h
+cc pkg /user/pkg.c /user/pkg-trial.h /user/service.h /user/service_runtime.h /user/pkg-stage.h /user/pkg-index.h /include/package_sha256.h /user/pkg-signed.h /user/pkg-ed25519.h /include/package_paths.h /user/pkg-bundle.h /user/pkg-format.h /user/pkg-sha256.h /user/pkg-local.h /user/pkg-repo.h /user/stream.h /user/api.h /include/program_format.h /include/elf.h /include/string.h /include/stddef.h /include/stdbool.h /include/stdint.h /include/user_abi.h /include/service_abi.h /include/process_abi.h /include/fd_abi.h /include/net_abi.h /include/netdev_abi.h /include/ipv4_abi.h
 
 # Link targets from named objects, then install aliases of linked targets.
 ld init start memory init
+ld svc start memory svc
+ld svcd start memory svcd
 ld sh start memory sh
 ld core start memory core
 ld cat start memory cat stream
@@ -52,6 +57,7 @@ ld tcp-send start memory tcp-send
 ld tcp-echo start memory tcp-echo
 ld httpd start memory httpd
 ld fetch start memory fetch
+ld health start memory health
 ld netup start memory netup
 ld dhcp start memory dhcp
 ld lookup start memory lookup

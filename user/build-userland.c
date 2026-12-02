@@ -27,7 +27,7 @@ struct rule {
     uint64_t artifact;
 };
 
-static char manifest[8192];
+static char manifest[12288];
 static struct rule rules[RULE_LIMIT];
 static unsigned count;
 static uint64_t tools[ALIAS];

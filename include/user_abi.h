@@ -5,6 +5,7 @@
 #include "fd_abi.h"
 #include "net_abi.h"
 #include "ipv4_abi.h"
+#include "service_abi.h"
 
 #define SOLIN_SYS_WRITE 1
 #define SOLIN_SYS_EXIT  2
@@ -25,6 +26,8 @@
 #define SOLIN_SYS_PKG_INSTALL_BATCH 53
 #define SOLIN_SYS_PKG_REMOVE_CHECKED 54
 #define SOLIN_SYS_RENAME_IF 55
+#define SOLIN_SYS_PKG_TRIAL_INSTALL 66
+#define SOLIN_SYS_PKG_TRIAL_FINISH 67
 
 #define SOLIN_ARG_MAX 16
 #define SOLIN_PATH_MAX 192

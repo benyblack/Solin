@@ -205,7 +205,9 @@ static bool package_field(const char *text, unsigned capacity, bool version)
 static bool reserved_package_command(const char *name)
 {
     /* Shell syntax and builtins take precedence over a command in /bin. */
-    static const char *const reserved[] = {"cd", "pwd", "help", "kill", "exit", "run", "pkg", "pkg-sign"};
+    static const char *const reserved[] = {
+        "cd", "pwd", "help", "kill", "exit", "run", "pkg", "pkg-sign", "health", "svc", "svcd",
+    };
     for (unsigned i = 0; i < sizeof(reserved) / sizeof(*reserved); ++i)
         if (!strcmp(name, reserved[i]))
             return true;
@@ -216,6 +218,7 @@ static bool reserved_package_command(const char *name)
 }
 
 static struct solin_pkg_install package_plans[SOLIN_PKG_BATCH_LIMIT];
+static uint64_t package_trial_owner;
 
 static long package_check_plan(const struct solin_pkg_install *plan, uint8_t scratch[PROGRAM_MAX],
                                unsigned *source)
@@ -285,7 +288,8 @@ static long package_check_plan(const struct solin_pkg_install *plan, uint8_t scr
     return 0;
 }
 
-static long package_activate(unsigned count, uintptr_t output, uint8_t scratch[PROGRAM_MAX])
+static long package_activate(unsigned count, uintptr_t output, uint8_t scratch[PROGRAM_MAX],
+                             const char *executable)
 {
     unsigned sources[SOLIN_PKG_BATCH_LIMIT];
     struct solin_pkg_info blocked = {0};
@@ -298,22 +302,63 @@ static long package_activate(unsigned count, uintptr_t output, uint8_t scratch[P
                 return SOLIN_FILE_INVALID;
         if (process_uses_directory(store_package_directory(package_plans[i].info.name)))
             return SOLIN_FILE_BUSY;
+        if (executable) {
+            if (sources[i] == NO_SLOT)
+                return SOLIN_FILE_INVALID;
+            if (store_package_uses_executable(package_plans[i].info.name, process_uses_executable))
+                return SOLIN_FILE_BUSY;
+        }
     }
-    long result = store_package_install(package_plans, sources, count, wall_seconds(), &blocked);
+    long result;
+    if (executable) {
+        result = store_package_trial_install(package_plans, sources, count, wall_seconds(), &blocked,
+                                             executable);
+        if (result == 0)
+            package_trial_owner = process_current_pid();
+    } else {
+        result = store_package_install(package_plans, sources, count, wall_seconds(), &blocked);
+    }
     if (result == SOLIN_FILE_DEPENDENCY && output)
         memcpy((void *)output, &blocked, sizeof(blocked));
     return result;
 }
 
 static long package_batch(uintptr_t address, unsigned long count, uintptr_t blocked,
-                          uint8_t scratch[PROGRAM_MAX])
+                          uint8_t scratch[PROGRAM_MAX], uintptr_t trial_path)
 {
     if (!count || count > SOLIN_PKG_BATCH_LIMIT ||
         !user_range(address, count * sizeof(*package_plans), false) ||
         (blocked && !user_range(blocked, sizeof(struct solin_pkg_info), true)))
         return SOLIN_FILE_INVALID;
+    char executable[SOLIN_PATH_MAX];
+    if (trial_path) {
+        unsigned i = 0;
+        for (; i < sizeof(executable); ++i) {
+            if (!user_range(trial_path + i, 1, false))
+                return SOLIN_FILE_INVALID;
+            if (!(executable[i] = *(const char *)(trial_path + i)))
+                break;
+        }
+        if (i == sizeof(executable) || !solin_pkg_path_valid(executable, true))
+            return SOLIN_FILE_INVALID;
+    }
     memcpy(package_plans, (const void *)address, count * sizeof(*package_plans));
-    return package_activate(count, blocked, scratch);
+    return package_activate(count, blocked, scratch, trial_path ? executable : NULL);
+}
+
+static long package_trial_finish(unsigned long confirm)
+{
+    if (confirm > 1)
+        return SOLIN_FILE_INVALID;
+    if (!store_package_trial_pending())
+        return SOLIN_FILE_MISSING;
+    bool orphaned = !confirm && process_is_service_manager() && !process_pid_alive(package_trial_owner);
+    if (process_current_pid() != package_trial_owner && !orphaned)
+        return SOLIN_FILE_BUSY;
+    long result = store_package_trial_finish(confirm);
+    if (result == 0)
+        package_trial_owner = 0;
+    return result;
 }
 
 static long package_mutation(unsigned long call, uintptr_t address, uintptr_t payload, size_t size,
@@ -350,7 +395,7 @@ static long package_mutation(unsigned long call, uintptr_t address, uintptr_t pa
     file->kind = SOLIN_FILE_EXECUTABLE;
     file->data = (const void *)payload;
     file->size = size;
-    return package_activate(1, 0, scratch);
+    return package_activate(1, 0, scratch, NULL);
 }
 
 long file_syscall(unsigned long call, uintptr_t a0, uintptr_t a1, uintptr_t a2, uintptr_t a3,
@@ -363,8 +408,14 @@ long file_syscall(unsigned long call, uintptr_t a0, uintptr_t a1, uintptr_t a2, 
             return SOLIN_FILE_INVALID;
         return store_package_list((struct solin_pkg_info *)a0, a1);
     }
-    if (call == SOLIN_SYS_PKG_INSTALL_BATCH)
-        return package_batch(a0, a1, a2, scratch);
+    if (call == SOLIN_SYS_PKG_INSTALL_BATCH || call == SOLIN_SYS_PKG_TRIAL_INSTALL) {
+        bool trial = call == SOLIN_SYS_PKG_TRIAL_INSTALL;
+        if (trial && !a3)
+            return SOLIN_FILE_INVALID;
+        return package_batch(a0, a1, a2, scratch, trial ? a3 : 0);
+    }
+    if (call == SOLIN_SYS_PKG_TRIAL_FINISH)
+        return package_trial_finish(a0);
     if (call == SOLIN_SYS_PKG_INSTALL || call == SOLIN_SYS_PKG_REMOVE ||
         call == SOLIN_SYS_PKG_REMOVE_CHECKED)
         return package_mutation(call, a0, a1, a2, scratch);

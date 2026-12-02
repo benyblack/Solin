@@ -19,6 +19,7 @@ long tcp_read(struct tcp_socket *socket, void *buffer, size_t count);
 long tcp_write(struct tcp_socket *socket, const void *buffer, size_t count);
 bool tcp_ready(const struct tcp_socket *socket, bool writing);
 bool tcp_connect_ready(const struct tcp_socket *socket);
+bool tcp_listens_on(const struct tcp_socket *socket, unsigned port);
 bool tcp_accept_ready(const struct tcp_socket *socket);
 
 void tcp_receive(uint32_t source, uint32_t destination, const uint8_t *payload, unsigned bytes);

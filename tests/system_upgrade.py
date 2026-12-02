@@ -1,4 +1,4 @@
-"""Upgrade a milestone-12, milestone-15, milestone-18, milestone-21, milestone-24 or milestone-27 disk using the new image. Pass the previous Docker image as argv[1]."""
+"""Upgrade a milestone-12, milestone-15, milestone-18, milestone-21, milestone-24, milestone-27 or milestone-30 disk using the new image. Pass the previous Docker image as argv[1]."""
 import argparse
 import subprocess
 
@@ -34,7 +34,8 @@ def upgrade(old_image):
             assert sh("cc /cc.c /cc2", timeout=120) == ""
             assert sh("/cc2 --user /user/ls.c -o /ls") == ""
             assert sh("/ls -l /upgrade-note") == sh("ls -l /upgrade-note")
-            assert {"pkg", "fetch"} <= set(sh("ls /bin").splitlines())
+            assert {"pkg", "fetch", "svc", "svcd", "health"} <= set(sh("ls /bin").splitlines())
+            assert sh("svc list") == "No services installed.\n"
             if had_pkg:
                 assert sh("pkg list") == "greet 1.0\n" and sh("greet") == "greet 1.0\n"
                 assert sh("cc --user /user/greet-file.c -o /greet.elf") == ""

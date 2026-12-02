@@ -22,6 +22,8 @@ _start:
 syscall console_write, SOLIN_SYS_WRITE
 syscall console_read, SOLIN_SYS_CONSOLE_READ
 syscall process_list, SOLIN_SYS_PS
+syscall process_alarm, SOLIN_SYS_PROCESS_ALARM
+syscall process_service_listens, SOLIN_SYS_SERVICE_LISTENS
 syscall file_read, SOLIN_SYS_FILE_READ
 syscall file_write, SOLIN_SYS_FILE_WRITE
 syscall dir_entry, SOLIN_SYS_DIR_ENTRY
@@ -43,6 +45,7 @@ syscall file_mkdir, SOLIN_SYS_MKDIR
 syscall file_remove, SOLIN_SYS_REMOVE
 syscall file_touch, SOLIN_SYS_TOUCH
 syscall system_uptime, SOLIN_SYS_UPTIME
+syscall system_uptime_ms, SOLIN_SYS_UPTIME_MS
 syscall system_memory, SOLIN_SYS_MEMORY
 syscall system_poweroff, SOLIN_SYS_POWEROFF
 syscall system_reboot, SOLIN_SYS_REBOOT
@@ -58,6 +61,8 @@ syscall package_remove, SOLIN_SYS_PKG_REMOVE
 syscall package_list, SOLIN_SYS_PKG_LIST
 syscall package_install_batch, SOLIN_SYS_PKG_INSTALL_BATCH
 syscall package_remove_checked, SOLIN_SYS_PKG_REMOVE_CHECKED
+syscall package_trial_install, SOLIN_SYS_PKG_TRIAL_INSTALL
+syscall package_trial_finish, SOLIN_SYS_PKG_TRIAL_FINISH
 syscall netdev_get_stats, SOLIN_SYS_NETDEV_STATS
 syscall ether_hello_send, SOLIN_SYS_ETHER_HELLO_SEND
 syscall ether_hello_receive, SOLIN_SYS_ETHER_HELLO_RECEIVE
@@ -73,3 +78,5 @@ syscall dhcp_client_pid, SOLIN_SYS_DHCP_CLIENT_PID
 syscall listen, SOLIN_SYS_LISTEN
 syscall accept, SOLIN_SYS_ACCEPT
 syscall connect, SOLIN_SYS_CONNECT
+syscall solin_service_call, SOLIN_SYS_SERVICE_CALL
+syscall solin_service_control, SOLIN_SYS_SERVICE_CONTROL

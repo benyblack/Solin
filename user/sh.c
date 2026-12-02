@@ -355,6 +355,8 @@ static int execute_builtin(struct shell *shell, enum builtin command, unsigned a
             "tcp-echo [PORT] | tcp-send ADDRESS PORT MESSAGE | httpd PORT DIRECTORY | fetch URL OUTPUT\n"
             "netup | dhcp | lookup HOST\n"
             "pkg trust URL PUBLIC_KEY | pkg update | pkg-sign public SEEDFILE | pkg-sign SEEDFILE GENERATION INDEX OUTPUT\n"
+            "svc enable|disable|start|stop|restart|status|log NAME | svc list\n"
+            "pkg trial SERVICE PACKAGE URL EXPECTED | health URL EXPECTED\n"
             "pkg build NAME VERSION ELF OUTPUT | pkg build MANIFEST OUTPUT | pkg inspect FILE | pkg install FILE|NAME | pkg list | pkg remove NAME\n"
             "ps | kill PID | uname | free | uptime | poweroff | reboot\n"
             "cd [PATH] | pwd | exit [STATUS] | sh [SCRIPT] | grep PATTERN [FILE] | wc [-lwc] [FILE]\n"

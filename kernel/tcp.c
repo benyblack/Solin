@@ -385,6 +385,11 @@ long tcp_listen(struct tcp_socket *socket, unsigned backlog)
     return 0;
 }
 
+bool tcp_listens_on(const struct tcp_socket *socket, unsigned port)
+{
+    return socket->state == TCP_LISTEN && socket->local.port == port;
+}
+
 static void start_send_sequence(struct tcp_socket *socket)
 {
     if (!next_sequence)

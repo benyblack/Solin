@@ -200,6 +200,13 @@ uint64_t uptime_seconds(void)
     return (timer_ticks() - boot_ticks) / timer_frequency();
 }
 
+uint64_t uptime_millis(void)
+{
+    uint64_t elapsed = timer_ticks() - boot_ticks;
+    uint64_t frequency = timer_frequency();
+    return elapsed / frequency * 1000 + elapsed % frequency * 1000 / frequency;
+}
+
 void console_uint(uint64_t value)
 {
     char digits[20];
@@ -255,6 +262,12 @@ void kernel_main(uint64_t boot_magic, uint64_t boot_generation)
     console_print(SOLIN_BANNER "\nType help for commands.\n");
     if (!store_load())
         console_print("Storage unavailable. File changes are disabled.\n");
+    else if (store_package_trial_pending()) {
+        if (store_package_trial_recover())
+            console_print("Recovered interrupted service trial.\n");
+        else
+            console_print("Could not recover interrupted service trial.\n");
+    }
     kernel_boot_begin(boot_magic, boot_generation);
     process_boot();
 }
