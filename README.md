@@ -117,7 +117,7 @@ solin# cc --user /demo.c -o /demo
 solin# run /demo
 ```
 
-The example program exits with status 7. The HTTP server serves regular files under the selected directory, handles one request at a time, and sends a content length. `fetch` accepts DNS hostnames and numeric IPv4 addresses and defaults to port 80. It replaces the output file with a single rename after receiving a complete successful response. If the client is killed mid-transfer, its hidden `.fetch-XX` staging directory can remain beside the destination. Subsequent downloads skip occupied names.
+The example program exits with status 7. The HTTP server serves regular files under the selected directory, handles one request at a time, and sends a content length. `fetch` accepts DNS hostnames and numeric IPv4 addresses and defaults to port 80. Use `fetch --max-size BYTES URL OUTPUT` to reject a response whose declared body exceeds a size limit. It replaces the output file with a single rename after receiving a complete successful response. If the client is killed mid-transfer, its hidden `.fetch-XX` staging directory can remain beside the destination. Subsequent downloads skip occupied names.
 
 In C, create a stream descriptor with `socket(SOLIN_AF_INET, SOLIN_SOCK_STREAM, SOLIN_IPPROTO_TCP)`. A server uses `bind`, `listen`, then `accept` to obtain a separate descriptor for each connection. A client uses `connect`. Both sides loop over `fd_read` and `fd_write` to handle partial transfers. After an orderly peer close, a reader drains buffered data and then receives zero. TCP checksums each segment, retransmits unacknowledged bytes, and honors the receiver's advertised window. This implementation keeps one data segment in flight per connection. A connection attempt or an unacknowledged transmission times out after 12 seconds without progress. An idle reader blocks until data, EOF, or a connection error arrives.
 
@@ -143,6 +143,7 @@ Type `help` at the `solin#` prompt for shell commands. For an external command s
 | `poweroff` | Shuts down the VM. |
 | `reboot` | Restarts the VM with the same disk. |
 | `cc --user INPUT.c -o PROGRAM` | Compiles a C program and links Solin's startup code, syscall wrappers, and memory routines. |
+| `pkg` | Builds and inspects single-command packages, installs a local archive or a repository package by name, and lists or removes installed commands. |
 | `build-userland` | Builds the shell and utilities into `/ubuild/bin` and reuses up-to-date objects and programs. |
 | `release-install KERNEL.elf BIN-DIRECTORY` | Stages a kernel and the required user programs for a matched trial boot. |
 | `as INPUT.S -o OUTPUT.o` | Assembles a source file into an AArch64 ELF relocatable object. |
@@ -247,6 +248,55 @@ solin# /cc3 greet.c greet
 ```
 
 The compiler generates ARM64 instructions directly and accepts up to 96 KiB of expanded source per translation unit. Its C subset includes integer and character types, pointers, functions, locals, globals, conditionals, and `while` loops. The initial compiler is built with GCC. Each subsequent generation runs inside Solin and emits a freestanding ELF executable with its own code and data segments. Previously compiled applications continue to run. The initial disk includes a host-built kernel so a fresh guest can start its first kernel build.
+
+## Build and install a package
+
+The guest includes the source for a `greet` command that prints its version. Compile, run and package it at the Solin prompt.
+
+```text
+solin# cc --user /user/greet.c -o /greet.elf
+solin# /greet.elf
+greet 1.0
+solin# pkg build greet 1.0 /greet.elf /greet.spkg
+solin# pkg inspect /greet.spkg
+solin# pkg install /greet.spkg
+Installed greet 1.0.
+solin# greet
+greet 1.0
+solin# pkg list
+greet 1.0
+```
+
+A `.spkg` holds one Solin ARM64 executable up to 512 KiB. Its 112-byte header carries the command name, version, executable length and a SHA-256 checksum over the metadata and executable. Identical inputs produce identical archives. `pkg inspect` checks the archive and ELF before displaying their details.
+
+To upgrade, build another archive with the same command name and install it. Solin publishes the executable under `/bin` and its record under `/var/lib/pkg` in one filesystem checkpoint. After an interrupted install, upgrade or removal, the command and its record recover together. Open readers can finish reading the old executable. Installation refuses an existing unrelated command or a reserved name. Use `pkg remove greet` to remove the installed command and its record.
+
+### Install by name from a second Solin VM
+
+Connect two VMs using the private link described above. On the publisher (here `10.0.0.2`), use the executable from the preceding example to publish an archive and index.
+
+```text
+solin# mkdir /site
+solin# mkdir /site/greet
+solin# mkdir /site/greet/1.0
+solin# pkg build greet 1.0 /greet.elf /site/greet/1.0/package.spkg
+solin# echo 'SOLIN-PKG-INDEX 1' > /site/index
+solin# pkg entry /site/greet/1.0/package.spkg >> /site/index
+solin# pkg digest /site/index
+solin# httpd 8080 /site > /http.log &
+```
+
+Copy the 64-character digest from the publisher’s console. On the other VM, replace `INDEX_DIGEST` with that value.
+
+```text
+solin# write /etc/pkg.repo http://10.0.0.2:8080/index INDEX_DIGEST
+solin# pkg install greet
+Installed greet 1.0.
+solin# greet
+greet 1.0
+```
+
+The client verifies the index against the saved digest, the downloaded archive against its index entry, and the name and version inside the archive before installation. Each index can list up to 128 distinct commands in 16 KiB, with one version per command. To publish an update, replace the index entry and copy the new index digest to the client through the same trusted channel. HTTP serves the files in cleartext. Interrupted downloads leave the installed command intact. If a VM loses power during a download, a hidden `/.pkg-repo-XX` staging directory can remain. Later downloads skip occupied names.
 
 ## Build a program from several C files
 
@@ -354,7 +404,7 @@ Updates write changed blocks before publishing a checksummed checkpoint. Two alt
 
 `make run` and `make install` use the Docker volume `solin-data`. Files survive reboot, shutdown, and image rebuilds. To use a separate disk, pass the same `SOLIN_VOLUME=solin-second` to both targets.
 
-The launcher converts earlier disk formats offline, including the previous 64-entry filesystem. It migrates into a temporary image and replaces the original after conversion and installation succeed. Upgrades refresh recognized stock tools and sources, preserve user replacements and deletions, and add the SDK and userland sources. On milestone-12, milestone-15, milestone-18, and milestone-21 disks with a sole, unmodified factory kernel, the launcher stages the new kernel for a trial boot. If your disk already has a custom kernel or a previous kernel slot, boot your updated kernel with `build-kernel`, `kernel-install /kbuild/solin.elf`, and `reboot` before using `release-install`.
+The launcher converts earlier disk formats offline, including the previous 64-entry filesystem. It migrates into a temporary image and replaces the original after conversion and installation succeed. Upgrades refresh recognized stock tools and sources, preserve user replacements and deletions, and add the SDK and userland sources. On milestone-12, milestone-15, milestone-18, milestone-21, and milestone-24 disks with a sole, unmodified factory kernel, the launcher stages the new kernel for a trial boot. If your disk already has a custom kernel or a previous kernel slot, boot your updated kernel with `build-kernel`, `kernel-install /kbuild/solin.elf`, and `reboot` before using `release-install`.
 
 ## How it boots
 
@@ -385,6 +435,8 @@ python3 tests/system_release.py --regressions
 python3 tests/network.py
 python3 tests/tcp.py
 python3 tests/network_config.py
+python3 tests/packages.py
+python3 tests/pkg_repo.py
 ```
 
 The milestone test runs two CPU-bound background jobs, interrupts a foreground job, edits and compiles source inside Solin, compares two generations of its compiler byte for byte, and executes a saved program after a cold start. The stream tests copy a 100 KiB binary through a pipeline, verify it byte for byte after reboot, run scripts from disk and standard input, and boot a replacement shell.
@@ -393,10 +445,12 @@ The native toolchain tests compare two compiler generations, inspect the ELF obj
 
 The kernel build test edits the banner in Solin, compiles all units, boots a second VM with the resulting ELF, then stages a kernel that hangs before init. It verifies automatic rollback and reads a saved file afterward. With `--regressions`, it runs the earlier suites on fresh disks seeded with the guest-built kernel.
 
-The SDK and userland tests run the guest-built `ls`, check same-second edits and header dependencies, and exercise staged pipelines. The system release test cold-boots a guest-built kernel and shell, then tries a shell that exits before showing a prompt. It also interrupts the filesystem checkpoint that switches `/bin`, then checks the recovered commands and user files. To exercise a milestone-12, milestone-15, milestone-18, or milestone-21 disk upgrade, pass a Docker image built from that release to `python3 tests/system_upgrade.py IMAGE`.
+The SDK and userland tests run the guest-built `ls`, check same-second edits and header dependencies, and exercise staged pipelines. The system release test cold-boots a guest-built kernel and shell, then tries a shell that exits before showing a prompt. It also interrupts the filesystem checkpoint that switches `/bin`, then checks the recovered commands and user files. To exercise a milestone-12, milestone-15, milestone-18, milestone-21, or milestone-24 disk upgrade, pass a Docker image built from that release to `python3 tests/system_upgrade.py IMAGE`.
 
 The networking test connects two disposable VMs, sends Ethernet frames in both directions, rebuilds and boots both kernels inside Solin, and compiles the UDP tools in the guests. It checks full-size binary, odd-length, and empty datagrams, then verifies the packets and checksums from a capture of the private link.
 
 The TCP and HTTP test runs two Solin guests with a private packet relay in a third container (`python:3.12-slim`). It verifies the echo on the wire, boots kernels built inside the guests, and checks a 128 KiB stream while dropping selected packets and pausing the reader. It then fetches and compiles source across the link, verifies binary downloads, and interrupts transfers to check that an existing destination survives.
 
 The network configuration test builds the guest kernel and tools, powers off both VMs, and checks saved static settings at cold boot. It uses a real two-minute DHCP lease and pauses the private DHCP/DNS service through expiry. It also checks DNS errors, hostname-based HTTP, rediscovery, and the renewal and rebinding packets on the wire.
+
+The package tests compile and run two versions of `greet` inside Solin, interrupt package updates at the filesystem checkpoint, and check the recovered versions after cold boots. The repository test serves the packages from a second Solin VM and checks successful installs, interrupted downloads, mismatched names and versions, and incorrect checksums.

@@ -90,6 +90,8 @@ static int rename_file(const char *from, const char *to)
         reason = store_lookup(to, false, &destination);
     if (reason)
         return error(reason);
+    if (store_package_protected(&source) || store_package_protected(&destination))
+        return error("Use pkg to change an installed package.");
     return store_rename(&source, &destination) && fclose(disk) == 0
         ? 0 : error("Rename failed.");
 }
@@ -195,7 +197,7 @@ int main(int argc, char **argv)
         return 0;
     }
     if (argc == 3 && strcmp(argv[1], "mark-release") == 0)
-        return store_set_system_release(7) && fclose(disk) == 0 ? 0 : error("Cannot mark system release.");
+        return store_set_system_release(8) && fclose(disk) == 0 ? 0 : error("Cannot mark system release.");
     if (argc == 5 && strcmp(argv[1], "rename") == 0)
         return rename_file(argv[3], argv[4]);
     bool directory = strcmp(argv[1], "mkdir") == 0;
@@ -236,6 +238,8 @@ int main(int argc, char **argv)
     } else if (store_full()) {
         return error("Storage is full.");
     }
+    if (store_package_protected(&path))
+        return error("Use pkg to change an installed package.");
     uint32_t now = (uint32_t)time(NULL);
     if (directory)
         return store_put(&path, "", true, now) && fclose(disk) == 0 ? 0 : error("Cannot create directory.");

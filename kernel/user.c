@@ -710,6 +710,9 @@ static long dispatch(const struct user_context *frame)
     case SOLIN_SYS_MKDIR:
     case SOLIN_SYS_REMOVE:
     case SOLIN_SYS_TOUCH:
+    case SOLIN_SYS_PKG_INSTALL:
+    case SOLIN_SYS_PKG_REMOVE:
+    case SOLIN_SYS_PKG_LIST:
         return file_syscall(call, a0, a1, a2, a3);
     case SOLIN_SYS_SPAWN:
         return process_spawn(a0, a1, a2, a3);

@@ -296,7 +296,8 @@ long fd_syscall(struct fd_table *table, unsigned long call, uintptr_t a0, uintpt
         long result = user_path(a0, false, &path);
         if (result < 0)
             return result;
-        if (a1 != SOLIN_FD_RDONLY && kernel_boot_protected(&path))
+        if (a1 != SOLIN_FD_RDONLY &&
+            (kernel_boot_protected(&path) || store_package_protected(&path)))
             return SOLIN_FILE_BUSY;
         return open_path(table, &path, a1);
     }

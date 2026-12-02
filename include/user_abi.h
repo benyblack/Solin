@@ -19,6 +19,9 @@
 #define SOLIN_SYS_KERNEL_INSTALL 32
 #define SOLIN_SYS_RELEASE_INSTALL 33
 #define SOLIN_SYS_SHELL_READY 34
+#define SOLIN_SYS_PKG_INSTALL 50
+#define SOLIN_SYS_PKG_REMOVE 51
+#define SOLIN_SYS_PKG_LIST 52
 
 #define SOLIN_ARG_MAX 16
 #define SOLIN_PATH_MAX 192
@@ -39,6 +42,14 @@ struct solin_file_info {
     unsigned modified;
     unsigned kind;
     char name[SOLIN_NAME_MAX];
+};
+
+#define SOLIN_PKG_VERSION_SIZE 32
+#define SOLIN_PKG_LIST_LIMIT 1024
+
+struct solin_pkg_info {
+    char name[SOLIN_NAME_MAX];
+    char version[SOLIN_PKG_VERSION_SIZE];
 };
 
 enum solin_file_error {

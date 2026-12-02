@@ -28,7 +28,7 @@ exit 1
     return json.loads(raw)["return"]["status"]
 
 
-def cut_power(volume, config, *, during_boot=False):
+def cut_power(volume, config, *, during_boot=False, guest_command="mv replacement current"):
     name = "solin-interrupt-" + uuid.uuid4().hex
     # Limit the injected fault to a filesystem root checkpoint.
     command = [
@@ -52,7 +52,7 @@ def cut_power(volume, config, *, during_boot=False):
             else:
                 guest.until()
                 assert status(name) == "running"
-                guest.send(b"mv replacement current\n")
+                guest.send((guest_command + "\n").encode())
             deadline = time.monotonic() + 10
             while status(name) != "io-error":
                 assert time.monotonic() < deadline, "the VM never stopped on the checkpoint write"

@@ -354,6 +354,7 @@ static int execute_builtin(struct shell *shell, enum builtin command, unsigned a
             "udp-echo [PORT] | udp-send ADDRESS PORT MESSAGE | udp-send ADDRESS PORT -f FILE\n"
             "tcp-echo [PORT] | tcp-send ADDRESS PORT MESSAGE | httpd PORT DIRECTORY | fetch URL OUTPUT\n"
             "netup | dhcp | lookup HOST\n"
+            "pkg build NAME VERSION ELF OUTPUT | pkg inspect FILE | pkg install FILE|NAME | pkg list | pkg remove NAME\n"
             "ps | kill PID | uname | free | uptime | poweroff | reboot\n"
             "cd [PATH] | pwd | exit [STATUS] | sh [SCRIPT] | grep PATTERN [FILE] | wc [-lwc] [FILE]\n"
             "write PATH TEXT | run PATH [ARGS] | COMMAND [ARGS] | help\n"

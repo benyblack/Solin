@@ -37,7 +37,7 @@ upgrade_stock() (
     for name in echo mkdir rm touch write ps uname free uptime poweroff reboot fsck mv kernel-install release-install; do
         update_stock "/bin/$name" core.elf install
     done
-    for name in netstat ether ifconfig ping udp-echo udp-send tcp-echo tcp-send httpd fetch netup dhcp lookup; do
+    for name in netstat ether ifconfig ping udp-echo udp-send tcp-echo tcp-send httpd fetch netup dhcp lookup pkg; do
         update_stock "/bin/$name" "$name.elf" install
     done
     for src in "$files"/cc_*.h "$files/cc.c" "$files/ld.c"; do
@@ -52,14 +52,14 @@ upgrade_stock() (
     done
 )
 
-seed_network_tools() {
-    for name in netstat ether ifconfig ping udp-echo udp-send tcp-echo tcp-send httpd fetch netup dhcp lookup; do
+seed_optional_tools() {
+    for name in netstat ether ifconfig ping udp-echo udp-send tcp-echo tcp-send httpd fetch netup dhcp lookup pkg; do
         disktool seed "$disk" "/bin/$name" "$files/$name.elf"
     done
 }
 
 seed_development_tools() {
-    seed_network_tools
+    seed_optional_tools
     disktool seed "$disk" /bin/build-userland "$files/build-userland.elf"
     disktool seed "$disk" /bin/release-install "$files/core.elf"
     disktool mkdir "$disk" /user
@@ -80,7 +80,7 @@ else
     [ "$?" = 3 ] || exit 1
     disktool mkdir "$disk" /etc
 fi
-if [ "$mode" = stock-v3 ] || [ "$mode" = stock-v4 ] || [ "$mode" = stock-v5 ] || [ "$mode" = stock-v6 ]; then
+if [ "$mode" = stock-v3 ] || [ "$mode" = stock-v4 ] || [ "$mode" = stock-v5 ] || [ "$mode" = stock-v6 ] || [ "$mode" = stock-v7 ]; then
     upgrade_stock
     # Release 3 had core.elf but did not yet expose its release-install alias.
     if [ "$mode" = stock-v3 ]; then

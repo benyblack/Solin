@@ -33,6 +33,11 @@ long system_reboot(void);
 long kernel_install(const char *path);
 long release_install(const char *kernel, const char *tools);
 long shell_ready(void);
+/* These calls publish the executable and installed record in one checkpoint. */
+long package_install(const struct solin_pkg_info *info, const void *elf, unsigned long size);
+long package_remove(const struct solin_pkg_info *info);
+/* Returns the number of records copied or a negative file error. */
+long package_list(struct solin_pkg_info *records, unsigned long capacity);
 
 long netdev_get_stats(struct solin_netdev_stats *stats);
 long ether_hello_send(void);

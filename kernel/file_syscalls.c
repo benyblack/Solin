@@ -1,6 +1,7 @@
 #include "file_syscalls.h"
 #include "kernel_boot.h"
 #include "program.h"
+#include "slots.h"
 #include "solin.h"
 #include "store.h"
 #include "user_abi.h"
@@ -133,7 +134,7 @@ static long rename_call(const struct path *source, uintptr_t destination)
     long result = user_path(destination, false, &target);
     if (result < 0)
         return result;
-    if (kernel_boot_protected(&target))
+    if (kernel_boot_protected(&target) || store_package_protected(&target))
         return SOLIN_FILE_BUSY;
     if (source->slot == ROOT_SLOT || target.slot == ROOT_SLOT)
         return SOLIN_FILE_ROOT;
@@ -158,16 +159,74 @@ static long rename_call(const struct path *source, uintptr_t destination)
     return store_rename(source, &target) ? 0 : file_mutation_error();
 }
 
+static bool package_field(const char *text, unsigned capacity, bool version)
+{
+    for (unsigned i = 0; i < capacity; ++i) {
+        char c = text[i];
+        if (!c)
+            return i != 0;
+        if ((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
+            (version && c >= 'A' && c <= 'Z') ||
+            (i && (c == '-' || c == '_' || (version && (c == '.' || c == '+')))))
+            continue;
+        return false;
+    }
+    return false;
+}
+
+static bool reserved_package_command(const char *name)
+{
+    /* Shell syntax and builtins take precedence over a command in /bin. */
+    static const char *const reserved[] = {"cd", "pwd", "help", "kill", "exit", "run", "pkg"};
+    for (unsigned i = 0; i < sizeof(reserved) / sizeof(*reserved); ++i)
+        if (!strcmp(name, reserved[i]))
+            return true;
+    for (unsigned i = 0; i < BOOT_RELEASE_COUNT; ++i)
+        if (!strcmp(name, boot_release_name(i)))
+            return true;
+    return false;
+}
+
+static long package_mutation(unsigned long call, uintptr_t address, uintptr_t elf, size_t size)
+{
+    struct solin_pkg_info info;
+    if (!user_range(address, sizeof(info), false))
+        return SOLIN_FILE_INVALID;
+    memcpy(&info, (const void *)address, sizeof(info));
+    if (!package_field(info.name, sizeof(info.name), false))
+        return SOLIN_FILE_INVALID;
+    if (call == SOLIN_SYS_PKG_REMOVE)
+        return store_package_remove(info.name);
+    if (reserved_package_command(info.name))
+        return SOLIN_FILE_EXISTS;
+
+    if (!package_field(info.version, sizeof(info.version), true) ||
+        !size || size > PROGRAM_MAX || !user_range(elf, size, false))
+        return SOLIN_FILE_INVALID;
+    struct program program;
+    if (!program_parse((const void *)elf, size, &program))
+        return SOLIN_FILE_BAD_EXECUTABLE;
+    return store_package_install(&info, (const void *)elf, size, wall_seconds());
+}
+
 long file_syscall(unsigned long call, uintptr_t a0, uintptr_t a1, uintptr_t a2, uintptr_t a3)
 {
     if (call == SOLIN_SYS_FS_CHECK)
         return store_check() ? (long)store_allocated_blocks() : SOLIN_FILE_IO;
+    if (call == SOLIN_SYS_PKG_LIST) {
+        if (a1 > SOLIN_PKG_LIST_LIMIT || !user_range(a0, a1 * sizeof(struct solin_pkg_info), true))
+            return SOLIN_FILE_INVALID;
+        return store_package_list((struct solin_pkg_info *)a0, a1);
+    }
+    if (call == SOLIN_SYS_PKG_INSTALL || call == SOLIN_SYS_PKG_REMOVE)
+        return package_mutation(call, a0, a1, a2);
     struct path path;
     long result = user_path(a0, call == SOLIN_SYS_MKDIR, &path);
     if (result < 0)
         return result;
     if ((call == SOLIN_SYS_FILE_WRITE || call == SOLIN_SYS_MKDIR || call == SOLIN_SYS_TOUCH ||
-         call == SOLIN_SYS_REMOVE || call == SOLIN_SYS_RENAME) && kernel_boot_protected(&path))
+         call == SOLIN_SYS_REMOVE || call == SOLIN_SYS_RENAME) &&
+        (kernel_boot_protected(&path) || store_package_protected(&path)))
         return SOLIN_FILE_BUSY;
     if (call == SOLIN_SYS_FILE_WRITE)
         return file_write_call(&path, a1, a2, a3);

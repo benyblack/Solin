@@ -28,12 +28,13 @@ edit_disk() (
         *:0) solin-seed "$pending" existing-userland || exit 1 ;;
         *:1) solin-seed "$pending" existing-shell || exit 1 ;;
         *:2) solin-seed "$pending" existing-native || exit 1 ;;
-        *:3|*:4|*:5|*:6)
+        *:3|*:4|*:5|*:6|*:7)
             case $release in
                 3) factory_hash=fc9048fc4643fb8577e693a410327b4f2b69a41a314847626ca18f3c072c2f79 ;;
                 4) factory_hash=b1f6148dcf81bd032c63fa3945aa82fea9ffb713898edd5262206c078b8e04c7 ;;
                 5) factory_hash=4d003c83051e7906624da2d80e47cc3d323cebf683e277d157c9de52d67114c1 ;;
                 6) factory_hash=5b76a84fc7c0c1061a0f0c799e4db166cba36e1199cb87b7cac746a488baccb0 ;;
+                7) factory_hash=8aee692d1b25514336b40793d4f711fdd029bf8f4c9c1dd79bb9507c76be34bb ;;
             esac
             solin-seed "$pending" "stock-v$release" || exit 1
             # A pristine stock kernel can take a normal trial upgrade. Keep
@@ -50,7 +51,7 @@ edit_disk() (
                     fi
                 fi
             fi ;;
-        *:7) ;;
+        *:8) ;;
         *) echo "Unsupported system release $release." >&2; exit 1 ;;
     esac
     if [ "$(stat -c %s "$pending")" = 134217728 ]; then
@@ -70,7 +71,7 @@ case $(stat -c %s "$disk") in
     8192|532480|67141632) edit_disk upgrade ;;
     *)
         release=$(disktool release "$disk")
-        if [ "$release" != 7 ]; then edit_disk upgrade; fi
+        if [ "$release" != 8 ]; then edit_disk upgrade; fi
         ;;
 esac
 # Both containers keep Docker networking disabled. Only this Unix socket

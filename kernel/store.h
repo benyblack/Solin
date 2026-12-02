@@ -10,6 +10,7 @@ enum { NAME_SIZE = 32, LINE_SIZE = 192, FILE_COUNT = 2048,
 enum { ROOT_SLOT = FILE_COUNT, NO_SLOT };
 struct path { unsigned parent, slot; char name[NAME_SIZE]; bool directory_alias; };
 struct file { char name[NAME_SIZE], text[LINE_SIZE]; };
+struct solin_pkg_info;
 
 bool store_load(void);
 const struct file *store_files(void);
@@ -41,6 +42,13 @@ bool store_write_file(const struct path *path, const void *buffer, unsigned size
 /* Publish a regular file in one checkpoint and return its FNV-1a checksum. */
 bool store_copy_file(unsigned source, const struct path *destination, uint32_t now,
                      bool executable, uint32_t *checksum);
+
+/* Installed package commands and their records share one checkpoint. */
+bool store_package_protected(const struct path *path);
+long store_package_install(const struct solin_pkg_info *info, const void *elf, unsigned size,
+                           uint32_t now);
+long store_package_remove(const char *name);
+long store_package_list(struct solin_pkg_info *records, unsigned capacity);
 
 /* A held regular file keeps its slot reserved after unlink. */
 bool store_stream_hold(unsigned slot);

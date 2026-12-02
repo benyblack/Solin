@@ -182,12 +182,18 @@ static bool save_response(struct http_reader *reader, unsigned long length, cons
 
 int main(int argc, char **argv)
 {
+    unsigned long limit = ~0ul;
+    if (argc == 5 && http_equal(argv[1], "--max-size") &&
+        parse_length(argv[2], &limit)) {
+        argv += 2;
+        argc -= 2;
+    }
     char host[FETCH_AUTHORITY_SIZE];
     unsigned host_size;
     struct solin_sockaddr_in peer = {SOLIN_AF_INET, 80, 0};
     const char *path = argc == 3 ? parse_url(argv[1], host, &host_size, &peer.port) : 0;
     if (!path) {
-        write_string(2, "Usage: fetch http://HOST[:PORT]/path OUTPUT\n");
+        write_string(2, "Usage: fetch [--max-size BYTES] http://HOST[:PORT]/path OUTPUT\n");
         return 1;
     }
     char separator = host[host_size];
@@ -199,7 +205,7 @@ int main(int argc, char **argv)
         return 1;
     }
     if (!peer.address) {
-        write_string(2, "Usage: fetch http://HOST[:PORT]/path OUTPUT\n");
+        write_string(2, "Usage: fetch [--max-size BYTES] http://HOST[:PORT]/path OUTPUT\n");
         return 1;
     }
     const char *output = output_name(argv[2]);
@@ -224,6 +230,8 @@ int main(int argc, char **argv)
     http_reader_init(&response, fd);
     unsigned long length = 0;
     const char *error = read_response(&response, &length);
+    if (!error && length > limit)
+        error = "fetch: HTTP response exceeds the size limit.\n";
     bool saved = !error && save_response(&response, length, output);
     if (error)
         write_string(2, error);
