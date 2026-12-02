@@ -56,9 +56,9 @@ arch_invalidate_translations:
 
 .global arch_configure_translation
 arch_configure_translation:
-    /* The Solin ABI uses integer registers. Trap EL0 SIMD/FP access. */
+    /* EL0 may use FP and SIMD. The exception vectors preserve this state. */
     mrs x3, cpacr_el1
-    and x3, x3, #0xffffffffffcfffff
+    orr x3, x3, #0x300000
     msr cpacr_el1, x3
     msr vbar_el1, x0
     msr mair_el1, x1

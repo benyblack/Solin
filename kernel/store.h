@@ -35,6 +35,7 @@ bool store_exchange_children(unsigned live, unsigned saved, unsigned next, unsig
 bool store_check(void);
 unsigned store_allocated_blocks(void);
 unsigned store_program_size(unsigned slot);
+bool store_executable(unsigned slot);
 bool store_read_program(unsigned slot, uint8_t buffer[PROGRAM_MAX]);
 
 unsigned store_file_size(unsigned slot);
@@ -75,6 +76,8 @@ long store_package_service_closure(unsigned executable, struct solin_pkg_info *r
 
 /* A held regular file keeps its slot reserved after unlink. */
 bool store_stream_hold(unsigned slot);
+/* Directory descriptors also retain their inode slot until the last close. */
+bool store_directory_hold(unsigned slot);
 void store_stream_drop(unsigned slot);
 unsigned store_stream_size(unsigned slot);
 int store_stream_read(unsigned slot, void *buffer, unsigned offset, unsigned count);

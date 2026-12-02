@@ -8,6 +8,7 @@
 #define ELFDATA2LSB 1
 #define EV_CURRENT 1
 #define ET_EXEC 2
+#define ET_DYN 3
 #define EM_AARCH64 183
 #define PT_LOAD 1
 #define PF_R 4

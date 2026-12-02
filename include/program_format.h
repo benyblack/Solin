@@ -11,10 +11,11 @@
 #define SOLIN_PROGRAM_WINDOW_SIZE 0x200000ul
 #define SOLIN_LINUX_GNU_BASE 0x400000ul
 #define SOLIN_LINUX_LLD_BASE 0x200000ul
+#define SOLIN_LINUX_PIE_BASE 0x2000000ul
 #define SOLIN_LINUX_IMAGE_LIMIT (SOLIN_PROGRAM_WINDOW_SIZE - SOLIN_STACK_SIZE - SOLIN_PAGE_SIZE)
 
 enum program_abi { PROGRAM_SOLIN, PROGRAM_LINUX };
-enum { PROGRAM_HEADERS_MAX = 16, PROGRAM_SEGMENTS_MAX = 8 };
+enum { PROGRAM_HEADERS_MAX = 16, PROGRAM_SEGMENTS_MAX = 8, PROGRAM_INTERPRETER_MAX = 192 };
 
 struct program_segment {
     const uint8_t *data;
@@ -25,7 +26,8 @@ struct program_segment {
 
 struct program {
     struct program_segment segments[PROGRAM_SEGMENTS_MAX];
-    uintptr_t base, entry, phdr;
+    uintptr_t base, entry, phdr, image_end;
+    const char *interpreter;
     unsigned segment_count, phnum;
     enum program_abi abi;
     bool legacy_stack;
@@ -130,23 +132,30 @@ static inline bool program_load_range(const Elf64_Phdr *segment, const struct pr
     return true;
 }
 
-static inline bool program_parse_linux(const uint8_t *image, size_t size,
-                                       const Elf64_Ehdr *elf, struct program *program)
+static inline bool program_parse_linux(const uint8_t *image, size_t size, const Elf64_Ehdr *elf,
+                                       uintptr_t pie_base, bool interpreter, struct program *program)
 {
     /* ELF values also needed when building with the freestanding SDK. */
     enum { OSABI = 7, OSABI_SYSV = 0, OSABI_LINUX = 3,
-           TYPE_NULL = 0, TYPE_NOTE = 4, TYPE_PHDR = 6, TYPE_GNU_STACK = 0x6474e551 };
+           TYPE_NULL = 0, TYPE_DYNAMIC = 2, TYPE_INTERP = 3, TYPE_NOTE = 4, TYPE_PHDR = 6,
+           TYPE_TLS = 7, TYPE_GNU_EH_FRAME = 0x6474e550, TYPE_GNU_STACK = 0x6474e551,
+           TYPE_GNU_RELRO = 0x6474e552, TYPE_GNU_PROPERTY = 0x6474e553 };
     if ((elf->e_ident[OSABI] != OSABI_SYSV && elf->e_ident[OSABI] != OSABI_LINUX) || elf->e_flags)
         return false;
-    uintptr_t base = elf->e_entry & ~(SOLIN_PROGRAM_WINDOW_SIZE - 1ul);
-    if (base != SOLIN_LINUX_GNU_BASE && base != SOLIN_LINUX_LLD_BASE)
+    if (interpreter && elf->e_type != ET_DYN)
+        return false;
+    uintptr_t bias = elf->e_type == ET_DYN ? pie_base : 0;
+    uintptr_t base = bias ? bias : elf->e_entry & ~(SOLIN_PROGRAM_WINDOW_SIZE - 1ul);
+    if (!bias && base != SOLIN_LINUX_GNU_BASE && base != SOLIN_LINUX_LLD_BASE)
+        return false;
+    if (bias && elf->e_entry >= SOLIN_LINUX_IMAGE_LIMIT)
         return false;
 
-    struct program parsed = {.base = base, .entry = elf->e_entry, .abi = PROGRAM_LINUX,
+    struct program parsed = {.base = base, .entry = bias + elf->e_entry, .abi = PROGRAM_LINUX,
                              .phnum = elf->e_phnum};
     size_t phdr_size = elf->e_phnum * sizeof(Elf64_Phdr);
     uintptr_t declared_phdr = 0;
-    bool has_entry = false, has_stack = false, has_phdr = false;
+    bool has_entry = false, has_stack = false, has_phdr = false, has_dynamic = false;
     for (unsigned i = 0; i < elf->e_phnum; ++i) {
         Elf64_Phdr segment = program_header(image, elf, i);
         if (segment.p_type == TYPE_NULL)
@@ -156,20 +165,46 @@ static inline bool program_parse_linux(const uint8_t *image, size_t size,
 
         switch (segment.p_type) {
         case PT_LOAD:
+            has_entry |= program_entry_in(elf, &segment);
+            if (bias && (segment.p_vaddr >= SOLIN_LINUX_IMAGE_LIMIT ||
+                         (segment.p_align > 1 && (bias & (segment.p_align - 1)))))
+                return false;
+            segment.p_vaddr += bias;
             if (parsed.segment_count == PROGRAM_SEGMENTS_MAX || !program_load_range(&segment, &parsed))
                 return false;
             program_add_segment(&parsed, image, &segment);
-            has_entry |= program_entry_in(elf, &segment);
+            uintptr_t end = program_page_end(segment.p_vaddr + segment.p_memsz);
+            if (end > parsed.image_end)
+                parsed.image_end = end;
             if (elf->e_phoff >= segment.p_offset && phdr_size <= segment.p_filesz &&
                 elf->e_phoff - segment.p_offset <= segment.p_filesz - phdr_size)
                 parsed.phdr = segment.p_vaddr + (elf->e_phoff - segment.p_offset);
             break;
         case TYPE_PHDR:
             if (has_phdr || segment.p_offset != elf->e_phoff || segment.p_filesz != phdr_size ||
-                segment.p_memsz != phdr_size)
+                segment.p_memsz != phdr_size || (bias && segment.p_vaddr >= SOLIN_LINUX_IMAGE_LIMIT))
                 return false;
             has_phdr = true;
-            declared_phdr = segment.p_vaddr;
+            declared_phdr = segment.p_vaddr + bias;
+            break;
+        case TYPE_INTERP: {
+            if (interpreter || parsed.interpreter || segment.p_filesz < 2 ||
+                segment.p_filesz > PROGRAM_INTERPRETER_MAX)
+                return false;
+            const char *path = (const char *)image + segment.p_offset;
+            if (path[0] != '/' || path[segment.p_filesz - 1])
+                return false;
+            for (size_t j = 1; j + 1 < segment.p_filesz; ++j) {
+                if (!path[j])
+                    return false;
+            }
+            parsed.interpreter = path;
+            break;
+        }
+        case TYPE_DYNAMIC:
+            if (has_dynamic || !segment.p_filesz || segment.p_filesz > segment.p_memsz)
+                return false;
+            has_dynamic = true;
             break;
         case TYPE_GNU_STACK:
             if (has_stack || (segment.p_flags & ~(PF_R | PF_W)) || segment.p_filesz || segment.p_memsz)
@@ -177,36 +212,48 @@ static inline bool program_parse_linux(const uint8_t *image, size_t size,
             has_stack = true;
             break;
         case TYPE_NOTE:
+        case TYPE_TLS:
+        case TYPE_GNU_EH_FRAME:
+        case TYPE_GNU_RELRO:
+        case TYPE_GNU_PROPERTY:
             break;
         default:
-            /* Dynamic loading, TLS and other segment types are unsupported. */
             return false;
         }
     }
 
-    if (!has_entry || (has_phdr && (!parsed.phdr || declared_phdr != parsed.phdr)))
+    if (!has_entry || (has_phdr && (!parsed.phdr || declared_phdr != parsed.phdr)) ||
+        (has_dynamic != (interpreter || parsed.interpreter != NULL)) ||
+        (bias && !has_dynamic) || (has_dynamic && !parsed.phdr))
         return false;
     *program = parsed;
+    return true;
+}
+
+static inline bool program_elf_header(const uint8_t *image, size_t size, Elf64_Ehdr *elf)
+{
+    if (size < sizeof(*elf))
+        return false;
+    memcpy(elf, image, sizeof(*elf));
+    const unsigned char *id = elf->e_ident;
+    if (id[0] != 0x7f || id[1] != 'E' || id[2] != 'L' || id[3] != 'F' ||
+        id[EI_CLASS] != ELFCLASS64 || id[EI_DATA] != ELFDATA2LSB ||
+        id[EI_VERSION] != EV_CURRENT || elf->e_version != EV_CURRENT ||
+        (elf->e_type != ET_EXEC && elf->e_type != ET_DYN) ||
+        elf->e_machine != EM_AARCH64 || (elf->e_entry & 3) ||
+        elf->e_ehsize != sizeof(*elf) || elf->e_phentsize != sizeof(Elf64_Phdr) ||
+        elf->e_phnum == 0 || elf->e_phnum > PROGRAM_HEADERS_MAX || elf->e_phoff > size ||
+        elf->e_phnum * sizeof(Elf64_Phdr) > size - elf->e_phoff)
+        return false;
     return true;
 }
 
 static inline bool solin_program_parse(const uint8_t *image, size_t size, struct program *program)
 {
     Elf64_Ehdr elf;
-    if (size < sizeof(elf))
-        return false;
-    memcpy(&elf, image, sizeof(elf));
-    const unsigned char *id = elf.e_ident;
-    if (id[0] != 0x7f || id[1] != 'E' || id[2] != 'L' || id[3] != 'F' ||
-        id[EI_CLASS] != ELFCLASS64 || id[EI_DATA] != ELFDATA2LSB ||
-        id[EI_VERSION] != EV_CURRENT || elf.e_version != EV_CURRENT ||
-        elf.e_type != ET_EXEC || elf.e_machine != EM_AARCH64 || (elf.e_entry & 3) ||
-        elf.e_ehsize != sizeof(elf) || elf.e_phentsize != sizeof(Elf64_Phdr) ||
-        elf.e_phnum == 0 || elf.e_phnum > PROGRAM_HEADERS_MAX || elf.e_phoff > size ||
-        elf.e_phnum * sizeof(Elf64_Phdr) > size - elf.e_phoff)
-        return false;
-
-    return program_parse_native(image, size, &elf, program) || program_parse_linux(image, size, &elf, program);
+    return program_elf_header(image, size, &elf) &&
+           ((elf.e_type == ET_EXEC && program_parse_native(image, size, &elf, program)) ||
+            program_parse_linux(image, size, &elf, SOLIN_LINUX_PIE_BASE, false, program));
 }
 
 #endif

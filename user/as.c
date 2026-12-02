@@ -577,13 +577,27 @@ static int literal_load(struct assembler *as, struct register_operand rt, char *
     return instruction(as, (rt.width == 64 ? 0x58000000u : 0x18000000u) | (unsigned)rt.number);
 }
 
+static int memory_register(char *s, int pair, struct register_operand *out)
+{
+    if (!pair || *s != 'q')
+        return reg(s, out);
+    long n;
+    ++s;
+    if (!digit(*s) || !number(&s, &n) || *s || n < 0 || n > 31)
+        return 0;
+    out->number = (int)n;
+    out->width = 128;
+    out->stack = 0;
+    return 1;
+}
+
 static int memory(struct assembler *as, const char *op, char **a, int n)
 {
     int pair = equal(op, "ldp") || equal(op, "stp");
     int load = *op == 'l';
     int base_index = pair ? 2 : 1;
     struct register_operand rt, rt2, rn;
-    if (n < base_index + 1 || n > base_index + 2 || !reg(a[0], &rt) || rt.stack)
+    if (n < base_index + 1 || n > base_index + 2 || !memory_register(a[0], pair, &rt) || rt.stack)
         return fail(as, "invalid load/store operands");
     char *address = a[base_index];
     if (load && !pair && n == 2 && *address != '[') {
@@ -592,7 +606,7 @@ static int memory(struct assembler *as, const char *op, char **a, int n)
         return branch(as, (rt.width == 64 ? 0x58000000u : 0x18000000u) |
                       (unsigned)rt.number, LD_PREL_LO19, address);
     }
-    if (pair && (!reg(a[1], &rt2) || rt2.stack || rt.width != rt2.width))
+    if (pair && (!memory_register(a[1], pair, &rt2) || rt2.stack || rt.width != rt2.width))
         return fail(as, "invalid register pair");
     long len = length(address);
     int post = n == base_index + 2;
@@ -614,7 +628,7 @@ static int memory(struct assembler *as, const char *op, char **a, int n)
         if (offset % scale || !bits_fit(offset / scale, 7))
             return fail(as, "register pair offset out of range");
         unsigned encoding = post ? 0x28800000 : pre ? 0x29800000 : 0x29000000;
-        return instruction(as, encoding | (rt.width == 64 ? 0x80000000u : 0) |
+        return instruction(as, encoding | (rt.width == 128 ? 0x84000000u : rt.width == 64 ? 0x80000000u : 0) |
                                (unsigned)load << 22 | ((unsigned)(offset / scale) & 127) << 15 |
                                (unsigned)rt2.number << 10 | registers);
     }
@@ -640,7 +654,7 @@ static int system_instruction(struct assembler *as, const char *op, char **a, in
         {"vbar_el1", 0xc600}, {"mair_el1", 0xc510}, {"tcr_el1", 0xc102},
         {"sctlr_el1", 0xc080}, {"cpacr_el1", 0xc082}, {"cntv_tval_el0", 0xdf18},
         {"cntv_ctl_el0", 0xdf19}, {"cntpct_el0", 0xdf01}, {"cntfrq_el0", 0xdf00},
-        {"esr_el1", 0xc290}
+        {"esr_el1", 0xc290}, {"fpcr", 0xda20}, {"fpsr", 0xda21}
     };
     if (n != 2)
         return fail(as, "invalid system register operands");

@@ -162,6 +162,19 @@ static int install_kernel(const char *path, bool seed)
     return 0;
 }
 
+/* Kernel trials and managed releases own the boot tree. The data importer
+   accepts normalized paths from store_lookup, including paths using "..". */
+static bool inside_boot_tree(const struct path *path)
+{
+    const char *name = path->name;
+    unsigned parent = path->parent;
+    while (parent != ROOT_SLOT) {
+        name = store_files()[parent].name;
+        parent = store_parent(parent);
+    }
+    return !strcmp(name, "boot");
+}
+
 int main(int argc, char **argv)
 {
     if (argc >= 2 && strcmp(argv[1], "create") == 0 && (argc == 3 || argc == 4))
@@ -197,11 +210,12 @@ int main(int argc, char **argv)
         return 0;
     }
     if (argc == 3 && strcmp(argv[1], "mark-release") == 0)
-        return store_set_system_release(12) && fclose(disk) == 0 ? 0 : error("Cannot mark system release.");
+        return store_set_system_release(13) && fclose(disk) == 0 ? 0 : error("Cannot mark system release.");
     if (argc == 5 && strcmp(argv[1], "rename") == 0)
         return rename_file(argv[3], argv[4]);
     bool directory = strcmp(argv[1], "mkdir") == 0;
-    bool replace_source = strcmp(argv[1], "replace-source") == 0;
+    bool install_file = strcmp(argv[1], "install-file") == 0;
+    bool replace_source = install_file || strcmp(argv[1], "replace-source") == 0;
     bool regular = strcmp(argv[1], "source") == 0 || replace_source;
     bool boot_program = strcmp(argv[1], "seed-boot") == 0;
     bool preserve = boot_program || (regular && !replace_source) || directory || strcmp(argv[1], "seed") == 0;
@@ -216,6 +230,8 @@ int main(int argc, char **argv)
     const char *reason = store_lookup(name, directory, &path);
     if (reason)
         return error(reason);
+    if (install_file && (inside_boot_tree(&path) || store_program_size(path.slot)))
+        return error("Choose a data file outside the boot tree.");
     if (extract) {
         if (path.slot == NO_SLOT || store_directory(path.slot))
             return 3;
@@ -233,7 +249,14 @@ int main(int argc, char **argv)
         }
         if (preserve)
             return 0;
-        if (store_directory(path.slot) || (!replace_source && !store_program_size(path.slot)))
+        /* Linux images above the native executable limit use an ordinary extent
+           so older kernels can still mount this disk after a trial rollback. */
+        struct program previous;
+        int previous_size = (!regular && store_file_size(path.slot) > PROGRAM_MAX)
+            ? store_read_file(path.slot, input, sizeof(input)) : -1;
+        bool linux_image = previous_size > 0 && program_parse(input, previous_size, &previous) &&
+                           previous.abi == PROGRAM_LINUX;
+        if (store_directory(path.slot) || (!replace_source && !store_program_size(path.slot) && !linux_image))
             return error("An existing file or directory already has that name.");
     } else if (store_full()) {
         return error("Storage is full.");
@@ -246,14 +269,14 @@ int main(int argc, char **argv)
     FILE *source = fopen(argv[4], "rb");
     if (!source)
         return error("Cannot open input.");
-    size_t size = fread(input, 1, regular ? FILE_MAX : PROGRAM_MAX, source);
+    size_t size = fread(input, 1, FILE_MAX, source);
     if (fgetc(source) != EOF || ferror(source))
-        return error(regular ? "Unreadable input or file exceeds 2 MiB."
-                             : "Unreadable input or executable exceeds 512 KiB.");
+        return error("Unreadable input or file exceeds 2 MiB.");
     struct program program;
-    if (!regular && !program_parse(input, size, &program))
-        return error("Unsupported executable. Supply a native Solin ELF or a supported static Linux AArch64 ELF.");
-    if (!store_write_file(&path, input, size, !regular, now))
+    if (!regular && (!program_parse(input, size, &program) ||
+                     (size > PROGRAM_MAX && program.abi != PROGRAM_LINUX)))
+        return error("Unsupported executable. Supply a native Solin ELF or a supported Linux AArch64 ELF.");
+    if (!store_write_file(&path, input, size, !regular && size <= PROGRAM_MAX, now))
         return error(store_out_of_space() ? "Storage is full." : "File installation failed.");
     if (fclose(disk) != 0)
         return error("File installation failed.");

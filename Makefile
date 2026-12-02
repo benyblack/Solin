@@ -43,3 +43,12 @@ endif
 	docker run --rm --platform linux/arm64 --network none -v "$(SOLIN_VOLUME):/data" \
 		$(PROGRAM_MOUNT) \
 		solin-vm install "$$NAME" $(PROGRAM_INPUT)
+
+.PHONY: install-file
+export FILE
+install-file:
+	@test -n "$$FILE" && test -f "$$FILE" && test -r "$$FILE" || { echo "Supply an existing library or data file with FILE=path." >&2; exit 1; }
+	$(MAKE) build
+	docker run --rm --platform linux/arm64 --network none -v "$(SOLIN_VOLUME):/data" \
+		--mount "type=bind,source=$$(realpath "$$FILE"),target=/input,readonly" \
+		solin-vm install-file "$$NAME" /input

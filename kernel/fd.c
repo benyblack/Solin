@@ -11,7 +11,7 @@
 
 enum { DESCRIPTION_COUNT = SOLIN_PROCESS_MAX * SOLIN_FD_MAX, PIPE_COUNT = 16, PIPE_BYTES = 4096 };
 enum fd_kind {
-    REGULAR, CONSOLE_IN, CONSOLE_OUT, PIPE_IN, PIPE_OUT, UDP_SOCKET, TCP_SOCKET, SERVICE_LOG
+    REGULAR, DIRECTORY, CONSOLE_IN, CONSOLE_OUT, PIPE_IN, PIPE_OUT, UDP_SOCKET, TCP_SOCKET, SERVICE_LOG
 };
 
 struct pipe {
@@ -29,9 +29,9 @@ struct service_log {
    pipe endpoint with the parent and any other process that inherited it. */
 struct fd_description {
     enum fd_kind kind;
-    unsigned refs;
+    unsigned refs, flags;
     union {
-        struct { unsigned slot, offset, flags; } file;
+        struct { uint64_t offset; unsigned slot; uint32_t modified; bool executable; } file;
         struct pipe *pipe;
         struct udp_socket *udp;
         struct tcp_socket *tcp;
@@ -43,7 +43,7 @@ static struct fd_description descriptions[DESCRIPTION_COUNT];
 static struct pipe pipes[PIPE_COUNT];
 static struct service_log service_logs[SOLIN_SERVICE_MAX];
 static struct fd_description console_in = {.kind = CONSOLE_IN};
-static struct fd_description console_out = {.kind = CONSOLE_OUT};
+static struct fd_description console_out = {.kind = CONSOLE_OUT, .flags = SOLIN_FD_WRONLY};
 
 static struct fd_description *lookup(const struct fd_table *table, int fd)
 {
@@ -96,16 +96,26 @@ bool fd_inherit(struct fd_table *dest, const struct fd_table *source, const int 
     return true;
 }
 
+void fd_clone(struct fd_table *dest, const struct fd_table *source)
+{
+    *dest = *source;
+    for (int i = 0; i < SOLIN_FD_MAX; ++i)
+        if (dest->entries[i] && !is_console(dest->entries[i]))
+            ++dest->entries[i]->refs;
+}
+
 long fd_close(struct fd_table *table, int fd)
 {
     struct fd_description *description = lookup(table, fd);
     if (!description)
         return SOLIN_FD_BAD_FD;
     table->entries[fd] = NULL;
+    table->close_on_exec[fd] = false;
     if (is_console(description) || --description->refs)
         return 0;
     switch (description->kind) {
-    case REGULAR: store_stream_drop(description->file.slot); break;
+    case REGULAR:
+    case DIRECTORY: store_stream_drop(description->file.slot); break;
     case PIPE_IN: description->pipe->reader = false; break;
     case PIPE_OUT: description->pipe->writer = false; break;
     case UDP_SOCKET: udp_close(description->udp); break;
@@ -115,6 +125,13 @@ long fd_close(struct fd_table *table, int fd)
     return 0;
 }
 
+void fd_close_on_exec(struct fd_table *table)
+{
+    for (int i = 0; i < SOLIN_FD_MAX; ++i)
+        if (table->close_on_exec[i])
+            fd_close(table, i);
+}
+
 void fd_close_all(struct fd_table *table)
 {
     for (int i = 0; i < SOLIN_FD_MAX; ++i)
@@ -122,13 +139,8 @@ void fd_close_all(struct fd_table *table)
             fd_close(table, i);
 }
 
-static long open_path(struct fd_table *table, const struct path *path, unsigned long flags)
+long fd_open_file(struct fd_table *table, const struct path *path, unsigned flags)
 {
-    const unsigned access = SOLIN_FD_WRONLY | SOLIN_FD_RDWR;
-    const unsigned modes = SOLIN_FD_CREAT | SOLIN_FD_TRUNC | SOLIN_FD_APPEND;
-    if ((flags & ~(unsigned long)(access | modes)) || (flags & access) == access ||
-        ((flags & (SOLIN_FD_TRUNC | SOLIN_FD_APPEND)) && !(flags & access)))
-        return SOLIN_FILE_INVALID;
     if (store_directory(path->slot))
         return SOLIN_FILE_IS_DIRECTORY;
     if (path->slot == NO_SLOT && !(flags & SOLIN_FD_CREAT))
@@ -154,10 +166,123 @@ static long open_path(struct fd_table *table, const struct path *path, unsigned 
     }
     if (!store_stream_hold(slot))
         return SOLIN_FILE_IO;
-    *description = (struct fd_description){.kind = REGULAR, .refs = 1,
-        .file = {.slot = slot, .flags = flags}};
+    *description = (struct fd_description){.kind = REGULAR, .refs = 1, .flags = flags,
+        .file = {.slot = slot, .modified = store_modified(slot), .executable = store_executable(slot)}};
     table->entries[fd] = description;
     return fd;
+}
+
+long fd_open_directory(struct fd_table *table, unsigned slot, unsigned flags)
+{
+    int fd = find_fd(table, 0);
+    struct fd_description *description = find_description(0);
+    if (fd < 0 || !description)
+        return SOLIN_FD_TABLE_FULL;
+    if (!store_directory_hold(slot))
+        return SOLIN_FILE_NOT_DIRECTORY;
+    *description = (struct fd_description){.kind = DIRECTORY, .refs = 1, .flags = flags,
+        .file = {.slot = slot, .modified = store_modified(slot)}};
+    table->entries[fd] = description;
+    return fd;
+}
+
+static long duplicate_description(struct fd_table *table, struct fd_description *description, int dest)
+{
+    if (!is_console(description))
+        ++description->refs;
+    table->entries[dest] = description;
+    return dest;
+}
+
+long fd_dup(struct fd_table *table, int fd, int start)
+{
+    struct fd_description *description = lookup(table, fd);
+    if (!description)
+        return SOLIN_FD_BAD_FD;
+    if (start < 0 || start >= SOLIN_FD_MAX)
+        return SOLIN_FILE_INVALID;
+    int dest = find_fd(table, start);
+    return dest < 0 ? SOLIN_FD_TABLE_FULL : duplicate_description(table, description, dest);
+}
+
+long fd_dup_to(struct fd_table *table, int fd, int dest)
+{
+    struct fd_description *description = lookup(table, fd);
+    if (!description || dest < 0 || dest >= SOLIN_FD_MAX)
+        return SOLIN_FD_BAD_FD;
+    if (fd == dest)
+        return dest;
+    fd_close(table, dest);
+    return duplicate_description(table, description, dest);
+}
+
+long fd_get_info(const struct fd_table *table, int fd, struct fd_info *info)
+{
+    const struct fd_description *description = lookup(table, fd);
+    if (!description)
+        return SOLIN_FD_BAD_FD;
+    *info = (struct fd_info){.slot = NO_SLOT};
+    switch (description->kind) {
+    case REGULAR:
+        info->type = FD_FILE;
+        info->size = store_stream_size(description->file.slot);
+        info->executable = description->file.executable;
+        break;
+    case DIRECTORY: info->type = FD_DIRECTORY; break;
+    case CONSOLE_IN:
+    case CONSOLE_OUT: info->type = FD_TERMINAL; break;
+    case PIPE_IN:
+    case PIPE_OUT: info->type = FD_PIPE; break;
+    case UDP_SOCKET:
+    case TCP_SOCKET: info->type = FD_SOCKET; break;
+    case SERVICE_LOG: info->type = FD_LOG; break;
+    }
+    if (info->type == FD_FILE || info->type == FD_DIRECTORY) {
+        info->slot = description->file.slot;
+        info->modified = info->slot < FILE_COUNT && !store_files()[info->slot].name[0]
+            ? description->file.modified : store_modified(info->slot);
+    }
+    return 0;
+}
+
+long fd_get_flags(const struct fd_table *table, int fd)
+{
+    struct fd_description *description = lookup(table, fd);
+    return description ? (long)description->flags : SOLIN_FD_BAD_FD;
+}
+
+long fd_set_flags(struct fd_table *table, int fd, unsigned flags)
+{
+    struct fd_description *description = lookup(table, fd);
+    if (!description)
+        return SOLIN_FD_BAD_FD;
+    const unsigned mutable_flags = SOLIN_FD_APPEND | FD_NONBLOCK;
+    description->flags = (description->flags & ~mutable_flags) | (flags & mutable_flags);
+    return 0;
+}
+
+long fd_seek(struct fd_table *table, int fd, int64_t offset, unsigned whence)
+{
+    struct fd_description *description = lookup(table, fd);
+    if (!description)
+        return SOLIN_FD_BAD_FD;
+    if (description->kind != REGULAR && description->kind != DIRECTORY)
+        return FD_NOT_SEEKABLE;
+    uint64_t position;
+    switch (whence) {
+    case 0: position = 0; break;
+    case 1: position = description->file.offset; break;
+    case 2:
+        position = description->kind == DIRECTORY ? FILE_COUNT + 2u :
+            store_stream_size(description->file.slot);
+        break;
+    default: return SOLIN_FILE_INVALID;
+    }
+    uint64_t next = position + (uint64_t)offset;
+    if (next > UINT64_MAX >> 1)
+        return SOLIN_FILE_INVALID;
+    description->file.offset = next;
+    return next;
 }
 
 long fd_pipe(struct fd_table *table, int out[2])
@@ -176,7 +301,8 @@ long fd_pipe(struct fd_table *table, int out[2])
         pipe->reader = pipe->writer = true;
         pipe->head = pipe->length = 0;
         *input = (struct fd_description){.kind = PIPE_IN, .refs = 1, .pipe = pipe};
-        *output = (struct fd_description){.kind = PIPE_OUT, .refs = 1, .pipe = pipe};
+        *output = (struct fd_description){.kind = PIPE_OUT, .refs = 1, .flags = SOLIN_FD_WRONLY,
+            .pipe = pipe};
         table->entries[reader] = input;
         table->entries[writer] = output;
         out[0] = reader;
@@ -192,7 +318,7 @@ long fd_service_log_open(struct fd_table *table, unsigned index)
     struct fd_description *description = find_description(0);
     if (fd < 0 || !description)
         return SOLIN_FD_TABLE_FULL;
-    *description = (struct fd_description){.kind = SERVICE_LOG, .refs = 1,
+    *description = (struct fd_description){.kind = SERVICE_LOG, .refs = 1, .flags = SOLIN_FD_WRONLY,
         .log = &service_logs[index]};
     table->entries[fd] = description;
     return fd;
@@ -276,8 +402,10 @@ long fd_read(struct fd_table *table, int fd, void *buffer, size_t count, bool co
     struct fd_description *description = lookup(table, fd);
     if (!description || description->kind == CONSOLE_OUT || description->kind == PIPE_OUT ||
         description->kind == UDP_SOCKET || description->kind == SERVICE_LOG ||
-        (description->kind == REGULAR && (description->file.flags & SOLIN_FD_WRONLY)))
+        (description->kind == REGULAR && (description->flags & SOLIN_FD_WRONLY)))
         return SOLIN_FD_BAD_FD;
+    if (description->kind == DIRECTORY)
+        return SOLIN_FILE_IS_DIRECTORY;
     if (!count)
         return 0;
     if (description->kind == CONSOLE_IN) {
@@ -290,21 +418,35 @@ long fd_read(struct fd_table *table, int fd, void *buffer, size_t count, bool co
     if (description->kind == TCP_SOCKET)
         return tcp_read(description->tcp, buffer, count);
 
+    long bytes = fd_file_pread(table, fd, buffer, count, description->file.offset);
+    if (bytes > 0)
+        description->file.offset += bytes;
+    return bytes;
+}
+
+long fd_file_pread(struct fd_table *table, int fd, void *buffer, size_t count, uint64_t offset)
+{
+    struct fd_description *description = lookup(table, fd);
+    if (!description || (description->flags & SOLIN_FD_WRONLY))
+        return SOLIN_FD_BAD_FD;
+    if (description->kind == DIRECTORY)
+        return SOLIN_FILE_IS_DIRECTORY;
+    if (description->kind != REGULAR)
+        return FD_NOT_SEEKABLE;
+    if (offset >= FILE_MAX)
+        return 0;
     if (count > FILE_MAX)
         count = FILE_MAX;
-    int bytes = store_stream_read(description->file.slot, buffer, description->file.offset, count);
-    if (bytes < 0)
-        return SOLIN_FILE_IO;
-    description->file.offset += bytes;
-    return bytes;
+    int bytes = store_stream_read(description->file.slot, buffer, offset, count);
+    return bytes < 0 ? SOLIN_FILE_IO : bytes;
 }
 
 static struct fd_description *writable_description(const struct fd_table *table, int fd)
 {
     struct fd_description *description = lookup(table, fd);
     if (!description || description->kind == CONSOLE_IN || description->kind == PIPE_IN ||
-        description->kind == UDP_SOCKET ||
-        (description->kind == REGULAR && !(description->file.flags & (SOLIN_FD_WRONLY | SOLIN_FD_RDWR))))
+        description->kind == UDP_SOCKET || description->kind == DIRECTORY ||
+        (description->kind == REGULAR && !(description->flags & (SOLIN_FD_WRONLY | SOLIN_FD_RDWR))))
         return NULL;
     return description;
 }
@@ -336,7 +478,7 @@ long fd_write(struct fd_table *table, int fd, const void *buffer, size_t count)
     }
 
     unsigned slot = description->file.slot;
-    unsigned offset = (description->file.flags & SOLIN_FD_APPEND) ?
+    uint64_t offset = (description->flags & SOLIN_FD_APPEND) ?
         store_stream_size(slot) : description->file.offset;
     if (offset >= FILE_MAX)
         return SOLIN_FILE_FULL;
@@ -377,7 +519,12 @@ long fd_syscall(struct fd_table *table, unsigned long call, uintptr_t a0, uintpt
         if (a1 != SOLIN_FD_RDONLY &&
             (kernel_boot_protected(&path) || store_package_protected(&path)))
             return SOLIN_FILE_BUSY;
-        return open_path(table, &path, a1);
+        const unsigned access = SOLIN_FD_WRONLY | SOLIN_FD_RDWR;
+        const unsigned modes = SOLIN_FD_CREAT | SOLIN_FD_TRUNC | SOLIN_FD_APPEND;
+        if ((a1 & ~(unsigned long)(access | modes)) || (a1 & access) == access ||
+            ((a1 & (SOLIN_FD_TRUNC | SOLIN_FD_APPEND)) && !(a1 & access)))
+            return SOLIN_FILE_INVALID;
+        return fd_open_file(table, &path, a1);
     }
     if (call == SOLIN_SYS_FD_PIPE) {
         int pair[2];

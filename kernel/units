@@ -7,6 +7,7 @@ kernel/ipv4.c
 kernel/udp.c
 kernel/tcp.c
 kernel/fd.c
+kernel/linux_files.c
 kernel/file_syscalls.c
 kernel/kernel.c
 kernel/kernel_boot.c

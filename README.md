@@ -272,7 +272,46 @@ solin# pkg digest /linux-hello
 
 The digest should match the Linux result. The shell can also redirect the program's output to a file or pipe it into a native Solin command, for example `./linux-hello | cat`.
 
-This first Linux ABI supports little-endian static AArch64 `ET_EXEC` files with integer instructions and Linux `write`, `exit`, and `exit_group` system calls. Other Linux system calls return `-ENOSYS`. Loadable segments must fit below the stack and guard page in a single 2 MiB window starting at `0x400000` or `0x200000`. The loader accepts read-only, read/execute, and read/write segments on distinct pages. Dynamically linked programs, PIE, TLS, and programs that require a full Linux C runtime are outside this subset.
+### Run a dynamically linked Linux program and BusyBox
+
+Solin can also start a little-endian ARM64 Linux executable that names a musl interpreter. The kernel reads the executable and interpreter from SolinFS, maps both into the process, builds the Linux startup stack, and enters the interpreter. Musl opens the program's shared libraries and resolves their symbols. Replacing a library takes effect on the next launch.
+
+To try the same binaries used in the tests, build the fixtures on the host. This exports a Linux-compiled executable, two libraries with the same `libgreet.so` name, and the original ARM64 BusyBox and musl loader from a pinned Alpine image. These files are optional additions to a Solin disk.
+
+```sh
+docker build --platform linux/arm64 -f tests/linux_dynamic.Dockerfile \
+  --output type=local,dest=/tmp/solin-linux tests
+```
+
+On a fresh Solin disk, run `mkdir /lib` at the Solin prompt, then `poweroff`. Import the files from the host into the same volume.
+
+```sh
+make install-file NAME=/lib/ld-musl-aarch64.so.1 FILE=/tmp/solin-linux/ld-musl-aarch64.so.1
+make install-file NAME=/lib/libgreet.so FILE=/tmp/solin-linux/libgreet1.so
+make install-file NAME=/lib/next.so FILE=/tmp/solin-linux/libgreet2.so
+make install NAME=/bin/dhello PROGRAM=/tmp/solin-linux/dhello
+make install NAME=/bin/busybox PROGRAM=/tmp/solin-linux/busybox
+make run
+```
+
+```text
+solin# run /bin/dhello
+Hello from libgreet v1
+Program exited with status 7
+solin# mv /lib/next.so /lib/libgreet.so
+solin# run /bin/dhello
+Hello from libgreet v2
+Program exited with status 7
+solin# echo hello > /message
+solin# busybox cat /message
+hello
+solin# busybox sh -c '/bin/busybox cat /message | /bin/busybox wc -c'
+6
+```
+
+`busybox ls -1 --color=never /lib` lists the installed loader and library. Both the replacement and the executables survive a cold boot.
+
+**Compatibility limits.** The VM defaults to 128 MiB of RAM. The process pool and image staging area require a VM configured with at least 100 MiB. Each Linux process has an 8 MiB address window. The kernel supports fixed-address executables at the GNU and LLD layouts, position-independent executables with an interpreter, private file and anonymous mappings, a guarded stack, single-thread TLS, and ARM64 floating-point and vector registers. It translates file descriptors, directory reads, pipes, fork-style `clone`, `execve`, `wait4`, and the one-argument child-exit signal handler used by BusyBox's noninteractive shell. SolinFS path and file limits still apply. Unknown Linux system calls return `-ENOSYS`. Threads, shared mappings, general signal handling, Linux sockets, and Linux device files remain outside this subset. Glibc programs and the full BusyBox applet collection are unverified.
 
 ## Background jobs
 
@@ -589,7 +628,7 @@ Installation validates the kernel, `init`, the shell, and 20 utility executables
 
 ## Filesystem
 
-The first 128 MiB of the sparse VirtIO disk hold the Solin filesystem, including the installed kernels in `/boot/kernel-a.elf` and `/boot/kernel-b.elf`. Two 512-byte boot records after the filesystem track the selected kernel and trial status. It allocates 4 KiB blocks for directory metadata, file indexes, and file contents as they are needed. Directory pages grow in groups of 16 entries, up to 2,048 named entries in this implementation. Regular files can reach 2 MiB. Executables are limited to 512 KiB by the loader. Each path component can be up to 31 characters. The shell accepts lines up to 2,047 bytes, and a single path argument to a syscall is limited to 191 bytes.
+The first 128 MiB of the sparse VirtIO disk hold the Solin filesystem, including the installed kernels in `/boot/kernel-a.elf` and `/boot/kernel-b.elf`. Two 512-byte boot records after the filesystem track the selected kernel and trial status. It allocates 4 KiB blocks for directory metadata, file indexes, and file contents as they are needed. Directory pages grow in groups of 16 entries, up to 2,048 named entries in this implementation. Regular files can reach 2 MiB. Native executables are limited to 512 KiB. Supported Linux images can use the full 2 MiB file limit. Larger Linux executables use regular file extents, which keeps the disk readable by earlier kernels. Each path component can be up to 31 characters. The shell accepts lines up to 2,047 bytes, and a single path argument to a syscall is limited to 191 bytes.
 
 To save a replacement atomically, write it to a temporary path and then use `mv` to replace the destination. After a power loss, the destination contains the complete old file or the complete new file. Open descriptors for a replaced file continue to access the original contents.
 
@@ -651,6 +690,7 @@ python3 tests/service_backup.py
 python3 tests/service_restore.py
 python3 tests/restore_recovery.py
 python3 tests/linux_compat.py
+python3 tests/linux_dynamic.py
 ```
 
 The two signing tests use OpenSSL 3 as an independent implementation. If the default `openssl` is LibreSSL, set `OPENSSL` to the OpenSSL 3 executable before running them.
@@ -661,7 +701,7 @@ The native toolchain tests compare two compiler generations, inspect the ELF obj
 
 The kernel build test edits the banner in Solin, compiles all units, boots a second VM with the resulting ELF, then stages a kernel that hangs before init. It verifies automatic rollback and reads a saved file afterward. With `--regressions`, it runs the earlier suites on fresh disks seeded with the guest-built kernel.
 
-The SDK and userland tests run the guest-built `ls`, check same-second edits and header dependencies, and exercise staged pipelines. The system release test cold-boots a guest-built kernel and shell, then tries a shell that exits before showing a prompt. It also interrupts the filesystem checkpoint that switches `/bin`, then checks the recovered commands and user files. To exercise a milestone-12, milestone-15, milestone-18, milestone-21, milestone-24, milestone-27, milestone-30, milestone-33, or milestone-36 disk upgrade, pass a Docker image built from that release to `python3 tests/system_upgrade.py IMAGE`.
+The SDK and userland tests run the guest-built `ls`, check same-second edits and header dependencies, and exercise staged pipelines. The system release test cold-boots a guest-built kernel and shell, then tries a shell that exits before showing a prompt. It also interrupts the filesystem checkpoint that switches `/bin`, then checks the recovered commands and user files. To exercise a milestone-12, milestone-15, milestone-18, milestone-21, milestone-24, milestone-27, milestone-30, milestone-33, milestone-36, or static Linux compatibility disk upgrade, pass a Docker image built from that release to `python3 tests/system_upgrade.py IMAGE`.
 
 The networking test connects two disposable VMs, sends Ethernet frames in both directions, rebuilds and boots both kernels inside Solin, and compiles the UDP tools in the guests. It checks full-size binary, odd-length, and empty datagrams, then verifies the packets and checksums from a capture of the private link.
 

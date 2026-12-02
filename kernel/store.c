@@ -732,7 +732,7 @@ static struct held_file *held_for(unsigned slot)
 
 static bool stage_unlink(unsigned slot)
 {
-    if (!refs[slot])
+    if (!refs[slot] || store_directory(slot))
         return true;
 
     for (unsigned i = 0; i < HELD_COUNT; ++i) {
@@ -886,6 +886,22 @@ int store_read_file(unsigned slot, void *buffer, unsigned capacity)
     unsigned size = store_file_size(slot);
     return capacity >= size && store_read_file_range(slot, buffer, 0, size) == (int)size
         ? (int)size : -1;
+}
+
+/* Large Linux images fit ordinary file extents on all disk revisions.
+   This header check supplies the directory mode. Exec validates every segment. */
+bool store_executable(unsigned slot)
+{
+    if (store_program_size(slot))
+        return true;
+    unsigned char header[20];
+    if (store_file_size(slot) <= PROGRAM_MAX ||
+        store_read_file_range(slot, header, 0, sizeof(header)) != sizeof(header))
+        return false;
+    return header[0] == 127 && header[1] == 'E' && header[2] == 'L' && header[3] == 'F' &&
+           header[4] == 2 && header[5] == 1 && header[6] == 1 &&
+           (header[16] == 2 || header[16] == 3) && !header[17] &&
+           header[18] == 183 && !header[19];
 }
 
 bool store_file_sha256(unsigned slot, unsigned char digest[PKG_DIGEST_SIZE])
@@ -2079,8 +2095,19 @@ bool store_stream_hold(unsigned slot)
     return true;
 }
 
+bool store_directory_hold(unsigned slot)
+{
+    if (!store_directory(slot))
+        return false;
+    if (slot != ROOT_SLOT)
+        ++refs[slot];
+    return true;
+}
+
 void store_stream_drop(unsigned slot)
 {
+    if (slot == ROOT_SLOT)
+        return;
     if (refs[slot] == 1)
         cancel_unlink(slot);
     --refs[slot];

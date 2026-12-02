@@ -35,6 +35,33 @@ long user_path(uintptr_t address, bool directory_suffix, struct path *path)
     return SOLIN_FILE_NAME_TOO_LONG;
 }
 
+long user_directory_path(unsigned cwd, uintptr_t address, size_t capacity)
+{
+    const struct file *files = store_files();
+    size_t length = 0;
+    for (unsigned slot = cwd; slot != ROOT_SLOT; slot = store_parent(slot))
+        length += 1 + strlen(files[slot].name);
+    if (!length)
+        length = 1;
+    if (capacity <= length)
+        return SOLIN_FILE_BUFFER_SMALL;
+    if (!user_range(address, length + 1, true))
+        return SOLIN_FILE_INVALID;
+
+    char *buffer = (void *)address;
+    size_t cursor = length;
+    buffer[cursor] = 0;
+    for (unsigned slot = cwd; slot != ROOT_SLOT; slot = store_parent(slot)) {
+        size_t bytes = strlen(files[slot].name);
+        cursor -= bytes;
+        memcpy(buffer + cursor, files[slot].name, bytes);
+        buffer[--cursor] = '/';
+    }
+    if (cwd == ROOT_SLOT)
+        buffer[0] = '/';
+    return length;
+}
+
 static unsigned directory_child(unsigned directory, unsigned index)
 {
     const struct file *files = store_files();
@@ -147,7 +174,7 @@ static long file_stat_call(unsigned slot, uintptr_t buffer, unsigned index)
         .size = store_file_size(slot),
         .modified = store_modified(slot),
         .kind = store_directory(slot) ? SOLIN_FILE_DIRECTORY :
-                store_program_size(slot) ? SOLIN_FILE_EXECUTABLE : SOLIN_FILE_DATA,
+                store_executable(slot) ? SOLIN_FILE_EXECUTABLE : SOLIN_FILE_DATA,
     };
     if (!user_range(buffer, sizeof(info), true))
         return SOLIN_FILE_INVALID;
