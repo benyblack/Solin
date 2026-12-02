@@ -21,6 +21,7 @@ bool ipv4_is_configured(void);
 void ipv4_poll_local(void);
 bool ipv4_receive(const void *frame, unsigned bytes);
 /* Returns SOLIN_NET_AGAIN while waiting for the next hop's ARP reply. */
+int ipv4_dhcp_broadcast(const void *payload, unsigned bytes);
 int ipv4_send(uint32_t destination, uint8_t protocol, const void *payload, unsigned bytes);
 
 /* State is zero-initialized by the caller and cancelled when its process exits. */

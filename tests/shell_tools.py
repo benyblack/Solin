@@ -43,10 +43,14 @@ class Console:
 
 
 @contextmanager
-def boot(volume, *, peer=None, link=None, capture=False):
+def boot(volume, *, peer=None, link=None, lan=None, capture=False):
     name = "solin-test-" + uuid.uuid4().hex
-    command = ["docker", "run", "--rm", "-i", "--name", name, "--network", "none", "-v", volume + ":/data"]
-    if peer:
+    command = ["docker", "run", "--rm", "-i", "--name", name, "--network",
+               "container:" + lan if lan else "none", "-v", volume + ":/data"]
+    if lan:
+        assert peer in ("lan-a", "lan-b") and not link
+        command.extend(["--device", "/dev/net/tun"])
+    elif peer:
         assert peer in ("peer-a", "peer-b") and link
         command.extend(["-v", link + ":/link"])
     command.append(IMAGE)

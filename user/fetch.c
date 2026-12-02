@@ -1,15 +1,18 @@
+#include "dns.h"
 #include "http-tools.h"
-#include "ipv4_text.h"
 #include "socket-tools.h"
 
-static const char *parse_url(const char *url, char host[22], struct solin_sockaddr_in *peer)
+enum { FETCH_AUTHORITY_SIZE = DNS_MAX_HOST_TEXT + sizeof(":65535") };
+
+static const char *parse_url(const char *url, char host[FETCH_AUTHORITY_SIZE], unsigned *host_size,
+                             uint16_t *port)
 {
     if (!http_prefix(url, "http://"))
         return 0;
     url += sizeof("http://") - 1;
     unsigned size = 0;
     while (url[size] && url[size] != '/') {
-        if (size == 21)
+        if (size == FETCH_AUTHORITY_SIZE - 1)
             return 0;
         host[size] = url[size];
         ++size;
@@ -26,15 +29,10 @@ static const char *parse_url(const char *url, char host[22], struct solin_sockad
     char *colon = host;
     while (*colon && *colon != ':')
         ++colon;
-    if (*colon) {
-        if (!socket_parse_port(colon + 1, &peer->port))
-            return 0;
-        *colon = '\0';
-    }
-    bool valid = parse_ipv4(host, &peer->address) && peer->address;
-    if (colon != host + size)
-        *colon = ':';
-    return valid ? path : 0;
+    *host_size = colon - host;
+    if (!*host_size || (*colon && !socket_parse_port(colon + 1, port)))
+        return 0;
+    return path;
 }
 
 static bool header_name_is(const char *name, const char *expected)
@@ -184,11 +182,24 @@ static bool save_response(struct http_reader *reader, unsigned long length, cons
 
 int main(int argc, char **argv)
 {
-    char host[22];
+    char host[FETCH_AUTHORITY_SIZE];
+    unsigned host_size;
     struct solin_sockaddr_in peer = {SOLIN_AF_INET, 80, 0};
-    const char *path = argc == 3 ? parse_url(argv[1], host, &peer) : 0;
+    const char *path = argc == 3 ? parse_url(argv[1], host, &host_size, &peer.port) : 0;
     if (!path) {
-        write_string(2, "Usage: fetch http://IPv4[:PORT]/path OUTPUT\n");
+        write_string(2, "Usage: fetch http://HOST[:PORT]/path OUTPUT\n");
+        return 1;
+    }
+    char separator = host[host_size];
+    host[host_size] = '\0';
+    enum dns_result resolved = dns_resolve_ipv4(host, &peer.address);
+    host[host_size] = separator;
+    if (resolved != DNS_OK) {
+        dns_print_error("fetch", resolved);
+        return 1;
+    }
+    if (!peer.address) {
+        write_string(2, "Usage: fetch http://HOST[:PORT]/path OUTPUT\n");
         return 1;
     }
     const char *output = output_name(argv[2]);

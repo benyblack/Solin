@@ -36,9 +36,55 @@ Once both prompts appear, try these commands in order.
 
 The same tools ship in `/bin` as `udp-send` and `udp-echo`. `build-userland` also rebuilds the network commands in `/ubuild/bin`. These optional commands are shared across kernel and core-userland trials. For binary data use `udp-send 10.0.0.2 9000 -f FILE`. It waits for the echo and compares the sender, length, and contents. Use Ctrl-C to interrupt a foreground client waiting for a reply. To stop the background server, pass its printed PID to `kill`.
 
-`netstat` shows the MAC address and Ethernet counters. `ifconfig` shows the current IPv4 settings. It accepts an optional on-link gateway, and `ifconfig down` clears the settings. Addresses are configured again after reboot. Solin resolves neighbors with ARP. `ping ADDRESS [TIMEOUT_MS]` sends one ICMP echo request with a timeout of 1–5,000 ms.
+`netstat` shows the MAC address and Ethernet counters. `ifconfig` shows the current IPv4 settings. It accepts an optional on-link gateway, and `ifconfig down` clears the settings. To restore addresses after reboot, save them in `/etc/network.conf`. Solin resolves neighbors with ARP. `ping HOST [TIMEOUT_MS]` sends one ICMP echo request with a timeout of 1–5,000 ms.
 
-Guest programs can include `<api.h>` and use `socket`, `bind`, `sendto`, `recvfrom`, and `fd_close`. Solin supports IPv4 unicast UDP payloads of 0–1,472 bytes on this link. Address and port fields in `struct solin_sockaddr_in` use host byte order. A receive consumes one datagram, truncates it to the supplied buffer, and sleeps if the bound socket has no queued data. Each socket can queue four datagrams.
+Guest programs can include `<api.h>` and use `socket`, `bind`, `sendto`, `recvfrom`, and `fd_close`. Solin supports IPv4 unicast UDP payloads of 0–1,472 bytes on this link. Address and port fields in `struct solin_sockaddr_in` use host byte order. A receive consumes one datagram, truncates it to the supplied buffer, and sleeps if the bound socket has no queued data. Each socket can queue four datagrams. `recvfrom_timeout` takes a timeout in milliseconds and returns `SOLIN_NET_TIMED_OUT` on expiry. A zero timeout polls once. The DHCP client uses a dedicated UDP socket mode for client port 68 and server port 67 so it can broadcast before it has an address.
+
+### Save network settings
+
+To keep the direct two-VM link configured after a cold boot, run this once on peer A. On peer B, use `10.0.0.2` in the same command.
+
+```text
+solin# write /etc/network.conf static 10.0.0.1 255.255.255.0
+solin# netup
+```
+
+The format is one line, `static ADDRESS NETMASK [GATEWAY [DNS]]` or `dhcp`. Use `0.0.0.0` for the gateway on a local subnet if you want to supply just a DNS server. Init runs `netup` before starting the shell. Static settings apply immediately. DHCP acquisition runs in the background. A missing NIC, missing file, or malformed setting still allows the shell to start.
+
+### Use DHCP and fetch by hostname
+
+For a LAN with DHCP and DNS, start `make lan` in one host terminal and leave it running. In two other terminals run `make lan-a` and `make lan-b`. The LAN helper runs dnsmasq and a Linux bridge inside a private Docker network namespace. The helper uses `NET_ADMIN` and all three containers use `/dev/net/tun` for the emulator links. The guests have separate persistent disks. The helper serves the local `solin.test` zone.
+
+On **both** Solin guests, save the DHCP mode once. It also applies on subsequent boots.
+
+```text
+solin# write /etc/network.conf dhcp
+solin# netup
+solin# ifconfig
+```
+
+Peer A receives `10.0.0.11`, peer B receives `10.0.0.2`, and the helper advertises `10.0.0.254` as gateway and DNS server. Once peer B has an address, start its file server.
+
+```text
+solin# mkdir /site
+solin# write /site/demo.c int main(void) { return 7; }
+solin# httpd 8080 /site > /http.log &
+```
+
+On peer A, look up the name and run the downloaded source.
+
+```text
+solin# lookup files.solin.test
+10.0.0.2
+solin# ping files.solin.test
+Reply from 10.0.0.2
+solin# fetch http://files.solin.test:8080/demo.c /demo.c
+solin# cc --user /demo.c -o /demo
+solin# run /demo
+Program exited with status 7
+```
+
+The DHCP client renews its lease, tries broadcast rebinding if its server stops answering, and clears the address, routes, and resolver settings on expiry. It keeps looking for a new lease. To switch to a static address, save the static line and run `netup` again. The active DNS server is recorded as `nameserver ADDRESS` in `/etc/resolv.conf`. The resolver queries one server for an IPv4 A record over UDP with a two-second reply timeout. It handles compressed answers and CNAMEs within the reply. A missing name and an unanswered query produce distinct errors. Numeric addresses bypass DNS.
 
 ### Send a TCP stream and fetch a file
 
@@ -71,7 +117,7 @@ solin# cc --user /demo.c -o /demo
 solin# run /demo
 ```
 
-The example program exits with status 7. The HTTP server serves regular files under the selected directory, handles one request at a time, and sends a content length. `fetch` accepts numeric IPv4 addresses and defaults to port 80. It replaces the output file with a single rename after receiving a complete successful response. If the client is killed mid-transfer, its hidden `.fetch-XX` staging directory can remain beside the destination. Subsequent downloads skip occupied names.
+The example program exits with status 7. The HTTP server serves regular files under the selected directory, handles one request at a time, and sends a content length. `fetch` accepts DNS hostnames and numeric IPv4 addresses and defaults to port 80. It replaces the output file with a single rename after receiving a complete successful response. If the client is killed mid-transfer, its hidden `.fetch-XX` staging directory can remain beside the destination. Subsequent downloads skip occupied names.
 
 In C, create a stream descriptor with `socket(SOLIN_AF_INET, SOLIN_SOCK_STREAM, SOLIN_IPPROTO_TCP)`. A server uses `bind`, `listen`, then `accept` to obtain a separate descriptor for each connection. A client uses `connect`. Both sides loop over `fd_read` and `fd_write` to handle partial transfers. After an orderly peer close, a reader drains buffered data and then receives zero. TCP checksums each segment, retransmits unacknowledged bytes, and honors the receiver's advertised window. This implementation keeps one data segment in flight per connection. A connection attempt or an unacknowledged transmission times out after 12 seconds without progress. An idle reader blocks until data, EOF, or a connection error arrives.
 
@@ -308,13 +354,13 @@ Updates write changed blocks before publishing a checksummed checkpoint. Two alt
 
 `make run` and `make install` use the Docker volume `solin-data`. Files survive reboot, shutdown, and image rebuilds. To use a separate disk, pass the same `SOLIN_VOLUME=solin-second` to both targets.
 
-The launcher converts earlier disk formats offline, including the previous 64-entry filesystem. It migrates into a temporary image and replaces the original after conversion and installation succeed. Upgrades refresh recognized stock tools and sources, preserve user replacements and deletions, and add the SDK and userland sources. On milestone-12, milestone-15, and milestone-18 disks with a sole, unmodified factory kernel, the launcher stages the new kernel for a trial boot. If your disk already has a custom kernel or a previous kernel slot, boot your updated kernel with `build-kernel`, `kernel-install /kbuild/solin.elf`, and `reboot` before using `release-install`.
+The launcher converts earlier disk formats offline, including the previous 64-entry filesystem. It migrates into a temporary image and replaces the original after conversion and installation succeed. Upgrades refresh recognized stock tools and sources, preserve user replacements and deletions, and add the SDK and userland sources. On milestone-12, milestone-15, milestone-18, and milestone-21 disks with a sole, unmodified factory kernel, the launcher stages the new kernel for a trial boot. If your disk already has a custom kernel or a previous kernel slot, boot your updated kernel with `build-kernel`, `kernel-install /kbuild/solin.elf`, and `reboot` before using `release-install`.
 
 ## How it boots
 
 QEMU loads a small bootstrap ELF, `/boot.elf`. The loader mounts the Solin filesystem, reads the selected kernel file from `/boot`, verifies its checksum and ELF load ranges, and transfers control to its entry point. Installation writes the inactive slot before publishing a pending trial. The trial becomes the confirmed kernel when init’s foreground shell reaches its first terminal read. If a candidate hangs first, QEMU’s watchdog resets the VM after about ten seconds. An interrupted or failed trial returns to the previous confirmed kernel on the next boot. User files stay on the same filesystem.
 
-After the loader hands over, the assembly entry point in `kernel/start.S` sets up the stack, clears static storage, and calls the C kernel. The kernel initializes the PL011 serial port, installs exception vectors and identity-mapped page tables, mounts storage, and loads `/bin/init` as PID 1 in ARM64 user mode. Init starts `/bin/sh`, reaps exited children, and restarts the shell when it exits. Replace the shell executable on disk and init loads the replacement the next time it starts a shell. This version targets QEMU's fixed hardware layout and uses its own system call interface.
+After the loader hands over, the assembly entry point in `kernel/start.S` sets up the stack, clears static storage, and calls the C kernel. The kernel initializes the PL011 serial port, installs exception vectors and identity-mapped page tables, mounts storage, and loads `/bin/init` as PID 1 in ARM64 user mode. Init runs `/bin/netup`, starts `/bin/sh`, reaps exited children, and restarts the shell when it exits. Replace the shell executable on disk and init loads the replacement the next time it starts a shell. This version targets QEMU's fixed hardware layout and uses its own system call interface.
 
 Docker uses Debian for the host bootstrap toolchain and QEMU. The running Solin kernel, loader, shell, and guest build tools use Solin’s own freestanding runtime routines.
 
@@ -338,6 +384,7 @@ python3 tests/userland_build.py
 python3 tests/system_release.py --regressions
 python3 tests/network.py
 python3 tests/tcp.py
+python3 tests/network_config.py
 ```
 
 The milestone test runs two CPU-bound background jobs, interrupts a foreground job, edits and compiles source inside Solin, compares two generations of its compiler byte for byte, and executes a saved program after a cold start. The stream tests copy a 100 KiB binary through a pipeline, verify it byte for byte after reboot, run scripts from disk and standard input, and boot a replacement shell.
@@ -346,8 +393,10 @@ The native toolchain tests compare two compiler generations, inspect the ELF obj
 
 The kernel build test edits the banner in Solin, compiles all units, boots a second VM with the resulting ELF, then stages a kernel that hangs before init. It verifies automatic rollback and reads a saved file afterward. With `--regressions`, it runs the earlier suites on fresh disks seeded with the guest-built kernel.
 
-The SDK and userland tests run the guest-built `ls`, check same-second edits and header dependencies, and exercise staged pipelines. The system release test cold-boots a guest-built kernel and shell, then tries a shell that exits before showing a prompt. It also interrupts the filesystem checkpoint that switches `/bin`, then checks the recovered commands and user files. To exercise a milestone-12, milestone-15, or milestone-18 disk upgrade, pass a Docker image built from that release to `python3 tests/system_upgrade.py IMAGE`.
+The SDK and userland tests run the guest-built `ls`, check same-second edits and header dependencies, and exercise staged pipelines. The system release test cold-boots a guest-built kernel and shell, then tries a shell that exits before showing a prompt. It also interrupts the filesystem checkpoint that switches `/bin`, then checks the recovered commands and user files. To exercise a milestone-12, milestone-15, milestone-18, or milestone-21 disk upgrade, pass a Docker image built from that release to `python3 tests/system_upgrade.py IMAGE`.
 
 The networking test connects two disposable VMs, sends Ethernet frames in both directions, rebuilds and boots both kernels inside Solin, and compiles the UDP tools in the guests. It checks full-size binary, odd-length, and empty datagrams, then verifies the packets and checksums from a capture of the private link.
 
 The TCP and HTTP test runs two Solin guests with a private packet relay in a third container (`python:3.12-slim`). It verifies the echo on the wire, boots kernels built inside the guests, and checks a 128 KiB stream while dropping selected packets and pausing the reader. It then fetches and compiles source across the link, verifies binary downloads, and interrupts transfers to check that an existing destination survives.
+
+The network configuration test builds the guest kernel and tools, powers off both VMs, and checks saved static settings at cold boot. It uses a real two-minute DHCP lease and pauses the private DHCP/DNS service through expiry. It also checks DNS errors, hostname-based HTTP, rediscovery, and the renewal and rebinding packets on the wire.

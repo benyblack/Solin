@@ -1,6 +1,5 @@
-#include "ipv4_text.h"
+#include "dns.h"
 #include "ipv4_abi.h"
-#include "net_abi.h"
 
 static bool parse_timeout(const char *text, unsigned *timeout)
 {
@@ -20,9 +19,15 @@ int main(int argc, char **argv)
 {
     uint32_t destination;
     unsigned timeout = SOLIN_PING_DEFAULT_MS;
-    if ((argc != 2 && argc != 3) || !parse_ipv4(argv[1], &destination) ||
+    if ((argc != 2 && argc != 3) ||
         (argc == 3 && !parse_timeout(argv[2], &timeout))) {
-        write_string(2, "Usage: ping ADDRESS [TIMEOUT_MS]\n");
+        write_string(2, "Usage: ping HOST [TIMEOUT_MS]\n");
+        return 1;
+    }
+
+    enum dns_result resolved = dns_resolve_ipv4(argv[1], &destination);
+    if (resolved != DNS_OK) {
+        dns_print_error("ping", resolved);
         return 1;
     }
 

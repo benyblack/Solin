@@ -649,6 +649,29 @@ static long dispatch(const struct user_context *frame)
         int result = ipv4_ping_step(a0, a1, &current->ping);
         return result == SOLIN_NET_AGAIN ? SOLIN_FD_BLOCKED : result;
     }
+    case SOLIN_SYS_DHCP_CLIENT_PID:
+        for (unsigned i = 0; i < SOLIN_PROCESS_MAX; ++i) {
+            const struct process *p = &processes[i];
+            if (p->pid && !p->exited && fd_has_dhcp_client(&p->descriptors))
+                return p->pid;
+        }
+        return 0;
+    case SOLIN_SYS_RECVFROM_TIMEOUT: {
+        if (frame->x[4] > UINT32_MAX)
+            return SOLIN_NET_INVALID;
+        long result = fd_socket_syscall(&current->descriptors, SOLIN_SYS_RECVFROM,
+                                        a0, a1, a2, a3, &current->socket_deadline);
+        if (result == SOLIN_FD_BLOCKED) {
+            uint64_t now = timer_ticks();
+            if (!current->socket_deadline)
+                current->socket_deadline = now + (frame->x[4] * timer_frequency() + 999) / 1000;
+            if (now < current->socket_deadline)
+                return SOLIN_FD_BLOCKED;
+            result = SOLIN_NET_TIMED_OUT;
+        }
+        current->socket_deadline = 0;
+        return result;
+    }
     case SOLIN_SYS_SOCKET:
     case SOLIN_SYS_BIND:
     case SOLIN_SYS_SENDTO:
@@ -793,6 +816,9 @@ static bool blocked_ready(struct process *p)
 {
     bool console_input = p->group == foreground_group;
     switch (p->context.x[8]) {
+    case SOLIN_SYS_RECVFROM_TIMEOUT:
+        return timer_ticks() >= p->socket_deadline ||
+               fd_socket_ready(&p->descriptors, p->context.x[0], SOLIN_SYS_RECVFROM);
     case SOLIN_SYS_IPV4_PING:
         return ipv4_ping_ready(&p->ping);
     case SOLIN_SYS_RECVFROM:
@@ -849,6 +875,14 @@ static bool process_step(void)
     return false;
 }
 
+static bool timed_receive_pending(void)
+{
+    for (unsigned i = 0; i < SOLIN_PROCESS_MAX; ++i)
+        if (processes[i].blocked && processes[i].context.x[8] == SOLIN_SYS_RECVFROM_TIMEOUT)
+            return true;
+    return false;
+}
+
 void process_boot(void)
 {
     static const char *const argv[] = {"/bin/init"};
@@ -872,7 +906,7 @@ void process_boot(void)
         if (!process_step()) {
             bool rx = console_buffer_ready();
             console_rx_irq(rx);
-            if (!rx || netdev_present())
+            if (!rx || netdev_present() || timed_receive_pending())
                 timer_arm();
             console_wait();
             timer_stop();

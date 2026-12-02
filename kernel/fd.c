@@ -333,7 +333,8 @@ long fd_syscall(struct fd_table *table, unsigned long call, uintptr_t a0, uintpt
 
 static long socket_open(struct fd_table *table, uintptr_t domain, uintptr_t type, uintptr_t protocol)
 {
-    bool datagram = type == SOLIN_SOCK_DGRAM && (!protocol || protocol == SOLIN_IPPROTO_UDP);
+    bool dhcp = protocol == SOLIN_IPPROTO_DHCP;
+    bool datagram = type == SOLIN_SOCK_DGRAM && (!protocol || protocol == SOLIN_IPPROTO_UDP || dhcp);
     bool stream = type == SOLIN_SOCK_STREAM && (!protocol || protocol == SOLIN_IPPROTO_TCP);
     if (domain != SOLIN_AF_INET || (!datagram && !stream))
         return SOLIN_NET_INVALID;
@@ -342,7 +343,7 @@ static long socket_open(struct fd_table *table, uintptr_t domain, uintptr_t type
     if (fd < 0 || !description)
         return SOLIN_FD_TABLE_FULL;
     if (datagram) {
-        struct udp_socket *socket = udp_open();
+        struct udp_socket *socket = udp_open(dhcp);
         if (!socket)
             return SOLIN_NET_NO_BUFFERS;
         *description = (struct fd_description){.kind = UDP_SOCKET, .refs = 1, .udp = socket};
@@ -456,6 +457,16 @@ long fd_socket_syscall(struct fd_table *table, unsigned long call, uintptr_t a0,
     default:
         return SOLIN_NET_INVALID;
     }
+}
+
+bool fd_has_dhcp_client(const struct fd_table *table)
+{
+    for (unsigned i = 0; i < SOLIN_FD_MAX; ++i) {
+        const struct fd_description *fd = table->entries[i];
+        if (fd && fd->kind == UDP_SOCKET && udp_is_dhcp_client(fd->udp))
+            return true;
+    }
+    return false;
 }
 
 bool fd_socket_ready(const struct fd_table *table, int fd, unsigned long call)

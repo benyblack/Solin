@@ -9,7 +9,7 @@
 #define CACHE "/ubuild/cache/"
 #define HASH_START UINT64_C(14695981039346656037)
 
-enum { RULE_LIMIT = 64, HEADER_INPUT_LIMIT = 24, LINK_INPUT_LIMIT = SOLIN_ARG_MAX - 3, EXEC_LIMIT = 512 * 1024 };
+enum { RULE_LIMIT = 80, HEADER_INPUT_LIMIT = 24, LINK_INPUT_LIMIT = SOLIN_ARG_MAX - 3, EXEC_LIMIT = 512 * 1024 };
 enum action { ASSEMBLE, COMPILE, LINK, ALIAS };
 static const char *const actions[] = {"as", "cc", "ld", "alias"};
 

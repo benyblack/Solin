@@ -1,4 +1,4 @@
-"""Upgrade a milestone-12, milestone-15 or milestone-18 disk using the new image. Pass the previous Docker image as argv[1]."""
+"""Upgrade a milestone-12, milestone-15, milestone-18 or milestone-21 disk using the new image. Pass the previous Docker image as argv[1]."""
 import argparse
 import subprocess
 
@@ -14,6 +14,9 @@ def upgrade(old_image):
             assert sh("write /upgrade-note original") == ""
             assert sh("write /kernel/banner.h " + '#define SOLIN_BANNER "Saved banner"') == ""
             assert sh("rm /bin/ed") == ""
+            if "etc/" not in sh("ls /").splitlines():
+                assert sh("mkdir /etc") == ""
+            assert sh("write /etc/network.conf static 10.0.0.81 255.255.255.0") == ""
             had_ping = "ping" in sh("ls /bin").splitlines()
             if had_ping:
                 assert sh("rm /bin/ping") == ""
@@ -29,6 +32,8 @@ def upgrade(old_image):
             assert "fetch" in sh("ls /bin").splitlines()
             if had_ping:
                 assert "ping" not in sh("ls /bin").splitlines()
+            assert sh("cat /etc/network.conf") == "static 10.0.0.81 255.255.255.0\n"
+            assert sh("lookup 10.0.0.81") == "10.0.0.81\n"
             assert sh("netstat") == "eth0 unavailable\n"
             assert "No network interface" in sh("ifconfig")
             assert "Userland staged" in sh("build-userland", timeout=180)

@@ -10,12 +10,16 @@
 #define SOLIN_SYS_LISTEN   45
 #define SOLIN_SYS_ACCEPT   46
 #define SOLIN_SYS_CONNECT  47
+#define SOLIN_SYS_RECVFROM_TIMEOUT 48
+#define SOLIN_SYS_DHCP_CLIENT_PID 49
 
 #define SOLIN_AF_INET 2
 #define SOLIN_SOCK_STREAM 1
 #define SOLIN_SOCK_DGRAM 2
 #define SOLIN_IPPROTO_TCP 6
 #define SOLIN_IPPROTO_UDP 17
+/* DHCP client socket mode. On the wire its protocol is ordinary UDP. */
+#define SOLIN_IPPROTO_DHCP 256
 #define SOLIN_INADDR_ANY 0
 #define SOLIN_UDP_MAX_PAYLOAD 1472
 

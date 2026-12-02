@@ -21,7 +21,7 @@ COPY kernel/memory.c /src/memory.c
 COPY user/ ./
 RUN gcc -E -P -I/include -x assembler-with-cpp link.ld.S -o link.ld && \
     mkdir /programs && \
-    for name in hello ls spin ed cc init sh grep wc core ld as netstat ether ifconfig ping udp-echo udp-send tcp-echo tcp-send httpd fetch; do \
+    for name in hello ls spin ed cc init sh grep wc core ld as netstat ether ifconfig ping udp-echo udp-send tcp-echo tcp-send httpd fetch netup dhcp lookup; do \
         gcc $CFLAGS $LDFLAGS -Wl,-T,link.ld start.S "$name.c" -o "/programs/$name.elf" || exit 1; \
     done && \
     gcc $CFLAGS $LDFLAGS -Wl,-T,link.ld start.S guest/cat.c guest/stream.c -o /programs/cat.elf && \
@@ -31,7 +31,7 @@ RUN gcc -E -P -I/include -x assembler-with-cpp link.ld.S -o link.ld && \
     sh build-kcc.sh && \
     cp cc.c ld.c cc_*.h /programs/ && cp -r guest /programs/src && \
     mkdir -p /programs/user && \
-    cp start.S api.h stream.h init.c sh.c core.c ed.c grep.c wc.c ls.c hello.c spin.c netstat.c ether.c ifconfig.c ping.c udp-echo.c udp-send.c tcp-echo.c tcp-send.c httpd.c fetch.c tcp-tools.h http-tools.h socket-tools.h udp-tools.h ipv4_text.h userland.units /programs/user/ && \
+    cp start.S api.h stream.h init.c sh.c core.c ed.c grep.c wc.c ls.c hello.c spin.c netstat.c ether.c ifconfig.c ping.c udp-echo.c udp-send.c tcp-echo.c tcp-send.c httpd.c fetch.c lookup.c netup.c dhcp.c net-config.h dns.h tcp-tools.h http-tools.h socket-tools.h udp-tools.h ipv4_text.h userland.units /programs/user/ && \
     cp -r guest /programs/user/
 
 # Ship the corresponding compiler sources and the same user-stage build recipe.

@@ -45,6 +45,10 @@ long socket(unsigned domain, unsigned type, unsigned protocol);
 long bind(int fd, const struct solin_sockaddr_in *address);
 long sendto(int fd, const void *buf, unsigned long bytes, const struct solin_sockaddr_in *address);
 long recvfrom(int fd, void *buf, unsigned long capacity, struct solin_sockaddr_in *address);
+/* A zero timeout polls once. An empty bound socket returns SOLIN_NET_TIMED_OUT. */
+long recvfrom_timeout(int fd, void *buf, unsigned long capacity,
+                      struct solin_sockaddr_in *address, unsigned timeout_ms);
+long dhcp_client_pid(void);
 long listen(int fd, int backlog);
 /* Accept blocks until a connection is ready. The peer address is optional. */
 long accept(int fd, struct solin_sockaddr_in *peer);

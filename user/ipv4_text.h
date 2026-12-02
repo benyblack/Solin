@@ -24,10 +24,8 @@ static inline bool parse_ipv4(const char *text, uint32_t *address)
     return true;
 }
 
-static inline bool write_ipv4(int fd, uint32_t address)
+static inline char *format_ipv4(char *end, uint32_t address)
 {
-    char buffer[15];
-    char *end = buffer + sizeof(buffer);
     char *start = end;
     for (unsigned part = 0; part < 4; ++part) {
         if (part)
@@ -35,6 +33,14 @@ static inline bool write_ipv4(int fd, uint32_t address)
         start = format_unsigned(start, address & 255);
         address >>= 8;
     }
+    return start;
+}
+
+static inline bool write_ipv4(int fd, uint32_t address)
+{
+    char buffer[15];
+    char *end = buffer + sizeof(buffer);
+    char *start = format_ipv4(end, address);
     return write_all(fd, start, end - start);
 }
 

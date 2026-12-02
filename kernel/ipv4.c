@@ -275,7 +275,11 @@ static int send_packet(const uint8_t *mac, uint32_t destination, uint8_t protoco
                        const void *payload, unsigned bytes)
 {
     uint8_t frame[SOLIN_ETH_FRAME_MAX];
-    ethernet_header(frame, mac, ETHERTYPE_IPV4);
+    /* Before a lease is assigned, configuration has no station address. */
+    if (!netdev_mac(frame + 6))
+        return SOLIN_NET_NO_DEVICE;
+    memcpy(frame, mac, 6);
+    write16(frame + 12, ETHERTYPE_IPV4);
     uint8_t *ip = frame + SOLIN_ETH_HEADER;
     memset(ip, 0, IPV4_HEADER);
     ip[0] = 0x45;
@@ -290,6 +294,13 @@ static int send_packet(const uint8_t *mac, uint32_t destination, uint8_t protoco
         memcpy(ip + IPV4_HEADER, payload, bytes);
     int result = netdev_send(frame, SOLIN_ETH_HEADER + IPV4_HEADER + bytes);
     return result < 0 ? result : (int)bytes;
+}
+
+int ipv4_dhcp_broadcast(const void *payload, unsigned bytes)
+{
+    if (bytes > IPV4_PAYLOAD_MAX)
+        return SOLIN_NET_TOO_BIG;
+    return send_packet(broadcast, UINT32_MAX, IPV4_PROTOCOL_UDP, payload, bytes);
 }
 
 int ipv4_send(uint32_t destination, uint8_t protocol, const void *payload, unsigned bytes)
@@ -349,8 +360,9 @@ static void receive_icmp(const uint8_t *mac, uint32_t source, const uint8_t *icm
 
 static void receive_packet(const uint8_t *frame, unsigned bytes)
 {
-    if (bytes < SOLIN_ETH_HEADER + IPV4_HEADER || !same_mac(frame, configuration.mac) ||
-        !unicast_mac(frame + 6))
+    uint8_t mac[6];
+    if (bytes < SOLIN_ETH_HEADER + IPV4_HEADER || !netdev_mac(mac) ||
+        (!same_mac(frame, mac) && !same_mac(frame, broadcast)) || !unicast_mac(frame + 6))
         return;
     const uint8_t *ip = frame + SOLIN_ETH_HEADER;
     unsigned header = (ip[0] & 15) * 4;
@@ -359,11 +371,23 @@ static void receive_packet(const uint8_t *frame, unsigned bytes)
     if ((ip[0] >> 4) != 4 || header < IPV4_HEADER || length < header ||
         length > IPV4_HEADER + IPV4_PAYLOAD_MAX || length > bytes - SOLIN_ETH_HEADER ||
         (read16(ip + 6) & 0xbfff) || !ip[8] ||
-        read32(ip + 16) != configuration.address || !unicast_address(source) ||
-        source == configuration.address || (on_link(source) && !subnet_host(source, configuration.mask)) ||
+        !unicast_address(source) || source == configuration.address ||
+        (configuration.configured && on_link(source) && !subnet_host(source, configuration.mask)) ||
         checksum(ip, header))
         return;
 
+    uint32_t destination = read32(ip + 16);
+    bool local = configuration.configured && destination == configuration.address && same_mac(frame, mac);
+    if (!local) {
+        /* Servers may unicast an OFFER to the proposed IP at our Ethernet MAC. */
+        const uint8_t *udp = ip + header;
+        if (ip[9] == IPV4_PROTOCOL_UDP && length - header >= 8 &&
+            read16(udp) == 67 && read16(udp + 2) == 68 &&
+            (destination == UINT32_MAX || (!configuration.configured &&
+             same_mac(frame, mac) && unicast_address(destination))))
+            udp_receive(source, destination, udp, length - header);
+        return;
+    }
     if (ip[9] == PROTOCOL_ICMP)
         receive_icmp(frame + 6, source, ip + header, length - header);
     else if (ip[9] == SOLIN_IPPROTO_TCP)
@@ -383,8 +407,7 @@ bool ipv4_receive(const void *data, unsigned bytes)
             receive_arp(frame, bytes);
         return true;
     case ETHERTYPE_IPV4:
-        if (configuration.configured)
-            receive_packet(frame, bytes);
+        receive_packet(frame, bytes);
         return true;
     default:
         return false;

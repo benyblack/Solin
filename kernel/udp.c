@@ -21,7 +21,7 @@ struct datagram {
 };
 
 struct udp_socket {
-    bool used;
+    bool used, dhcp;
     uint16_t port;
     uint32_t address;
     unsigned head, queued;
@@ -58,12 +58,13 @@ static unsigned udp_checksum(uint32_t source, uint32_t destination,
     return ~sum & 0xffff;
 }
 
-struct udp_socket *udp_open(void)
+struct udp_socket *udp_open(bool dhcp)
 {
     for (unsigned i = 0; i < SOCKET_COUNT; ++i) {
         struct udp_socket *socket = &sockets[i];
         if (!socket->used) {
             socket->used = true;
+            socket->dhcp = dhcp;
             socket->address = SOLIN_INADDR_ANY;
             socket->port = 0;
             socket->head = socket->queued = 0;
@@ -102,6 +103,8 @@ long udp_bind(struct udp_socket *socket, const struct solin_sockaddr_in *local)
 {
     if (local->family != SOLIN_AF_INET || socket->port)
         return SOLIN_NET_INVALID;
+    if (socket->dhcp && (local->port != 68 || local->address != SOLIN_INADDR_ANY))
+        return SOLIN_NET_INVALID;
     if (local->address != SOLIN_INADDR_ANY && local->address != ipv4_address())
         return SOLIN_NET_ADDRESS_NOT_AVAILABLE;
     if (local->port && bound_socket(local->port))
@@ -118,7 +121,10 @@ long udp_send(struct udp_socket *socket, const void *buffer, size_t count,
         return SOLIN_NET_INVALID;
     if (count > SOLIN_UDP_MAX_PAYLOAD)
         return SOLIN_NET_TOO_BIG;
-    if (!ipv4_is_configured())
+    bool broadcast = socket->dhcp && peer->address == UINT32_MAX;
+    if (socket->dhcp && (socket->port != 68 || peer->port != 67))
+        return SOLIN_NET_INVALID;
+    if (!broadcast && !ipv4_is_configured())
         return SOLIN_NET_DOWN;
 
     uint32_t source = ipv4_address();
@@ -138,7 +144,8 @@ long udp_send(struct udp_socket *socket, const void *buffer, size_t count,
     unsigned checksum = udp_checksum(source, peer->address, packet, bytes);
     write16(packet + 6, checksum ? checksum : 0xffff);
 
-    int result = ipv4_send(peer->address, SOLIN_IPPROTO_UDP, packet, bytes);
+    int result = broadcast ? ipv4_dhcp_broadcast(packet, bytes) :
+                             ipv4_send(peer->address, SOLIN_IPPROTO_UDP, packet, bytes);
     return result < 0 ? (long)result : (long)count;
 }
 
@@ -153,6 +160,10 @@ void udp_receive(uint32_t source, uint32_t destination, const uint8_t *payload, 
     struct udp_socket *socket = bound_socket(port);
     if (!socket || (socket->address != SOLIN_INADDR_ANY && socket->address != destination) ||
         socket->queued == RECEIVE_DEPTH)
+        return;
+    /* Pre-address and broadcast replies are for the DHCP client alone. */
+    if (socket->dhcp ? read16(payload) != 67 :
+        (!ipv4_is_configured() || destination != ipv4_address()))
         return;
     if (read16(payload + 6) && udp_checksum(source, destination, payload, bytes))
         return;
@@ -181,6 +192,11 @@ long udp_read(struct udp_socket *socket, void *buffer, size_t count,
     socket->head = (socket->head + 1) % RECEIVE_DEPTH;
     --socket->queued;
     return count;
+}
+
+bool udp_is_dhcp_client(const struct udp_socket *socket)
+{
+    return socket->dhcp && socket->port == 68;
 }
 
 bool udp_ready(const struct udp_socket *socket)

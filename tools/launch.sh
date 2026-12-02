@@ -28,11 +28,12 @@ edit_disk() (
         *:0) solin-seed "$pending" existing-userland || exit 1 ;;
         *:1) solin-seed "$pending" existing-shell || exit 1 ;;
         *:2) solin-seed "$pending" existing-native || exit 1 ;;
-        *:3|*:4|*:5)
+        *:3|*:4|*:5|*:6)
             case $release in
                 3) factory_hash=fc9048fc4643fb8577e693a410327b4f2b69a41a314847626ca18f3c072c2f79 ;;
                 4) factory_hash=b1f6148dcf81bd032c63fa3945aa82fea9ffb713898edd5262206c078b8e04c7 ;;
                 5) factory_hash=4d003c83051e7906624da2d80e47cc3d323cebf683e277d157c9de52d67114c1 ;;
+                6) factory_hash=5b76a84fc7c0c1061a0f0c799e4db166cba36e1199cb87b7cac746a488baccb0 ;;
             esac
             solin-seed "$pending" "stock-v$release" || exit 1
             # A pristine stock kernel can take a normal trial upgrade. Keep
@@ -49,7 +50,7 @@ edit_disk() (
                     fi
                 fi
             fi ;;
-        *:6) ;;
+        *:7) ;;
         *) echo "Unsupported system release $release." >&2; exit 1 ;;
     esac
     if [ "$(stat -c %s "$pending")" = 134217728 ]; then
@@ -69,12 +70,21 @@ case $(stat -c %s "$disk") in
     8192|532480|67141632) edit_disk upgrade ;;
     *)
         release=$(disktool release "$disk")
-        if [ "$release" != 6 ]; then edit_disk upgrade; fi
+        if [ "$release" != 7 ]; then edit_disk upgrade; fi
         ;;
 esac
 # Both containers keep Docker networking disabled. Only this Unix socket
 # connects their QEMU NICs, and each peer has its own persistent disk.
 case ${1:-} in
+    lan-a|lan-b)
+        case $1 in
+            lan-a) tap=solin-a; mac=52:54:00:53:00:01 ;;
+            lan-b) tap=solin-b; mac=52:54:00:53:00:02 ;;
+        esac
+        shift
+        set -- -netdev "tap,id=wire,ifname=$tap,script=no,downscript=no" \
+            -device "virtio-net-device,netdev=wire,mac=$mac" "$@"
+        ;;
     peer-a|peer-b)
         case $1 in
             peer-a) backend='server=on'; mac=52:54:00:53:00:01 ;;

@@ -62,6 +62,8 @@ syscall socket, SOLIN_SYS_SOCKET
 syscall bind, SOLIN_SYS_BIND
 syscall sendto, SOLIN_SYS_SENDTO
 syscall recvfrom, SOLIN_SYS_RECVFROM
+syscall recvfrom_timeout, SOLIN_SYS_RECVFROM_TIMEOUT
+syscall dhcp_client_pid, SOLIN_SYS_DHCP_CLIENT_PID
 syscall listen, SOLIN_SYS_LISTEN
 syscall accept, SOLIN_SYS_ACCEPT
 syscall connect, SOLIN_SYS_CONNECT

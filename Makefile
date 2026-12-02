@@ -21,6 +21,16 @@ peer-a peer-b: build
 	docker run --rm -it --platform linux/arm64 --network none \
 		-v "$(SOLIN_VOLUME)-$@:/data" -v "$(SOLIN_VOLUME)-link:/link" solin-vm $@
 
+.PHONY: lan lan-a lan-b
+lan:
+	docker build --platform linux/arm64 -f tools/lan.Dockerfile -t solin-lan .
+	docker run --rm --name "$(SOLIN_VOLUME)-lan" --network none \
+		--cap-add NET_ADMIN --device /dev/net/tun solin-lan
+
+lan-a lan-b: build
+	docker run --rm -it --platform linux/arm64 --network "container:$(SOLIN_VOLUME)-lan" \
+		--device /dev/net/tun -v "$(SOLIN_VOLUME)-$@:/data" solin-vm $@
+
 install:
 ifdef PROGRAM
 	@if [ ! -f "$$PROGRAM" ] || [ ! -r "$$PROGRAM" ]; then \

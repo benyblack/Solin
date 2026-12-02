@@ -7,9 +7,12 @@ files=/usr/share/solin
 upgrade_stock() (
     old=$(mktemp)
     trap 'rm -f "$old"' EXIT
-    set -- "$files/$mode.sha256"
-    if [ "$mode" = stock-v5 ]; then set -- "$@" "$files/stock-v4.sha256"; fi
-    if [ "$mode" != stock-v3 ]; then set -- "$@" "$files/stock-v3.sha256"; fi
+    set --
+    version=${mode#stock-v}
+    while [ "$version" -ge 3 ]; do
+        set -- "$@" "$files/stock-v$version.sha256"
+        version=$((version - 1))
+    done
     stock=$(cat "$@")
     update_stock() {
         path=$1 input=$2 op=$3
@@ -34,7 +37,7 @@ upgrade_stock() (
     for name in echo mkdir rm touch write ps uname free uptime poweroff reboot fsck mv kernel-install release-install; do
         update_stock "/bin/$name" core.elf install
     done
-    for name in netstat ether ifconfig ping udp-echo udp-send tcp-echo tcp-send httpd fetch; do
+    for name in netstat ether ifconfig ping udp-echo udp-send tcp-echo tcp-send httpd fetch netup dhcp lookup; do
         update_stock "/bin/$name" "$name.elf" install
     done
     for src in "$files"/cc_*.h "$files/cc.c" "$files/ld.c"; do
@@ -50,7 +53,7 @@ upgrade_stock() (
 )
 
 seed_network_tools() {
-    for name in netstat ether ifconfig ping udp-echo udp-send tcp-echo tcp-send httpd fetch; do
+    for name in netstat ether ifconfig ping udp-echo udp-send tcp-echo tcp-send httpd fetch netup dhcp lookup; do
         disktool seed "$disk" "/bin/$name" "$files/$name.elf"
     done
 }
@@ -70,7 +73,14 @@ seed_development_tools() {
 }
 
 disktool mkdir "$disk" /bin
-if [ "$mode" = stock-v3 ] || [ "$mode" = stock-v4 ] || [ "$mode" = stock-v5 ]; then
+# Earlier releases allowed an ordinary file here. Preserve it on upgrade.
+if disktool extract "$disk" /etc >/dev/null; then
+    echo "Preserved existing /etc file; saved network configuration needs an /etc directory." >&2
+else
+    [ "$?" = 3 ] || exit 1
+    disktool mkdir "$disk" /etc
+fi
+if [ "$mode" = stock-v3 ] || [ "$mode" = stock-v4 ] || [ "$mode" = stock-v5 ] || [ "$mode" = stock-v6 ]; then
     upgrade_stock
     # Release 3 had core.elf but did not yet expose its release-install alias.
     if [ "$mode" = stock-v3 ]; then

@@ -2,6 +2,11 @@
 
 int main(void)
 {
+    const char *network_args[] = {"netup"};
+    long network = process_spawn("/bin/netup", 1, network_args, 0);
+    if (network > 0)
+        process_wait(network, 0, 0);
+
     const char *args[] = {"sh"};
     const struct solin_spawn_options shell = {0, 1, 2, SOLIN_SPAWN_FOREGROUND, 0};
     unsigned fast_exits = 0;
