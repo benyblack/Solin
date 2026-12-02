@@ -8,5 +8,6 @@
 
 #define SOLIN_SYS_WRITE 1
 #define SOLIN_SYS_EXIT  2
+#define SOLIN_SYS_PS    3
 
 #endif

@@ -5,6 +5,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <unistd.h>
+#include <time.h>
 
 static FILE *disk;
 static long disk_bytes;
@@ -39,8 +40,8 @@ int main(int argc, char **argv)
         return error("Unknown operation.");
     const char *name = argv[3];
     size_t length = strlen(name);
-    if (!length || length >= NAME_SIZE)
-        return error("Use a program name of 1 to 31 characters.");
+    if (!length)
+        return error("Use a nonempty program path.");
     for (size_t i = 0; i < length; ++i)
         if ((unsigned char)name[i] < 33 || (unsigned char)name[i] > 126)
             return error("Use a printable name without spaces.");
@@ -54,22 +55,20 @@ int main(int argc, char **argv)
     if (ftruncate(fileno(disk), DISK_BYTES) != 0)
         return error("Cannot extend disk.");
 
-    const struct file *files = store_files();
-    unsigned slot = FILE_COUNT;
-    for (unsigned i = 0; i < FILE_COUNT; ++i) {
-        if (strcmp(files[i].name, name) == 0) {
-            if (upgrade)
-                return 0; /* Preserve an existing file with the sample name. */
-            if (!store_program_size(i))
-                return error("A text file already has that name.");
-            slot = i;
-            break;
-        }
-        if (!files[i].name[0] && slot == FILE_COUNT)
-            slot = i;
-    }
-    if (slot == FILE_COUNT)
+    struct path path;
+    const char *reason = store_lookup(name, false, &path);
+    if (reason)
+        return error(reason);
+    if (path.slot != NO_SLOT) {
+        if (upgrade)
+            return 0; /* Preserve an existing entry with the sample name. */
+        if (store_directory(path.slot))
+            return error("A directory already has that name.");
+        if (!store_program_size(path.slot))
+            return error("A text file already has that name.");
+    } else if (store_full()) {
         return upgrade ? 0 : error("Storage is full.");
+    }
 
     FILE *source = fopen(argv[4], "rb");
     if (!source)
@@ -79,7 +78,7 @@ int main(int argc, char **argv)
     struct program program;
     if (extra != EOF || ferror(source) || !program_parse(image, size, &program))
         return error("Unsupported executable. Supply a Solin ARM64 ELF up to 16 KiB.");
-    if (!store_install(slot, name, image, size) || fclose(disk) != 0)
+    if (!store_install(&path, image, size, (uint32_t)time(NULL)) || fclose(disk) != 0)
         return error("Program installation failed.");
     return 0;
 }

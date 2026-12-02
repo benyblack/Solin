@@ -1,0 +1,100 @@
+"""Run after make build. Exercises the shell against a private, disposable disk."""
+import os
+import re
+import selectors
+import subprocess
+import time
+import uuid
+from contextlib import contextmanager
+
+
+@contextmanager
+def boot(volume):
+    name = "solin-test-" + uuid.uuid4().hex
+    vm = subprocess.Popen(
+        ["docker", "run", "--rm", "-i", "--name", name, "--network", "none",
+         "-v", volume + ":/data", "solin-vm"],
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+    )
+
+    def prompt():
+        output = bytearray()
+        deadline = time.monotonic() + 10
+        with selectors.DefaultSelector() as selector:
+            selector.register(vm.stdout, selectors.EVENT_READ)
+            while not output.endswith(b"solin# "):
+                assert selector.select(max(0, deadline - time.monotonic())), bytes(output)
+                chunk = os.read(vm.stdout.fileno(), 4096)
+                assert chunk, bytes(output)
+                output.extend(chunk)
+        return output[:-7].decode().replace("\r", "")
+
+    def command(line):
+        vm.stdin.write((line + "\n").encode())
+        vm.stdin.flush()
+        result = prompt()
+        echo = line + "\n"
+        assert result.startswith(echo), result
+        return result[len(echo):]
+
+    try:
+        assert "Storage unavailable" not in prompt()
+        yield command
+        vm.stdin.write(b"poweroff\n")
+        vm.stdin.flush()
+        assert vm.wait(timeout=10) == 0
+    finally:
+        if vm.poll() is None:
+            subprocess.run(["docker", "rm", "-f", name], check=False, capture_output=True)
+            vm.wait(timeout=10)
+        vm.stdin.close()
+        vm.stdout.close()
+
+
+def main():
+    volume = subprocess.check_output(["docker", "volume", "create"], text=True).strip()
+    try:
+        with boot(volume) as cmd:
+            assert cmd("uname") == "Solin aarch64\n"
+            assert cmd("echo hello world") == "hello world\n"
+            assert cmd("ps").splitlines()[-1].split() == ["1", "running", "shell"]
+            memory = re.fullmatch(r"RAM \(KiB\)  total (\d+)  reserved (\d+)  free (\d+)\n", cmd("free"))
+            assert memory
+            total, reserved, free = map(int, memory.groups())
+            assert reserved > 0 and free > 0 and reserved + free == total
+            assert cmd("mkdir work") == ""
+            assert cmd("mkdir work/sub/") == ""
+            assert cmd("mkdir work/sub") == "File exists.\n"
+            assert cmd("touch missing/file") == "Directory not found.\n"
+            assert cmd("touch work/sub/note") == ""
+            assert cmd("cat /work/sub/note") == ""
+            assert cmd("write work/sub/note important") == ""
+            before = int(cmd("ls -l work/sub/note").split()[1])
+            time.sleep(1.1)
+            assert int(cmd("uptime").split()[0]) >= 1
+            assert cmd("touch /work/sub/note") == ""
+            assert int(cmd("ls -l work/sub/note").split()[1]) > before > 0
+            assert cmd("touch hello") == ""
+            assert cmd("run hello") == "Hello from user mode!\n"
+            assert cmd("rm work") == "Directory is not empty.\n"
+            assert cmd("ls work") == "sub/\n"
+            assert cmd("ls work/sub/note/") == "Not a directory.\n"
+            assert "Solin | ARM64" in cmd("reboot")
+            assert cmd("cat work/sub/../sub/note") == "important\n"
+        subprocess.run(["docker", "run", "--rm", "-v", volume + ":/data", "solin-vm",
+                        "install", "work/tool"], check=True)
+        with boot(volume) as cmd:
+            assert cmd("run work/tool") == "Hello from user mode!\n"
+            assert cmd("rm work/sub/note") == ""
+            assert cmd("rm work/sub/.") == "Use the directory's own name to remove it.\n"
+            assert cmd("rm work/sub") == ""
+            assert cmd("rm work/tool") == ""
+            assert cmd("rm work") == ""
+            assert cmd("ls") == "hello\n"
+    finally:
+        subprocess.run(["docker", "volume", "rm", volume], check=True, stdout=subprocess.DEVNULL)
+    print("All twelve shell commands passed.")
+
+
+if __name__ == "__main__":
+    main()

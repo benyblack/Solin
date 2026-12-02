@@ -1,5 +1,6 @@
 #include "solin.h"
 #include "store.h"
+#include "user_abi.h"
 
 /* Hardware addresses for the single-core QEMU virt machine with GICv2. */
 #define REG32(address) (*(volatile unsigned int *)(address))
@@ -80,6 +81,29 @@ void console_uint(uint64_t value)
     } while (value);
     while (count)
         console_putc(digits[--count]);
+}
+
+uint32_t wall_seconds(void)
+{
+    return REG32(0x09010000UL); /* PL031 RTC data register on QEMU virt. */
+}
+
+void memory_report(void)
+{
+    extern char __stack_top[];
+    const uint64_t total = SOLIN_RAM_MIB * 1024ul;
+    /* The boot reservation starts at RAM base; the linker places the kernel
+       image, static buffers, page tables and kernel stack before __stack_top.
+       The separately mapped user stack is reserved even while the shell runs. */
+    uint64_t reserved = ((uintptr_t)__stack_top - 0x40000000ul + SOLIN_PAGE_SIZE - 1)
+                        / SOLIN_PAGE_SIZE * (SOLIN_PAGE_SIZE / 1024) + SOLIN_STACK_SIZE / 1024;
+    console_print("RAM (KiB)  total ");
+    console_uint(total);
+    console_print("  reserved ");
+    console_uint(reserved);
+    console_print("  free ");
+    console_uint(total - reserved);
+    console_putc('\n');
 }
 
 static void psci(uint32_t function)

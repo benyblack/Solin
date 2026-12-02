@@ -59,6 +59,23 @@ void user_init(void)
     __asm__ volatile ("msr sctlr_el1, %0\n\tisb" :: "r"(control) : "memory");
 }
 
+/* The shell owns PID 1; the synchronous user runner can hold one child. */
+static uint64_t next_pid = 2;
+static uint64_t foreground_pid;
+static const char *foreground_name;
+
+void process_report(void)
+{
+    console_print("PID  STATE    COMMAND\n");
+    console_print(foreground_name ? "1    waiting  shell\n" : "1    running  shell\n");
+    if (foreground_name) {
+        console_uint(foreground_pid);
+        console_print("    running  ");
+        console_print(foreground_name);
+        console_putc('\n');
+    }
+}
+
 void run_program(unsigned slot)
 {
     struct program program;
@@ -81,7 +98,10 @@ void run_program(unsigned slot)
        after replacing the previous program at the same virtual address. */
     __asm__ volatile ("dsb ish; ic iallu; dsb ish; isb" ::: "memory");
     memset((void *)SOLIN_USER_STACK, 0, SOLIN_STACK_SIZE);
+    foreground_pid = next_pid++;
+    foreground_name = store_files()[slot].name;
     int status = user_enter(program.entry, SOLIN_USER_STACK + SOLIN_STACK_SIZE);
+    foreground_name = NULL;
     if (status > 0) {
         console_print("Program exited with status ");
         console_uint(status);
@@ -104,6 +124,9 @@ struct trap_result user_trap(uintptr_t arg, size_t length, uint64_t syndrome, un
         return (struct trap_result){-1, 1};
     }
     switch (call) {
+    case SOLIN_SYS_PS:
+        process_report();
+        return (struct trap_result){0, 0};
     case SOLIN_SYS_EXIT:
         return (struct trap_result){arg & 255, 1};
     case SOLIN_SYS_WRITE:

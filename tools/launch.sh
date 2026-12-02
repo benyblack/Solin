@@ -25,7 +25,7 @@ if [ "$(stat -c %s "$disk")" = 8192 ]; then
         echo "Could not upgrade the disk. Starting Solin with the original image." >&2
     fi
 fi
-exec qemu-system-aarch64 -machine virt,gic-version=2 -cpu cortex-a53 -smp 1 -m 128M \
+exec qemu-system-aarch64 -machine virt,gic-version=2 -cpu cortex-a53 -smp 1 -m "$(cat /usr/share/solin/ram-mib)M" \
     -nodefaults -display none -serial stdio -monitor none -nic none \
     -global virtio-mmio.force-legacy=false \
     -drive "if=none,id=storage,file=$disk,format=raw,cache=writethrough" \

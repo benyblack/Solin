@@ -17,7 +17,26 @@ my first Solin file
 solin# poweroff
 ```
 
-`help` lists the commands. Use `ls` to list files, `rm NAME` to delete one, and `uptime` to see whole seconds since the last boot.
+## Shell tools
+
+These commands are built into the Solin shell. Type `help` at the `solin#` prompt to list them.
+
+| Command | Behavior |
+| --- | --- |
+| `ls [-l] [PATH]` | Lists the root by default, or the children of a directory. A trailing `/` marks a directory. Use `-l` for type and modification time in Unix seconds (zero for older entries without timestamps). |
+| `cat PATH` | Prints a text file. |
+| `echo TEXT` | Prints text to the serial console. |
+| `mkdir PATH` | Creates a directory inside an existing parent. |
+| `rm PATH` | Removes a file or an empty directory. |
+| `touch PATH` | Creates an empty file or updates an existing entry's modification time while preserving its contents. |
+| `ps` | Shows the shell's PID and state. User programs run synchronously, so at the prompt the shell is the sole running task. |
+| `uname` | Prints the OS name and CPU architecture. |
+| `free` | Reports configured guest RAM, reserved RAM, and unassigned RAM in KiB. Reservations include the boot area, kernel image and buffers, and both stacks. |
+| `uptime` | Prints whole seconds since boot. |
+| `poweroff` | Shuts down the VM. |
+| `reboot` | Restarts the VM with the same disk. |
+
+Paths start at the root. For example, use `mkdir notes`, `write notes/today hello`, then `cat /notes/today`.
 
 ## Run a user program
 
@@ -46,13 +65,15 @@ To modify the sample, edit [user/hello.c](user/hello.c) and run `make install NA
 
 Programs use the [Solin startup code](user/start.S) and [linker script](user/link.ld.S). The loader accepts static little-endian AArch64 ELF64 executables up to 16 KiB, with one read-only executable load segment at the Solin user address. Code and constants share a 4 KiB page. Each launch starts with a cleared 16 KiB writable stack. The kernel checks the file checksum, segment bounds, and entry point before entering ARM64 user mode (EL0). The shell resumes when the program exits or faults.
 
-## Storage
+## Filesystem
 
-The 520 KiB virtual disk holds up to 16 named files in a flat directory. Names can be up to 31 characters. The entire shell input line, including the command and name, can be up to 191 characters.
+Solin uses a custom filesystem on a 520 KiB virtual disk. Its VirtIO block driver reads and writes disk sectors. The filesystem holds up to 16 entries in total across all directories, including text files, executables, and directories themselves. Each path component can be up to 31 characters. The entire shell input line, including the command and path, can be up to 191 characters.
+
+The first 8 KiB holds two checksummed snapshots of directory metadata and text contents. Each change writes the next snapshot, and Solin mounts the newest valid one at boot. The remaining 512 KiB holds executable data. When you enter `run PATH`, Solin reads the program from disk and verifies its checksum before execution.
 
 `make run` and `make install` use the Docker volume `solin-data`. Files survive reboot, shutdown, and image rebuilds. To use a separate disk, pass the same `SOLIN_VOLUME=solin-second` to both targets.
 
-The first launch with an older 8 KiB disk upgrades a copy and preserves its text files. It adds the sample when a directory slot and the name `hello` are available. The filesystem alternates between two checksummed directory snapshots. Executables have separately checksummed payloads that the kernel reads on demand.
+Existing flat disks retain their files at the root. The first launch with an older 8 KiB disk upgrades a copy and adds the sample when a directory slot and the name `hello` are available.
 
 ## How it boots
 

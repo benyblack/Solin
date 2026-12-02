@@ -17,3 +17,12 @@ void *memset(void *dst, int byte, size_t count)
         out[i] = (unsigned char)byte;
     return dst;
 }
+
+int strcmp(const char *a, const char *b)
+{
+    while (*a && *a == *b) {
+        ++a;
+        ++b;
+    }
+    return (unsigned char)*a - (unsigned char)*b;
+}
