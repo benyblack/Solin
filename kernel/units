@@ -5,6 +5,7 @@ kernel/block.c
 kernel/netdev.c
 kernel/ipv4.c
 kernel/udp.c
+kernel/tcp.c
 kernel/fd.c
 kernel/file_syscalls.c
 kernel/kernel.c

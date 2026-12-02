@@ -4,6 +4,7 @@
 #include "process_abi.h"
 #include "solin.h"
 #include "udp.h"
+#include "tcp.h"
 #include <string.h>
 
 enum {
@@ -26,6 +27,14 @@ struct neighbor {
     uint8_t mac[6];
     bool resolved;
 };
+
+/* Local TCP delivery is deferred so ACKs cannot re-enter an active sender. */
+enum { LOCAL_QUEUE_SIZE = 8 };
+static struct {
+    unsigned length;
+    uint8_t payload[IPV4_PAYLOAD_MAX];
+} local_queue[LOCAL_QUEUE_SIZE];
+static unsigned local_head, local_count;
 
 static const uint8_t broadcast[6] = {255, 255, 255, 255, 255, 255};
 static struct solin_ipv4_config configuration;
@@ -103,6 +112,17 @@ static bool on_link(uint32_t address)
     return ((address ^ configuration.address) & configuration.mask) == 0;
 }
 
+void ipv4_poll_local(void)
+{
+    unsigned pending = local_count;
+    while (pending--) {
+        tcp_receive(configuration.address, configuration.address,
+                    local_queue[local_head].payload, local_queue[local_head].length);
+        local_head = (local_head + 1) % LOCAL_QUEUE_SIZE;
+        --local_count;
+    }
+}
+
 int ipv4_configure(uint32_t address, uint32_t mask, uint32_t gateway)
 {
     struct solin_ipv4_config config = {0};
@@ -124,6 +144,11 @@ int ipv4_configure(uint32_t address, uint32_t mask, uint32_t gateway)
     }
 
     config.present = 1;
+    if (configuration.configured != config.configured || configuration.address != config.address ||
+        configuration.mask != config.mask || configuration.gateway != config.gateway) {
+        local_count = local_head = 0;
+        tcp_network_changed();
+    }
     configuration = config;
     memset(neighbors, 0, sizeof(neighbors));
     ++generation;
@@ -282,6 +307,15 @@ int ipv4_send(uint32_t destination, uint8_t protocol, const void *payload, unsig
         udp_receive(destination, destination, payload, bytes);
         return bytes;
     }
+    if (destination == configuration.address && protocol == SOLIN_IPPROTO_TCP) {
+        if (local_count == LOCAL_QUEUE_SIZE)
+            return SOLIN_NET_AGAIN;
+        unsigned tail = (local_head + local_count) % LOCAL_QUEUE_SIZE;
+        memcpy(local_queue[tail].payload, payload, bytes);
+        local_queue[tail].length = bytes;
+        ++local_count;
+        return bytes;
+    }
     uint32_t hop = on_link(destination) ? destination : configuration.gateway;
     if (!hop)
         return SOLIN_NET_UNREACHABLE;
@@ -332,6 +366,8 @@ static void receive_packet(const uint8_t *frame, unsigned bytes)
 
     if (ip[9] == PROTOCOL_ICMP)
         receive_icmp(frame + 6, source, ip + header, length - header);
+    else if (ip[9] == SOLIN_IPPROTO_TCP)
+        tcp_receive(source, configuration.address, ip + header, length - header);
     else if (ip[9] == IPV4_PROTOCOL_UDP)
         udp_receive(source, configuration.address, ip + header, length - header);
 }

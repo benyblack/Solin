@@ -9,7 +9,7 @@
 #define CACHE "/ubuild/cache/"
 #define HASH_START UINT64_C(14695981039346656037)
 
-enum { RULE_LIMIT = 64, INPUT_LIMIT = SOLIN_ARG_MAX - 3, EXEC_LIMIT = 512 * 1024 };
+enum { RULE_LIMIT = 64, HEADER_INPUT_LIMIT = 24, LINK_INPUT_LIMIT = SOLIN_ARG_MAX - 3, EXEC_LIMIT = 512 * 1024 };
 enum action { ASSEMBLE, COMPILE, LINK, ALIAS };
 static const char *const actions[] = {"as", "cc", "ld", "alias"};
 
@@ -21,8 +21,8 @@ struct rule {
     enum action action;
     const char *name;
     unsigned count;
-    const char *files[INPUT_LIMIT];
-    struct rule *inputs[INPUT_LIMIT];
+    const char *files[HEADER_INPUT_LIMIT];
+    struct rule *inputs[LINK_INPUT_LIMIT];
     char output[SOLIN_PATH_MAX];
     uint64_t artifact;
 };
@@ -153,7 +153,7 @@ static bool parse_rule(char *line)
     rule->name = name;
     for (const char *input; (input = word(&line));) {
         unsigned index = rule->count++;
-        if (index == INPUT_LIMIT)
+        if (index == (object ? HEADER_INPUT_LIMIT : LINK_INPUT_LIMIT))
             return false;
         if (object) {
             if (input[0] != '/' || strlen(input) >= SOLIN_PATH_MAX)

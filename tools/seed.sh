@@ -8,7 +8,8 @@ upgrade_stock() (
     old=$(mktemp)
     trap 'rm -f "$old"' EXIT
     set -- "$files/$mode.sha256"
-    if [ "$mode" = stock-v4 ]; then set -- "$@" "$files/stock-v3.sha256"; fi
+    if [ "$mode" = stock-v5 ]; then set -- "$@" "$files/stock-v4.sha256"; fi
+    if [ "$mode" != stock-v3 ]; then set -- "$@" "$files/stock-v3.sha256"; fi
     stock=$(cat "$@")
     update_stock() {
         path=$1 input=$2 op=$3
@@ -33,6 +34,9 @@ upgrade_stock() (
     for name in echo mkdir rm touch write ps uname free uptime poweroff reboot fsck mv kernel-install release-install; do
         update_stock "/bin/$name" core.elf install
     done
+    for name in netstat ether ifconfig ping udp-echo udp-send tcp-echo tcp-send httpd fetch; do
+        update_stock "/bin/$name" "$name.elf" install
+    done
     for src in "$files"/cc_*.h "$files/cc.c" "$files/ld.c"; do
         update_stock "/${src##*/}" "${src##*/}" replace-source
     done
@@ -46,7 +50,7 @@ upgrade_stock() (
 )
 
 seed_network_tools() {
-    for name in netstat ether ifconfig ping udp-echo udp-send; do
+    for name in netstat ether ifconfig ping udp-echo udp-send tcp-echo tcp-send httpd fetch; do
         disktool seed "$disk" "/bin/$name" "$files/$name.elf"
     done
 }
@@ -66,9 +70,8 @@ seed_development_tools() {
 }
 
 disktool mkdir "$disk" /bin
-if [ "$mode" = stock-v3 ] || [ "$mode" = stock-v4 ]; then
+if [ "$mode" = stock-v3 ] || [ "$mode" = stock-v4 ] || [ "$mode" = stock-v5 ]; then
     upgrade_stock
-    seed_network_tools
     # Release 3 had core.elf but did not yet expose its release-install alias.
     if [ "$mode" = stock-v3 ]; then
         disktool seed "$disk" /bin/release-install "$files/core.elf"

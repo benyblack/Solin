@@ -18,6 +18,7 @@ int ipv4_configure(uint32_t address, uint32_t mask, uint32_t gateway);
 void ipv4_status(struct solin_ipv4_config *out);
 uint32_t ipv4_address(void);
 bool ipv4_is_configured(void);
+void ipv4_poll_local(void);
 bool ipv4_receive(const void *frame, unsigned bytes);
 /* Returns SOLIN_NET_AGAIN while waiting for the next hop's ARP reply. */
 int ipv4_send(uint32_t destination, uint8_t protocol, const void *payload, unsigned bytes);

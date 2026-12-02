@@ -1,4 +1,4 @@
-"""Upgrade a milestone-12 or milestone-15 disk using the new image. Pass the previous Docker image as argv[1]."""
+"""Upgrade a milestone-12, milestone-15 or milestone-18 disk using the new image. Pass the previous Docker image as argv[1]."""
 import argparse
 import subprocess
 
@@ -14,6 +14,9 @@ def upgrade(old_image):
             assert sh("write /upgrade-note original") == ""
             assert sh("write /kernel/banner.h " + '#define SOLIN_BANNER "Saved banner"') == ""
             assert sh("rm /bin/ed") == ""
+            had_ping = "ping" in sh("ls /bin").splitlines()
+            if had_ping:
+                assert sh("rm /bin/ping") == ""
         shell_tools.IMAGE = IMAGE
         with boot(volume) as sh:
             assert "Booting trial kernel." in sh.startup, sh.startup
@@ -23,6 +26,9 @@ def upgrade(old_image):
             assert sh("cc /cc.c /cc2", timeout=120) == ""
             assert sh("/cc2 --user /user/ls.c -o /ls") == ""
             assert sh("/ls -l /upgrade-note") == sh("ls -l /upgrade-note")
+            assert "fetch" in sh("ls /bin").splitlines()
+            if had_ping:
+                assert "ping" not in sh("ls /bin").splitlines()
             assert sh("netstat") == "eth0 unavailable\n"
             assert "No network interface" in sh("ifconfig")
             assert "Userland staged" in sh("build-userland", timeout=180)

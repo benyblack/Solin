@@ -45,6 +45,10 @@ long socket(unsigned domain, unsigned type, unsigned protocol);
 long bind(int fd, const struct solin_sockaddr_in *address);
 long sendto(int fd, const void *buf, unsigned long bytes, const struct solin_sockaddr_in *address);
 long recvfrom(int fd, void *buf, unsigned long capacity, struct solin_sockaddr_in *address);
+long listen(int fd, int backlog);
+/* Accept blocks until a connection is ready. The peer address is optional. */
+long accept(int fd, struct solin_sockaddr_in *peer);
+long connect(int fd, const struct solin_sockaddr_in *peer);
 
 long fd_open(const char *path, unsigned long flags);
 long fd_read(int fd, void *buffer, unsigned long size);

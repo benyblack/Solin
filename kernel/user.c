@@ -1,5 +1,6 @@
 #include "arch.h"
 #include "netdev.h"
+#include "tcp.h"
 #include "ipv4.h"
 #include "solin.h"
 #include "fd.h"
@@ -652,6 +653,9 @@ static long dispatch(const struct user_context *frame)
     case SOLIN_SYS_BIND:
     case SOLIN_SYS_SENDTO:
     case SOLIN_SYS_RECVFROM:
+    case SOLIN_SYS_LISTEN:
+    case SOLIN_SYS_ACCEPT:
+    case SOLIN_SYS_CONNECT:
         return fd_socket_syscall(&current->descriptors, call, a0, a1, a2, a3,
                                  &current->socket_deadline);
     case SOLIN_SYS_EXIT:
@@ -792,7 +796,9 @@ static bool blocked_ready(struct process *p)
     case SOLIN_SYS_IPV4_PING:
         return ipv4_ping_ready(&p->ping);
     case SOLIN_SYS_RECVFROM:
-        return fd_socket_ready(&p->descriptors, p->context.x[0]);
+    case SOLIN_SYS_ACCEPT:
+    case SOLIN_SYS_CONNECT:
+        return fd_socket_ready(&p->descriptors, p->context.x[0], p->context.x[8]);
     case SOLIN_SYS_SENDTO:
         /* ARP retries and their timeout are advanced on scheduler passes. */
         return true;
@@ -860,6 +866,8 @@ void process_boot(void)
     foreground_group = 1;
     for (;;) {
         netdev_poll();
+        ipv4_poll_local();
+        tcp_poll();
         service_console();
         if (!process_step()) {
             bool rx = console_buffer_ready();

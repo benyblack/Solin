@@ -17,8 +17,13 @@ cc ether /user/ether.c /user/api.h /include/user_abi.h /include/process_abi.h /i
 cc netstat /user/netstat.c /user/api.h /include/user_abi.h /include/process_abi.h /include/fd_abi.h /user/stream.h /include/stdbool.h /include/net_abi.h /include/netdev_abi.h /include/ipv4_abi.h /include/stdint.h
 cc ifconfig /user/ifconfig.c /user/api.h /include/user_abi.h /include/process_abi.h /include/fd_abi.h /user/ipv4_text.h /user/stream.h /include/stdbool.h /include/net_abi.h /include/netdev_abi.h /include/ipv4_abi.h /include/stdint.h
 cc ping /user/ping.c /user/api.h /include/user_abi.h /include/process_abi.h /include/fd_abi.h /user/ipv4_text.h /user/stream.h /include/stdbool.h /include/net_abi.h /include/netdev_abi.h /include/ipv4_abi.h /include/stdint.h
-cc udp-echo /user/udp-echo.c /user/api.h /include/user_abi.h /include/process_abi.h /include/fd_abi.h /user/udp-tools.h /include/stdbool.h /include/net_abi.h /include/netdev_abi.h /include/ipv4_abi.h /include/stdint.h
-cc udp-send /user/udp-send.c /user/api.h /include/user_abi.h /include/process_abi.h /include/fd_abi.h /user/udp-tools.h /user/ipv4_text.h /user/stream.h /include/stdbool.h /include/net_abi.h /include/netdev_abi.h /include/ipv4_abi.h /include/stdint.h
+cc udp-echo /user/udp-echo.c /user/api.h /include/user_abi.h /include/process_abi.h /include/fd_abi.h /user/udp-tools.h /user/socket-tools.h /include/stdbool.h /include/net_abi.h /include/netdev_abi.h /include/ipv4_abi.h /include/stdint.h
+cc udp-send /user/udp-send.c /user/api.h /include/user_abi.h /include/process_abi.h /include/fd_abi.h /user/udp-tools.h /user/socket-tools.h /user/ipv4_text.h /user/stream.h /include/stdbool.h /include/net_abi.h /include/netdev_abi.h /include/ipv4_abi.h /include/stdint.h
+
+cc tcp-echo /user/tcp-echo.c /user/api.h /user/tcp-tools.h /user/socket-tools.h /user/stream.h /include/user_abi.h /include/process_abi.h /include/fd_abi.h /include/stdbool.h /include/net_abi.h /include/netdev_abi.h /include/ipv4_abi.h /include/stdint.h
+cc tcp-send /user/tcp-send.c /user/api.h /user/tcp-tools.h /user/socket-tools.h /user/stream.h /user/ipv4_text.h /include/user_abi.h /include/process_abi.h /include/fd_abi.h /include/stdbool.h /include/net_abi.h /include/netdev_abi.h /include/ipv4_abi.h /include/stdint.h
+cc httpd /user/httpd.c /user/api.h /user/http-tools.h /user/socket-tools.h /user/stream.h /include/user_abi.h /include/process_abi.h /include/fd_abi.h /include/stdbool.h /include/net_abi.h /include/netdev_abi.h /include/ipv4_abi.h /include/stdint.h
+cc fetch /user/fetch.c /user/api.h /user/http-tools.h /user/socket-tools.h /user/stream.h /user/ipv4_text.h /include/user_abi.h /include/process_abi.h /include/fd_abi.h /include/stdbool.h /include/net_abi.h /include/netdev_abi.h /include/ipv4_abi.h /include/stdint.h
 
 # Link targets from named objects, then install aliases of linked targets.
 ld init start memory init
@@ -37,6 +42,10 @@ ld ifconfig start memory ifconfig
 ld ping start memory ping
 ld udp-echo start memory udp-echo
 ld udp-send start memory udp-send
+ld tcp-send start memory tcp-send
+ld tcp-echo start memory tcp-echo
+ld httpd start memory httpd
+ld fetch start memory fetch
 alias echo core
 alias mkdir core
 alias rm core

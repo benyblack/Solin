@@ -34,11 +34,46 @@ Once both prompts appear, try these commands in order.
 | 5. Start the echo server | | `/server 9000 > /echo.log &` |
 | 6. Send a datagram and check its reply | `/client 10.0.0.2 9000 'hello from Solin'` prints `UDP echo matched.` | |
 
-The same tools ship in `/bin` as `udp-send` and `udp-echo`. `build-userland` also rebuilds all six network commands in `/ubuild/bin`. These optional commands are shared across kernel and core-userland trials. For binary data use `udp-send 10.0.0.2 9000 -f FILE`. It waits for the echo and compares the sender, length, and contents. Use Ctrl-C to interrupt a foreground client waiting for a reply. To stop the background server, pass its printed PID to `kill`.
+The same tools ship in `/bin` as `udp-send` and `udp-echo`. `build-userland` also rebuilds the network commands in `/ubuild/bin`. These optional commands are shared across kernel and core-userland trials. For binary data use `udp-send 10.0.0.2 9000 -f FILE`. It waits for the echo and compares the sender, length, and contents. Use Ctrl-C to interrupt a foreground client waiting for a reply. To stop the background server, pass its printed PID to `kill`.
 
 `netstat` shows the MAC address and Ethernet counters. `ifconfig` shows the current IPv4 settings. It accepts an optional on-link gateway, and `ifconfig down` clears the settings. Addresses are configured again after reboot. Solin resolves neighbors with ARP. `ping ADDRESS [TIMEOUT_MS]` sends one ICMP echo request with a timeout of 1–5,000 ms.
 
 Guest programs can include `<api.h>` and use `socket`, `bind`, `sendto`, `recvfrom`, and `fd_close`. Solin supports IPv4 unicast UDP payloads of 0–1,472 bytes on this link. Address and port fields in `struct solin_sockaddr_in` use host byte order. A receive consumes one datagram, truncates it to the supplied buffer, and sleeps if the bound socket has no queued data. Each socket can queue four datagrams.
+
+### Send a TCP stream and fetch a file
+
+With the same two guests and IPv4 addresses, start a TCP echo listener on peer B.
+
+```text
+solin# tcp-echo 9000 > /tcp.log &
+```
+
+On peer A, send a line. The client verifies every echoed byte and waits for the server to close the connection.
+
+```text
+solin# tcp-send 10.0.0.2 9000 'hello from Solin'
+TCP echo matched.
+```
+
+To share a file, run these commands on peer B. Solin's `write` command preserves the C source after the filename verbatim.
+
+```text
+solin# mkdir /site
+solin# write /site/demo.c int main(void) { return 7; }
+solin# httpd 8080 /site > /http.log &
+```
+
+Then download, compile and run it on peer A.
+
+```text
+solin# fetch http://10.0.0.2:8080/demo.c /demo.c
+solin# cc --user /demo.c -o /demo
+solin# run /demo
+```
+
+The example program exits with status 7. The HTTP server serves regular files under the selected directory, handles one request at a time, and sends a content length. `fetch` accepts numeric IPv4 addresses and defaults to port 80. It replaces the output file with a single rename after receiving a complete successful response. If the client is killed mid-transfer, its hidden `.fetch-XX` staging directory can remain beside the destination. Subsequent downloads skip occupied names.
+
+In C, create a stream descriptor with `socket(SOLIN_AF_INET, SOLIN_SOCK_STREAM, SOLIN_IPPROTO_TCP)`. A server uses `bind`, `listen`, then `accept` to obtain a separate descriptor for each connection. A client uses `connect`. Both sides loop over `fd_read` and `fd_write` to handle partial transfers. After an orderly peer close, a reader drains buffered data and then receives zero. TCP checksums each segment, retransmits unacknowledged bytes, and honors the receiver's advertised window. This implementation keeps one data segment in flight per connection. A connection attempt or an unacknowledged transmission times out after 12 seconds without progress. An idle reader blocks until data, EOF, or a connection error arrives.
 
 ## Shell tools
 
@@ -273,7 +308,7 @@ Updates write changed blocks before publishing a checksummed checkpoint. Two alt
 
 `make run` and `make install` use the Docker volume `solin-data`. Files survive reboot, shutdown, and image rebuilds. To use a separate disk, pass the same `SOLIN_VOLUME=solin-second` to both targets.
 
-The launcher converts earlier disk formats offline, including the previous 64-entry filesystem. It migrates into a temporary image and replaces the original after conversion and installation succeed. Upgrades refresh recognized stock tools and sources, preserve user replacements and deletions, and add the SDK and userland sources. On milestone-12 and milestone-15 disks with a sole, unmodified factory kernel, the launcher stages the new kernel for a trial boot. If your disk already has a custom kernel or a previous kernel slot, boot your updated kernel with `build-kernel`, `kernel-install /kbuild/solin.elf`, and `reboot` before using `release-install`.
+The launcher converts earlier disk formats offline, including the previous 64-entry filesystem. It migrates into a temporary image and replaces the original after conversion and installation succeed. Upgrades refresh recognized stock tools and sources, preserve user replacements and deletions, and add the SDK and userland sources. On milestone-12, milestone-15, and milestone-18 disks with a sole, unmodified factory kernel, the launcher stages the new kernel for a trial boot. If your disk already has a custom kernel or a previous kernel slot, boot your updated kernel with `build-kernel`, `kernel-install /kbuild/solin.elf`, and `reboot` before using `release-install`.
 
 ## How it boots
 
@@ -302,6 +337,7 @@ python3 tests/user_sdk.py
 python3 tests/userland_build.py
 python3 tests/system_release.py --regressions
 python3 tests/network.py
+python3 tests/tcp.py
 ```
 
 The milestone test runs two CPU-bound background jobs, interrupts a foreground job, edits and compiles source inside Solin, compares two generations of its compiler byte for byte, and executes a saved program after a cold start. The stream tests copy a 100 KiB binary through a pipeline, verify it byte for byte after reboot, run scripts from disk and standard input, and boot a replacement shell.
@@ -310,6 +346,8 @@ The native toolchain tests compare two compiler generations, inspect the ELF obj
 
 The kernel build test edits the banner in Solin, compiles all units, boots a second VM with the resulting ELF, then stages a kernel that hangs before init. It verifies automatic rollback and reads a saved file afterward. With `--regressions`, it runs the earlier suites on fresh disks seeded with the guest-built kernel.
 
-The SDK and userland tests run the guest-built `ls`, check same-second edits and header dependencies, and exercise staged pipelines. The system release test cold-boots a guest-built kernel and shell, then tries a shell that exits before showing a prompt. It also interrupts the filesystem checkpoint that switches `/bin`, then checks the recovered commands and user files. To exercise a milestone-12 or milestone-15 disk upgrade, pass a Docker image built from that release to `python3 tests/system_upgrade.py IMAGE`.
+The SDK and userland tests run the guest-built `ls`, check same-second edits and header dependencies, and exercise staged pipelines. The system release test cold-boots a guest-built kernel and shell, then tries a shell that exits before showing a prompt. It also interrupts the filesystem checkpoint that switches `/bin`, then checks the recovered commands and user files. To exercise a milestone-12, milestone-15, or milestone-18 disk upgrade, pass a Docker image built from that release to `python3 tests/system_upgrade.py IMAGE`.
 
 The networking test connects two disposable VMs, sends Ethernet frames in both directions, rebuilds and boots both kernels inside Solin, and compiles the UDP tools in the guests. It checks full-size binary, odd-length, and empty datagrams, then verifies the packets and checksums from a capture of the private link.
+
+The TCP and HTTP test runs two Solin guests with a private packet relay in a third container (`python:3.12-slim`). It verifies the echo on the wire, boots kernels built inside the guests, and checks a 128 KiB stream while dropping selected packets and pausing the reader. It then fetches and compiles source across the link, verifies binary downloads, and interrupts transfers to check that an existing destination survives.
