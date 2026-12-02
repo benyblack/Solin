@@ -128,7 +128,7 @@ static long open_path(struct fd_table *table, const struct path *path, unsigned 
     unsigned slot = path->slot;
     if (slot == NO_SLOT || (flags & SOLIN_FD_TRUNC)) {
         if (!store_write_file(path, "", 0, false, wall_seconds()))
-            return SOLIN_FILE_IO;
+            return file_mutation_error();
         if (slot == NO_SLOT) {
             struct path created;
             if (store_lookup_at(path->parent, path->name, false, &created) || created.slot == NO_SLOT)
@@ -221,8 +221,8 @@ long fd_read(struct fd_table *table, int fd, void *buffer, size_t count, bool co
     if (description->kind == PIPE_IN)
         return pipe_read(description->pipe, buffer, count);
 
-    if (count > PROGRAM_MAX)
-        count = PROGRAM_MAX;
+    if (count > FILE_MAX)
+        count = FILE_MAX;
     int bytes = store_stream_read(description->file.slot, buffer, description->file.offset, count);
     if (bytes < 0)
         return SOLIN_FILE_IO;
@@ -249,12 +249,12 @@ long fd_write(struct fd_table *table, int fd, const void *buffer, size_t count)
     unsigned slot = description->file.slot;
     unsigned offset = (description->file.flags & SOLIN_FD_APPEND) ?
         store_stream_size(slot) : description->file.offset;
-    if (offset >= PROGRAM_MAX)
+    if (offset >= FILE_MAX)
         return SOLIN_FILE_FULL;
-    if (count > PROGRAM_MAX - offset)
-        count = PROGRAM_MAX - offset;
+    if (count > FILE_MAX - offset)
+        count = FILE_MAX - offset;
     if (!store_stream_write(slot, buffer, offset, count, wall_seconds()))
-        return SOLIN_FILE_IO;
+        return file_mutation_error();
     description->file.offset = offset + count;
     return count;
 }

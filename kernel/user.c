@@ -642,6 +642,8 @@ static long dispatch(const struct user_context *frame)
     case SOLIN_SYS_FILE_READ:
     case SOLIN_SYS_FILE_WRITE:
     case SOLIN_SYS_DIR_ENTRY:
+    case SOLIN_SYS_RENAME:
+    case SOLIN_SYS_FS_CHECK:
     case SOLIN_SYS_FILE_STAT:
     case SOLIN_SYS_MKDIR:
     case SOLIN_SYS_REMOVE:

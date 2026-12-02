@@ -14,16 +14,21 @@ edit_disk() (
     trap 'rm -f "$pending"' EXIT
     bytes=$(stat -c %s "$disk")
     case $bytes in
-        8192|532480)
-            seed_mode=fresh
-            if [ "$bytes" = 532480 ]; then seed_mode=existing-program-disk; fi
-            disktool create "$pending" "$disk" && solin-seed "$pending" "$seed_mode" || exit 1
+        8192|532480|67141632)
+            disktool create "$pending" "$disk" || exit 1
             ;;
         *)
             cp --sparse=always "$disk" "$pending" || exit 1
-            release=$(disktool release "$pending") || exit 1
-            if [ "$release" = 0 ]; then solin-seed "$pending" existing-userland || exit 1; fi
             ;;
+    esac
+    release=$(disktool release "$pending") || exit 1
+    case "$bytes:$release" in
+        8192:*) solin-seed "$pending" fresh || exit 1 ;;
+        532480:*) solin-seed "$pending" existing-program-disk || exit 1 ;;
+        *:0) solin-seed "$pending" existing-userland || exit 1 ;;
+        *:1) solin-seed "$pending" existing-shell || exit 1 ;;
+        *:2) ;;
+        *) echo "Unsupported system release $release." >&2; exit 1 ;;
     esac
     if [ "$1" = install ]; then
         disktool install "$pending" "$2" "$3" || exit 1
@@ -36,10 +41,10 @@ if [ "${1:-}" = install ]; then
     exit
 fi
 case $(stat -c %s "$disk") in
-    8192|532480) edit_disk upgrade ;;
+    8192|532480|67141632) edit_disk upgrade ;;
     *)
         release=$(disktool release "$disk")
-        if [ "$release" = 0 ]; then edit_disk upgrade; fi
+        if [ "$release" != 2 ]; then edit_disk upgrade; fi
         ;;
 esac
 exec qemu-system-aarch64 -machine virt,gic-version=2 -cpu cortex-a53 -smp 1 -m "$(cat /usr/share/solin/ram-mib)M" \

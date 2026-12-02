@@ -1,6 +1,6 @@
 # Solin
 
-Solin is a small, single-core ARM64 operating system for the QEMU `virt` machine. It boots a user-space shell from disk, streams data between isolated programs through pipes, and can rebuild its small C compiler inside the guest.
+Solin is a small, single-core ARM64 operating system for the QEMU `virt` machine. It boots a user-space shell from disk, streams data between isolated programs through pipes, and can rebuild its native ARM64 C compiler, linker, and command-line programs inside the guest.
 
 ## Run
 
@@ -27,6 +27,8 @@ Type `help` at the `solin#` prompt for shell commands. For an external command s
 | `cat [PATH ...]` | Copies files or standard input to standard output. A dash reads standard input. |
 | `echo TEXT` | Writes the arguments and a newline to standard output. |
 | `mkdir PATH` | Creates a directory inside an existing parent. |
+| `mv SOURCE DESTINATION` | Renames a file or directory to an exact path. Replacing a file publishes the change atomically. |
+| `fsck` | Checks the mounted filesystem and reports the number of allocated 4 KiB blocks. |
 | `rm PATH` | Removes a file or an empty directory. |
 | `touch PATH` | Creates an empty file or updates an existing entry's modification time while preserving its contents. |
 | `ps` | Shows the PIDs, states, and names of the shell and live user programs. |
@@ -134,19 +136,46 @@ solin# /cc2 /cc.c /cc3
 solin# /cc3 greet.c greet
 ```
 
-Solin's compiler supports a single-file C subset with integer and character types, pointers, functions, locals, globals, enums, conditionals, and `while` loops. It accepts up to 48 KiB of source. Guest-compiled programs can use `fd_open`, `fd_read`, `fd_write`, `fd_close`, and `fd_isatty` for stream I/O. Existing programs can still use `console_write` for output and `file_read` and `file_write` for whole-file I/O. The subset omits the preprocessor and C standard library. See [the compiler](user/cc.c) and [its execution runtime](user/cc_vm.c).
+The compiler generates ARM64 instructions directly and accepts up to 96 KiB of expanded source per translation unit. Its C subset includes integer and character types, pointers, functions, locals, globals, conditionals, and `while` loops. The initial compiler is built with GCC. Each subsequent generation runs inside Solin and emits a freestanding ELF executable with its own code and data segments. Previously compiled applications continue to run. The kernel and initial boot image still use the host toolchain.
 
-The initial `/bin/cc` is built with GCC. The guest compiler emits bytecode and packages it with a native ARM64 runtime from `/bin/ccvm` into a standalone Solin ELF. Each generated ELF includes its own runtime. The rebuilt compiler can compile itself again and produce an identical executable. Building the kernel, native runtime template, and initial boot image still uses the host toolchain.
+## Build a program from several C files
+
+A fresh disk contains the source for `cat` and its stream library under `/src`. The two compile commands produce separate AArch64 ELF relocatable objects. The linker resolves the reference to `write_all` in the stream library and writes the executable. Try it under a new name first.
+
+```text
+solin# mkdir build
+solin# cd build
+solin# cc -c /src/cat.c cat.o
+solin# cc -c /src/stream.c stream.o
+solin# ld cat cat.o stream.o
+solin# echo "linked in Solin" | ./cat
+linked in Solin
+```
+
+To install the result at the normal command path, run `ld /bin/cat cat.o stream.o`. To rebuild the linker itself, run `cc /ld.c /ld2` and use `/ld2` in place of `ld`.
+
+Quoted includes resolve relative to the source file, and angle-bracket includes search `/include`. The preprocessor supports object-like macros and conditional include guards. The guest linker accepts the object layout and relocations emitted by Solin's compiler. Link errors leave an existing output file intact. The implementation is in [the compiler](user/cc.c), [ARM64 backend](user/cc_native.h), and [linker](user/ld.c).
 
 ## Filesystem
 
-Solin uses a custom filesystem on a sparse virtual disk. It supports 64 named entries total across directories, regular files, and executables. Each path component can be up to 31 characters. The shell accepts lines up to 2,047 bytes. Each syscall path is limited to 191 bytes. Programs can read or write binary files up to 512 KiB using system calls.
+Solin uses a sparse 128 MiB VirtIO disk. It allocates 4 KiB blocks for directory metadata, file indexes, and file contents as they are needed. Directory pages grow in groups of 16 entries, up to 2,048 named entries in this implementation. Regular files can reach 2 MiB. Executables are limited to 512 KiB by the loader. Each path component can be up to 31 characters. The shell accepts lines up to 2,047 bytes, and a single path argument to a syscall is limited to 191 bytes.
 
-The disk has two 16 KiB snapshots for metadata and legacy inline text. Each file slot has two 512 KiB payload areas. Updates write the inactive payload first and then publish a checksummed snapshot. On boot the kernel mounts the newest valid snapshot. It verifies the payload checksum on a whole-file read or when opening the first stream for a file.
+To save a replacement atomically, write it to a temporary path and then use `mv` to replace the destination. After a power loss, the destination contains the complete old file or the complete new file. Open descriptors for a replaced file continue to access the original contents.
+
+```text
+solin# echo old > note
+solin# echo new > note.tmp
+solin# mv note.tmp note
+solin# cat note
+new
+solin# fsck
+```
+
+Updates write changed blocks before publishing a checksummed checkpoint. Two alternating checkpoints let the kernel mount a previous complete generation if a write is interrupted. `fsck` checks the active directory tree, block ownership, file indexes, and payload checksums.
 
 `make run` and `make install` use the Docker volume `solin-data`. Files survive reboot, shutdown, and image rebuilds. To use a separate disk, pass the same `SOLIN_VOLUME=solin-second` to both targets.
 
-The launcher upgrades older 8 KiB and 520 KiB disks offline. It converts a copy, preserves existing entries, installs missing system programs, and replaces the old image after the conversion succeeds. Disks from the previous release receive the new shell and utilities in a one-time upgrade. The launcher refreshes recognized stock binaries and compiler source, preserves custom replacements and deletions, and swaps the upgraded copy into place on success. Subsequent boots use the files in `/bin` as stored.
+The launcher converts earlier disk formats offline, including the previous 64-entry filesystem. It migrates into a temporary image and replaces the original after conversion and installation succeed. Upgrades refresh recognized stock tools, preserve user replacements, and install the new compiler headers and sample sources.
 
 ## How it boots
 
@@ -164,6 +193,11 @@ make build
 python3 tests/shell_tools.py
 python3 tests/milestones.py
 python3 tests/streams.py
+python3 tests/native_tools.py
+python3 tests/project_fs.py
+python3 tests/rename_recovery.py
 ```
 
 The milestone test runs two CPU-bound background jobs, interrupts a foreground job, edits and compiles source inside Solin, compares two generations of its compiler byte for byte, and executes a saved program after a cold start. The stream tests copy a 100 KiB binary through a pipeline, verify it byte for byte after reboot, run scripts from disk and standard input, and boot a replacement shell.
+
+The native toolchain tests compare two compiler generations, inspect the ELF objects, and rebuild the linker and `cat`. The filesystem tests verify 1,000 source files after a cold start, stop QEMU on a rename checkpoint write, simulate a torn checkpoint, and check that payload corruption is detected.

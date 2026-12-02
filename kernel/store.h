@@ -4,8 +4,9 @@
 #include <stdbool.h>
 #include <stdint.h>
 
-enum { NAME_SIZE = 32, LINE_SIZE = 192, FILE_COUNT = 64, PROGRAM_MAX = 512 * 1024, SNAPSHOT_BYTES = 16384,
-       DISK_BYTES = 2 * SNAPSHOT_BYTES + 2 * FILE_COUNT * PROGRAM_MAX };
+enum { NAME_SIZE = 32, LINE_SIZE = 192, FILE_COUNT = 2048,
+       PROGRAM_MAX = 512 * 1024, FILE_MAX = 2 * 1024 * 1024,
+       SNAPSHOT_BYTES = 64 * 1024, DISK_BYTES = 128 * 1024 * 1024 };
 enum { ROOT_SLOT = FILE_COUNT, NO_SLOT };
 struct path { unsigned parent, slot; char name[NAME_SIZE]; bool directory_alias; };
 struct file { char name[NAME_SIZE], text[LINE_SIZE]; };
@@ -19,10 +20,14 @@ unsigned store_parent(unsigned slot);
 bool store_directory(unsigned slot);
 uint32_t store_modified(unsigned slot);
 bool store_full(void);
+bool store_out_of_space(void);
 bool store_has_children(unsigned slot);
 bool store_put(const struct path *path, const char *text, bool directory, uint32_t now);
 bool store_touch(unsigned slot, uint32_t now);
 bool store_remove(unsigned slot);
+bool store_rename(const struct path *source, const struct path *destination);
+bool store_check(void);
+unsigned store_allocated_blocks(void);
 unsigned store_program_size(unsigned slot);
 bool store_read_program(unsigned slot, uint8_t buffer[PROGRAM_MAX]);
 

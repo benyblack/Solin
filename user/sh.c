@@ -335,7 +335,7 @@ static int execute_builtin(struct shell *shell, enum builtin command, unsigned a
             return 1;
         }
         /* Repeated relative cd commands can build a cwd longer than one path argument. */
-        char path[LINE_CAPACITY + 1];
+        static char path[SOLIN_CWD_MAX];
         long length = getcwd(path, sizeof(path));
         if (length < 0) {
             print_file_error(length);
@@ -347,6 +347,7 @@ static int execute_builtin(struct shell *shell, enum builtin command, unsigned a
     case HELP:
         return !write_string(output,
             "ls [-l] [PATH] | cat [PATH] | echo TEXT | mkdir PATH | rm PATH | touch PATH\n"
+            "mv SOURCE DESTINATION | fsck | cc SOURCE OUTPUT | cc -c SOURCE OBJECT | ld OUTPUT OBJECT ...\n"
             "ps | kill PID | uname | free | uptime | poweroff | reboot\n"
             "cd [PATH] | pwd | exit [STATUS] | sh [SCRIPT] | grep PATTERN [FILE] | wc [-lwc] [FILE]\n"
             "write PATH TEXT | run PATH [ARGS] | COMMAND [ARGS] | help\n"

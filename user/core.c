@@ -105,6 +105,33 @@ int main(int argc, char **argv)
                 return 1;
         return !write_string(1, "\n");
     }
+    if (equal(cmd, "mv")) {
+        if (argc != 3) {
+            write_string(2, "Usage: mv SOURCE DESTINATION\n");
+            return 1;
+        }
+        long result = file_rename(argv[1], argv[2]);
+        if (result == SOLIN_FILE_ROOT)
+            write_string(2, "Cannot rename or replace the root directory.\n");
+        else if (result == SOLIN_FILE_DIRECTORY_ALIAS)
+            write_string(2, "Use directory names when renaming.\n");
+        else if (result < 0)
+            print_file_error(result);
+        return result < 0;
+    }
+    if (equal(cmd, "fsck")) {
+        if (argc != 1) {
+            write_string(2, "Usage: fsck\n");
+            return 1;
+        }
+        long blocks = file_check();
+        if (blocks < 0) {
+            write_string(2, "Filesystem check failed.\n");
+            return 1;
+        }
+        return !write_string(1, "Filesystem is consistent. ") || !number(blocks) ||
+            !write_string(1, " allocated blocks.\n");
+    }
     if (equal(cmd, "ps"))
         return show_processes();
     if (equal(cmd, "free"))

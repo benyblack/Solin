@@ -5,6 +5,7 @@
 #include "user_abi.h"
 #include <string.h>
 
+_Static_assert(FILE_COUNT * NAME_SIZE < SOLIN_CWD_MAX, "absolute cwd buffer size");
 _Static_assert(NAME_SIZE == SOLIN_NAME_MAX, "directory entry name size");
 
 long user_path(uintptr_t address, bool directory_suffix, struct path *path)
@@ -58,11 +59,16 @@ static long file_read_call(unsigned slot, uintptr_t buffer, size_t capacity)
     return bytes < 0 ? SOLIN_FILE_IO : bytes;
 }
 
+long file_mutation_error(void)
+{
+    return store_out_of_space() ? SOLIN_FILE_FULL : SOLIN_FILE_IO;
+}
+
 static long file_write_call(const struct path *path, uintptr_t buffer, size_t size, unsigned long flags)
 {
     if (store_directory(path->slot))
         return SOLIN_FILE_IS_DIRECTORY;
-    if (size > PROGRAM_MAX || flags > 1 || (size && !user_range(buffer, size, false)))
+    if (size > (flags == 1 ? PROGRAM_MAX : FILE_MAX) || flags > 1 || (size && !user_range(buffer, size, false)))
         return SOLIN_FILE_INVALID;
     if (flags == 1) {
         struct program program;
@@ -72,7 +78,7 @@ static long file_write_call(const struct path *path, uintptr_t buffer, size_t si
     if (path->slot == NO_SLOT && store_full())
         return SOLIN_FILE_FULL;
     if (!store_write_file(path, size ? (const void *)buffer : "", size, flags == 1, wall_seconds()))
-        return SOLIN_FILE_IO;
+        return file_mutation_error();
     return size;
 }
 
@@ -120,8 +126,39 @@ static long file_stat_call(unsigned slot, uintptr_t buffer, unsigned index)
     return 1;
 }
 
+static long rename_call(const struct path *source, uintptr_t destination)
+{
+    struct path target;
+    long result = user_path(destination, false, &target);
+    if (result < 0)
+        return result;
+    if (source->slot == ROOT_SLOT || target.slot == ROOT_SLOT)
+        return SOLIN_FILE_ROOT;
+    if (source->directory_alias || target.directory_alias)
+        return SOLIN_FILE_DIRECTORY_ALIAS;
+    if (source->slot == target.slot)
+        return 0;
+    bool directory = store_directory(source->slot);
+    if (target.slot != NO_SLOT) {
+        if (directory != store_directory(target.slot))
+            return directory ? SOLIN_FILE_NOT_DIRECTORY : SOLIN_FILE_IS_DIRECTORY;
+        if (directory && store_has_children(target.slot))
+            return SOLIN_FILE_NOT_EMPTY;
+        if (directory && process_uses_directory(target.slot))
+            return SOLIN_FILE_BUSY;
+    }
+    if (directory) {
+        for (unsigned parent = target.parent; parent != ROOT_SLOT; parent = store_parent(parent))
+            if (parent == source->slot)
+                return SOLIN_FILE_INVALID;
+    }
+    return store_rename(source, &target) ? 0 : file_mutation_error();
+}
+
 long file_syscall(unsigned long call, uintptr_t a0, uintptr_t a1, uintptr_t a2, uintptr_t a3)
 {
+    if (call == SOLIN_SYS_FS_CHECK)
+        return store_check() ? (long)store_allocated_blocks() : SOLIN_FILE_IO;
     struct path path;
     long result = user_path(a0, call == SOLIN_SYS_MKDIR, &path);
     if (result < 0)
@@ -133,11 +170,13 @@ long file_syscall(unsigned long call, uintptr_t a0, uintptr_t a1, uintptr_t a2, 
             return SOLIN_FILE_EXISTS;
         if (store_full())
             return SOLIN_FILE_FULL;
-        return store_put(&path, "", call == SOLIN_SYS_MKDIR, wall_seconds()) ? 0 : SOLIN_FILE_IO;
+        return store_put(&path, "", call == SOLIN_SYS_MKDIR, wall_seconds()) ? 0 : file_mutation_error();
     }
     if (path.slot == NO_SLOT)
         return SOLIN_FILE_MISSING;
     switch (call) {
+    case SOLIN_SYS_RENAME:
+        return rename_call(&path, a1);
     case SOLIN_SYS_FILE_READ:
         return file_read_call(path.slot, a1, a2);
     case SOLIN_SYS_DIR_ENTRY:
@@ -147,7 +186,7 @@ long file_syscall(unsigned long call, uintptr_t a0, uintptr_t a1, uintptr_t a2, 
     case SOLIN_SYS_TOUCH:
         if (path.slot == ROOT_SLOT)
             return SOLIN_FILE_ROOT;
-        return store_touch(path.slot, wall_seconds()) ? 0 : SOLIN_FILE_IO;
+        return store_touch(path.slot, wall_seconds()) ? 0 : file_mutation_error();
     case SOLIN_SYS_REMOVE:
         if (path.slot == ROOT_SLOT)
             return SOLIN_FILE_ROOT;
@@ -159,7 +198,7 @@ long file_syscall(unsigned long call, uintptr_t a0, uintptr_t a1, uintptr_t a2, 
             if (process_uses_directory(path.slot))
                 return SOLIN_FILE_BUSY;
         }
-        return store_remove(path.slot) ? 0 : SOLIN_FILE_IO;
+        return store_remove(path.slot) ? 0 : file_mutation_error();
     default:
         return SOLIN_FILE_INVALID;
     }

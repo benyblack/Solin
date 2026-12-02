@@ -15,12 +15,11 @@ FROM build AS user
 COPY user/ ./
 RUN gcc -E -P -I/include -x assembler-with-cpp link.ld.S -o link.ld && \
     mkdir /programs && \
-    for name in hello cat ls spin ed cc init sh grep wc core; do \
+    for name in hello ls spin ed cc init sh grep wc core ld; do \
         gcc $CFLAGS $LDFLAGS -Wl,-T,link.ld start.S "$name.c" -o "/programs/$name.elf" || exit 1; \
     done && \
-    gcc -E -P -I/include -x assembler-with-cpp cc_vm.ld.S -o vm.ld && \
-    gcc $CFLAGS -ffunction-sections -fdata-sections $LDFLAGS -Wl,--gc-sections,-T,vm.ld start.S cc_vm.c -o /programs/ccvm.elf && \
-    cp cc.c /programs/
+    gcc $CFLAGS $LDFLAGS -Wl,-T,link.ld start.S guest/cat.c guest/stream.c -o /programs/cat.elf && \
+    cp cc.c ld.c cc_*.h /programs/ && cp -r guest /programs/src
 
 FROM build AS disktool
 COPY kernel/ /src/kernel/

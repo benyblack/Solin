@@ -21,6 +21,10 @@ long chdir(const char *path);
 long getcwd(char *buf, unsigned long capacity);
 long file_mkdir(const char *path);
 long file_remove(const char *path);
+/* Rename replaces the exact destination atomically. Check returns the count
+   of allocated filesystem blocks, or a negative error on inconsistency. */
+long file_rename(const char *from, const char *to);
+long file_check(void);
 long file_touch(const char *path);
 long system_uptime(void);
 long system_memory(struct solin_memory_info *info);
