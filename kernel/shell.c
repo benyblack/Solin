@@ -72,12 +72,16 @@ static void execute(char *line)
     if (!*cmd)
         return;
     if (equals(cmd, "help")) {
-        print_line("help | run hello | uname | uptime | echo TEXT | write NAME TEXT | ls | cat NAME | rm NAME | reboot | poweroff");
+        print_line("help | run NAME | uname | uptime | echo TEXT | write NAME TEXT | ls | cat NAME | rm NAME | reboot | poweroff");
     } else if (equals(cmd, "run")) {
-        if (equals(args, "hello"))
-            run_hello();
+        char *name = take_word(&args);
+        unsigned slot = find_file(name);
+        if (!*name || *args)
+            print_line("Usage: run NAME");
+        else if (slot == FILE_COUNT)
+            print_line("File not found.");
         else
-            print_line("Usage: run hello");
+            run_program(slot);
     } else if (equals(cmd, "uname")) {
         print_line("Solin aarch64");
     } else if (equals(cmd, "uptime")) {
@@ -96,6 +100,8 @@ static void execute(char *line)
         unsigned slot = *args ? find_file(args) : FILE_COUNT;
         if (slot == FILE_COUNT)
             print_line("File not found.");
+        else if (equals(cmd, "cat") && store_program_size(slot))
+            print_line("Executable file.");
         else if (equals(cmd, "cat"))
             print_line(store_files()[slot].text);
         else if (!store_set(slot, "", ""))

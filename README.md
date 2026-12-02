@@ -21,27 +21,38 @@ solin# poweroff
 
 ## Run a user program
 
-At the Solin prompt, type `run hello` to launch the bundled executable. It prints a line and exits back to the shell.
+A new disk comes with a file called `hello`. Use `ls` to see it and `run NAME` to launch it. Solin reads the executable from its VirtIO disk each time you run it.
 
 ```text
+solin# ls
+hello
 solin# run hello
 Hello from user mode!
 solin#
 ```
 
-To change the greeting, edit [user/hello.c](user/hello.c), power off the VM, and run `make run` again. The build links `hello.elf` separately from the kernel. QEMU loads it at boot, and the shell starts it on demand.
+With the VM powered off, install the included sample under the name `greet` from the host terminal.
 
-The program runs in ARM64 user mode (EL0) with a 4 KiB read-only code and constants page and a fresh 16 KiB writable stack. The kernel runs at EL1. The MMU restricts kernel memory and device registers to EL1 and prevents execution from the user stack. The sample calls `console_write` to print, then returns from `main`. Its startup code makes the exit system call. A synchronous user fault ends the program and returns control to the shell.
+```sh
+make install NAME=greet
+make run
+```
 
-This first version runs one bundled program synchronously. The file store holds text only. Programs must return or fault before the shell can accept another command.
+At the Solin prompt, enter `run greet`. It prints `Hello from user mode!`.
+
+Omit `PROGRAM` to install the sample. To install your own compiled program, set `PROGRAM` to the path of a Solin ELF on your host and `NAME` to the filename you want in Solin. If the file is missing or unreadable, `make install` reports its path and stops before starting Docker.
+
+To modify the sample, edit [user/hello.c](user/hello.c) and run `make install NAME=greet` followed by `make run`. The installer can replace an existing executable. It reports a name conflict if the name belongs to a text file. In Solin, `rm NAME` deletes either kind of file and `write NAME TEXT` replaces its contents with text. Deleting the sample persists across boots.
+
+Programs use the [Solin startup code](user/start.S) and [linker script](user/link.ld.S). The loader accepts static little-endian AArch64 ELF64 executables up to 16 KiB, with one read-only executable load segment at the Solin user address. Code and constants share a 4 KiB page. Each launch starts with a cleared 16 KiB writable stack. The kernel checks the file checksum, segment bounds, and entry point before entering ARM64 user mode (EL0). The shell resumes when the program exits or faults.
 
 ## Storage
 
-The shell stores up to 16 single-line text files on an 8 KiB virtual disk. Names can be up to 31 characters. The entire input line, including the command and name, can be up to 191 characters. Writing an existing name replaces its contents.
+The 520 KiB virtual disk holds up to 16 named files in a flat directory. Names can be up to 31 characters. The entire shell input line, including the command and name, can be up to 191 characters.
 
-`make run` keeps the disk in the Docker volume `solin-data`. Files survive reboot, shutdown, and image rebuilds. To start a separate disk, run `make run SOLIN_VOLUME=solin-second`.
+`make run` and `make install` use the Docker volume `solin-data`. Files survive reboot, shutdown, and image rebuilds. To use a separate disk, pass the same `SOLIN_VOLUME=solin-second` to both targets.
 
-The kernel drives a VirtIO block device and alternates between two checksummed snapshots. On boot it loads the newest valid copy. An empty disk starts with zero files. If the disk cannot be read or contains data with no valid copy, the shell reports that storage is unavailable and disables file changes.
+The first launch with an older 8 KiB disk upgrades a copy and preserves its text files. It adds the sample when a directory slot and the name `hello` are available. The filesystem alternates between two checksummed directory snapshots. Executables have separately checksummed payloads that the kernel reads on demand.
 
 ## How it boots
 

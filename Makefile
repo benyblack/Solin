@@ -1,9 +1,31 @@
 SOLIN_VOLUME ?= solin-data
 
-.PHONY: build run
+NAME ?= hello
+PROGRAM ?=
+
+export PROGRAM NAME
+ifdef PROGRAM
+PROGRAM_MOUNT = --mount "type=bind,source=$$(realpath "$$PROGRAM"),target=/input.elf,readonly"
+PROGRAM_INPUT = /input.elf
+endif
+
+.PHONY: build run install
 
 build:
 	docker build --platform linux/arm64 -t solin-vm .
 
 run: build
 	docker run --rm -it --platform linux/arm64 --network none -v "$(SOLIN_VOLUME):/data" solin-vm
+
+install:
+ifdef PROGRAM
+	@if [ ! -f "$$PROGRAM" ] || [ ! -r "$$PROGRAM" ]; then \
+		printf 'Cannot read program file: %s\n' "$$PROGRAM" >&2; \
+		printf 'Supply an existing Solin ELF, or omit PROGRAM to install the sample.\n' >&2; \
+		exit 1; \
+	fi
+endif
+	$(MAKE) build
+	docker run --rm --platform linux/arm64 --network none -v "$(SOLIN_VOLUME):/data" \
+		$(PROGRAM_MOUNT) \
+		solin-vm install "$$NAME" $(PROGRAM_INPUT)

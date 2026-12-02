@@ -1,10 +1,12 @@
 #include "solin.h"
+#include "program.h"
+#include "store.h"
+#include <string.h>
 #include "user_abi.h"
 #include <stdbool.h>
 #include <stddef.h>
-extern void *memset(void *dst, int byte, size_t count);
 
-/* Stage 1 identity map for the QEMU virt board. Only the application page
+/* ARM64 stage 1 mappings for the QEMU virt board. Only the application page
    and its stack grant access to EL0. Device memory is privileged and XN. */
 #define TABLE_OR_PAGE 3ul
 #define BLOCK 1ul
@@ -17,6 +19,10 @@ extern void *memset(void *dst, int byte, size_t count);
 #define USER_XN (1ul << 54)
 
 static _Alignas(4096) uint64_t root[512], ram[512], app[512];
+/* Load through the kernel's privileged identity mapping. The EL0 alias
+   stays read-only and executable throughout the life of the VM. */
+static _Alignas(4096) uint8_t user_code[SOLIN_PAGE_SIZE];
+static uint8_t image[PROGRAM_MAX];
 extern char exception_vectors[];
 extern int user_enter(uintptr_t entry, uintptr_t stack);
 
@@ -27,7 +33,7 @@ void user_init(void)
     root[1] = (uintptr_t)ram | TABLE_OR_PAGE;
     ram[0] = 0x40000000ul | BLOCK | normal_ram | USER_XN;
     ram[1] = (uintptr_t)app | TABLE_OR_PAGE;
-    app[0] = SOLIN_USER_TEXT | normal_ram | TABLE_OR_PAGE | USER | READ_ONLY | PRIV_XN;
+    app[0] = (uintptr_t)user_code | normal_ram | TABLE_OR_PAGE | USER | READ_ONLY | PRIV_XN;
     for (uintptr_t p = SOLIN_USER_STACK; p < SOLIN_USER_STACK + SOLIN_STACK_SIZE; p += SOLIN_PAGE_SIZE)
         app[(p - SOLIN_USER_TEXT) / SOLIN_PAGE_SIZE] =
             p | normal_ram | TABLE_OR_PAGE | USER | PRIV_XN | USER_XN;
@@ -53,10 +59,29 @@ void user_init(void)
     __asm__ volatile ("msr sctlr_el1, %0\n\tisb" :: "r"(control) : "memory");
 }
 
-void run_hello(void)
+void run_program(unsigned slot)
 {
+    struct program program;
+    unsigned size = store_program_size(slot);
+    if (!size) {
+        console_print("This file is not executable.\n");
+        return;
+    }
+    if (!store_read_program(slot, image)) {
+        console_print("Cannot read program or checksum mismatch.\n");
+        return;
+    }
+    if (!program_parse(image, size, &program)) {
+        console_print("Unsupported Solin executable.\n");
+        return;
+    }
+    memset(user_code, 0, sizeof(user_code));
+    memcpy(user_code, program.code, program.bytes);
+    /* Both aliases use non-cacheable RAM. Synchronize instruction fetch
+       after replacing the previous program at the same virtual address. */
+    __asm__ volatile ("dsb ish; ic iallu; dsb ish; isb" ::: "memory");
     memset((void *)SOLIN_USER_STACK, 0, SOLIN_STACK_SIZE);
-    int status = user_enter(SOLIN_USER_TEXT, SOLIN_USER_STACK + SOLIN_STACK_SIZE);
+    int status = user_enter(program.entry, SOLIN_USER_STACK + SOLIN_STACK_SIZE);
     if (status > 0) {
         console_print("Program exited with status ");
         console_uint(status);

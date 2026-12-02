@@ -13,7 +13,7 @@ void console_print(const char *text);
 char console_getc(void);
 void poweroff(void);
 void user_init(void);
-void run_hello(void);
+void run_program(unsigned slot);
 void shell_run(void);
 
 #endif
