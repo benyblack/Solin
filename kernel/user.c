@@ -1,7 +1,9 @@
+#include "arch.h"
 #include "solin.h"
 #include "fd.h"
 #include "fd_abi.h"
 #include "file_syscalls.h"
+#include "kernel_boot.h"
 #include "program.h"
 #include "store.h"
 #include "user_abi.h"
@@ -65,17 +67,6 @@ static uint8_t image[PROGRAM_MAX];
 extern char exception_vectors[];
 extern void user_resume(const struct user_context *context);
 
-static void invalidate_translations(void)
-{
-    __asm__ volatile ("dsb ishst; tlbi vmalle1; dsb ish; isb" ::: "memory");
-}
-
-static void switch_tables(const struct address_space *tables)
-{
-    __asm__ volatile ("dsb ishst; msr ttbr0_el1, %0; isb" :: "r"(tables->root) : "memory");
-    invalidate_translations();
-}
-
 void user_init(void)
 {
     const uint64_t normal_ram = NORMAL | INNER_SHAREABLE | ACCESSED;
@@ -102,17 +93,9 @@ void user_init(void)
     /* 39-bit TTBR0, 4 KiB granule, TTBR1 walks disabled.
        MAIR identifies Device-nGnRnE and Normal Non-cacheable. */
     uint64_t tcr = 25ul | (3ul << 12) | (1ul << 23);
-    uint64_t control;
-    /* The Solin ABI uses integer registers. Trap any EL0 SIMD/FP access. */
-    __asm__ volatile ("mrs %0, cpacr_el1" : "=r"(control));
-    control &= ~(3ul << 20);
-    __asm__ volatile ("msr cpacr_el1, %0" :: "r"(control) : "memory");
-    __asm__ volatile ("msr vbar_el1, %1; msr mair_el1, %2; msr tcr_el1, %3; mrs %0, sctlr_el1"
-                      : "=r"(control) : "r"(exception_vectors), "r"(0x4400ul), "r"(tcr)
-                      : "memory");
-    switch_tables(&kernel_tables);
-    control |= 1; /* Enable translation at EL1 and EL0. */
-    __asm__ volatile ("msr sctlr_el1, %0; isb" :: "r"(control) : "memory");
+    uint64_t control = arch_configure_translation(exception_vectors, 0x4400ul, tcr);
+    arch_switch_tables(kernel_tables.root);
+    arch_enable_translation(control | 1);
 }
 
 size_t process_memory_reserved(void)
@@ -179,7 +162,7 @@ static uintptr_t user_allocate(size_t bytes)
     if (mapped > current->heap_mapped) {
         map_pages(current, SOLIN_USER_HEAP + current->heap_mapped, mapped - current->heap_mapped, false);
         current->heap_mapped = mapped;
-        invalidate_translations();
+        arch_invalidate_translations();
     }
     return address;
 }
@@ -522,7 +505,7 @@ static long spawn_program(unsigned slot, unsigned argc, const char *const argv[]
     }
 
     /* Ensure instructions are visible at the EL0 alias after copying. */
-    __asm__ volatile ("dsb ish; ic iallu; dsb ish; isb" ::: "memory");
+    arch_sync_instructions();
     process->heap_used = 0;
     process->heap_mapped = 0;
     process->legacy_written = 0;
@@ -679,6 +662,17 @@ static long dispatch(const struct user_context *frame)
         return -1;
     case SOLIN_SYS_PROCESS_INFO:
         return process_info(a0, a1);
+    case SOLIN_SYS_KERNEL_INSTALL: {
+        struct path path;
+        long result = user_path(a0, false, &path);
+        if (result < 0)
+            return result;
+        if (path.slot == NO_SLOT)
+            return SOLIN_FILE_MISSING;
+        if (store_directory(path.slot))
+            return SOLIN_FILE_IS_DIRECTORY;
+        return kernel_boot_install(path.slot);
+    }
     }
     return -1;
 }
@@ -693,8 +687,7 @@ bool user_trap(struct user_context *frame, bool irq)
         return false;
     }
 
-    uint64_t syndrome;
-    __asm__ volatile ("mrs %0, esr_el1" : "=r"(syndrome));
+    uint64_t syndrome = arch_exception_syndrome();
     if ((syndrome >> 26) != 0x15 || (syndrome & 0xffff) != 0) {
         console_print("Program stopped on a user exception.\n");
         finish(current, -1);
@@ -704,6 +697,14 @@ bool user_trap(struct user_context *frame, bool irq)
     long result = dispatch(frame);
     if (!current->pid || current->exited)
         return false;
+    /* A foreground shell started by init has reached its terminal read loop.
+       This also works with shells installed by earlier Solin releases. */
+    if ((result > 0 || result == SOLIN_FD_BLOCKED) &&
+        (frame->x[8] == SOLIN_SYS_CONSOLE_READ ||
+         (frame->x[8] == SOLIN_SYS_FD_READ && frame->x[0] == 0)) &&
+        current->parent == 1 && !strcmp(current->name, "sh") && process_terminal_foreground() &&
+        fd_syscall(&current->descriptors, SOLIN_SYS_FD_ISATTY, 0, 0, 0, true) == 1)
+        kernel_boot_shell_ready();
     if (result == SOLIN_FD_BLOCKED || result == PROCESS_WAIT_BLOCKED) {
         current->blocked = true;
         current->context = *frame;
@@ -741,11 +742,11 @@ static bool process_step(void)
         if (!process->pid || process->exited || (process->blocked && !blocked_ready(process)))
             continue;
         current = process;
-        switch_tables(process->tables);
+        arch_switch_tables(process->tables->root);
         if (process->blocked) {
             long result = dispatch(&process->context);
             if (result == SOLIN_FD_BLOCKED || result == PROCESS_WAIT_BLOCKED) {
-                switch_tables(&kernel_tables);
+                arch_switch_tables(kernel_tables.root);
                 current = NULL;
                 continue;
             }
@@ -757,7 +758,7 @@ static bool process_step(void)
         timer_arm();
         user_resume(&process->context);
         timer_stop();
-        switch_tables(&kernel_tables);
+        arch_switch_tables(kernel_tables.root);
         current = NULL;
         return true;
     }

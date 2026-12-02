@@ -5,7 +5,7 @@ mode=${2:-fresh}
 files=/usr/share/solin
 disktool mkdir "$disk" /bin
 
-if [ "$mode" = existing-userland ] || [ "$mode" = existing-shell ]; then
+if [ "$mode" = existing-userland ] || [ "$mode" = existing-shell ] || [ "$mode" = existing-native ]; then
     # Refresh the previous release's stock tools. Preserve locally replaced
     # programs, source edits, and commands the user explicitly removed.
     old=$(mktemp)
@@ -21,6 +21,11 @@ if [ "$mode" = existing-userland ] || [ "$mode" = existing-shell ]; then
             [ "$status" = 3 ] || exit "$status"
         fi
     done <<'STOCK'
+0a9d681564b827628d8b91ec2bf99b031e19339813e3c9221ebe0d28327b9cb7 /bin/cc cc.elf install
+90746d518de370ffbb596e29cc77356c7f1bd91d203485349bdd6926e1e0cebc /cc.c cc.c replace-source
+59960354eee4016d6f926562327152fd9ca3edc5e394e2a161f82487c5a531cf /ld.c ld.c replace-source
+ccee11daecb863e5a98979c97357efd60ecc00105dcf0ae33f84dc15dbdf78fc /bin/ld ld.elf install
+51e551c9c018781d482bce213b63fd25e595d20a3f051b5e2f9a2b02452840cc /cc_object.h cc_object.h replace-source
 850a894a105849c02ace2a8524d7bddedfe53cf567d85e8b8d5b6ca3b47d50d4 /bin/cat cat.elf install
 9d5d339f8c747f8c0b09b27c7d57e70bbb7f4c5b672ef4150d0a4c0417ffd3f5 /bin/cat cat.elf install
 a2829e54c05b94189f047b8f039a32c1c311a849f63c7a758043f40780665060 /bin/ls ls.elf install
@@ -28,6 +33,7 @@ a2829e54c05b94189f047b8f039a32c1c311a849f63c7a758043f40780665060 /bin/ls ls.elf 
 506989b710d0b3fdcd596f7225454de9442d8e66889e9bdeb36c0e5c802ad95d /cc.c cc.c replace-source
 46afe0b03f9b0966088846a69bfb0f6afb072dbf7e8efb8c79dd1bda5d9ef61a /bin/cc cc.elf install
 59ded1739bc9c0db29cf34f23a33a267ce714b675130bbdabde1b7980f38037d /cc.c cc.c replace-source
+39c4b3fda858a4cb892a3654cf506b095d69a763210815df7096c2247196a9bd /bin/sh sh.elf install
 66388ee3edb616c9dbfc909580e5221cb47d4a4b17ab011806c15ed8fa5ed96c /bin/sh sh.elf install
 STOCK
 else
@@ -39,7 +45,7 @@ else
     done
     disktool source "$disk" /cc.c "$files/cc.c"
 fi
-if [ "$mode" != existing-shell ]; then
+if [ "$mode" != existing-shell ] && [ "$mode" != existing-native ]; then
     for name in init sh; do
         disktool seed-boot "$disk" "/bin/$name" "$files/$name.elf"
     done
@@ -50,16 +56,29 @@ if [ "$mode" != existing-shell ]; then
         disktool seed "$disk" "/bin/$name" "$files/core.elf"
     done
 fi
-disktool seed "$disk" /bin/ld "$files/ld.elf"
-for name in mv fsck; do
-    disktool seed "$disk" "/bin/$name" "$files/core.elf"
+if [ "$mode" != existing-native ]; then
+    disktool seed "$disk" /bin/ld "$files/ld.elf"
+    for name in mv fsck; do
+        disktool seed "$disk" "/bin/$name" "$files/core.elf"
+    done
+    disktool source "$disk" /ld.c "$files/ld.c"
+    for header in "$files"/cc_*.h; do
+        disktool source "$disk" "/${header##*/}" "$header"
+    done
+    disktool mkdir "$disk" /src
+    for source in "$files"/src/*; do
+        disktool source "$disk" "/src/${source##*/}" "$source"
+    done
+fi
+disktool source "$disk" /cc_elf_records.h "$files/cc_elf_records.h"
+for name in as kcc elfld build-kernel; do
+    disktool seed "$disk" "/bin/$name" "$files/$name.elf"
 done
-disktool source "$disk" /ld.c "$files/ld.c"
-for header in "$files"/cc_*.h; do
-    disktool source "$disk" "/${header##*/}" "$header"
-done
-disktool mkdir "$disk" /src
-for source in "$files"/src/*; do
-    disktool source "$disk" "/src/${source##*/}" "$source"
+disktool seed "$disk" /bin/kernel-install "$files/core.elf"
+for directory in kernel boot include; do
+    disktool mkdir "$disk" "/$directory"
+    for input in "$files/$directory"/*; do
+        disktool source "$disk" "/$directory/${input##*/}" "$input"
+    done
 done
 disktool mark-release "$disk"

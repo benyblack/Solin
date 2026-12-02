@@ -4,7 +4,46 @@ long file_read(const char *path, void *buffer, unsigned long bytes);
 long file_write(const char *path, const void *buffer, unsigned long bytes, unsigned long flags);
 void *user_alloc(unsigned long bytes);
 
+long process_spawn(const char *path, unsigned argc, char **argv, const void *options);
+long process_wait(unsigned long pid, long *status, unsigned flags);
+
 #include "cc_link.h"
+
+static int general_link(int argc, char **argv)
+{
+    long pid;
+    long status;
+    status = 0;
+    pid = process_spawn("/bin/elfld", argc, argv, 0);
+    if (pid < 0 || process_wait(pid, &status, 0) != pid) {
+        link_fail("cannot run /bin/elfld");
+        return 1;
+    }
+    return status != 0;
+}
+
+/* Older bootstrap objects have no producer tag. Recognize their exact section
+   name table as well as its index before choosing the bootstrap linker. */
+static long bootstrap_object(const char *image, long size)
+{
+    const char *names;
+    long sections;
+    long at;
+    long i;
+    names = "\0.text\0.rodata\0.bss\0.rela.text\0.symtab\0.strtab\0.shstrtab";
+    if (size < ELF_HEADER || elf_get(image + 60, 2) != OBJ_SECTIONS ||
+        elf_get(image + 62, 2) != OBJ_SHSTRTAB) return 0;
+    sections = link_field(image + 40);
+    if (!link_range(sections, OBJ_SECTIONS * ELF_SECTION, size)) return 0;
+    at = link_pos(image + sections, OBJ_SHSTRTAB);
+    if (link_size(image + sections, OBJ_SHSTRTAB) != 57 || !link_range(at, 57, size)) return 0;
+    i = 0;
+    while (i < 57) {
+        if (image[at + i] != names[i]) return 0;
+        i = i + 1;
+    }
+    return 1;
+}
 
 int main(int argc, char **argv)
 {
@@ -15,6 +54,8 @@ int main(int argc, char **argv)
     long size;
     long capacity;
     char *output;
+    if (argc >= 4 && argv[1][0] == '-' && argv[1][1] == 'k' && !argv[1][2])
+        return general_link(argc, argv);
     if (argc < 3 || argc - 2 > LINK_INPUT_LIMIT) {
         console_write("Usage: ld OUTPUT INPUT.o...\n", 28);
         return 1;
@@ -35,6 +76,9 @@ int main(int argc, char **argv)
             link_fail("cannot read input or combined objects exceed 512 KiB");
             return 1;
         }
+        /* The bootstrap linker knows Solin cc's fixed section layout. */
+        if (!bootstrap_object(inputs + used, size))
+            return general_link(argc, argv);
         if (link_prepare(objects + (i - 2) * LINK_FIELDS, inputs + used, size) < 0)
             return 1;
         used = used + size;

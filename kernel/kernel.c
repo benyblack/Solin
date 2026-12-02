@@ -1,3 +1,6 @@
+#include "arch.h"
+#include "kernel_boot.h"
+#include "banner.h"
 #include "solin.h"
 #include "store.h"
 #include "user_abi.h"
@@ -157,35 +160,29 @@ size_t console_read_input(char *buffer, size_t capacity)
 void console_wait(void)
 {
     /* A pending receive IRQ wakes WFI even while the kernel masks IRQs. */
-    __asm__ volatile ("dsb sy; wfi" ::: "memory");
+    arch_wait();
 }
 
 static uint64_t boot_ticks;
 
 uint64_t timer_ticks(void)
 {
-    uint64_t ticks;
-    __asm__ volatile ("isb; mrs %0, cntpct_el0" : "=r"(ticks));
-    return ticks;
+    return arch_timer_ticks();
 }
 
 uint64_t timer_frequency(void)
 {
-    uint64_t frequency;
-    __asm__ volatile ("mrs %0, cntfrq_el0" : "=r"(frequency));
-    return frequency;
+    return arch_timer_frequency();
 }
 
 void timer_arm(void)
 {
-    uint64_t ticks = timer_frequency() / 100;
-    __asm__ volatile ("msr cntv_tval_el0, %0; msr cntv_ctl_el0, %1; isb"
-                      :: "r"(ticks), "r"(1ul) : "memory");
+    arch_timer_arm(timer_frequency() / 100);
 }
 
 void timer_stop(void)
 {
-    __asm__ volatile ("msr cntv_ctl_el0, xzr; isb" ::: "memory");
+    arch_timer_stop();
 }
 
 void acknowledge_irq(void)
@@ -232,8 +229,7 @@ void memory_info(struct solin_memory_info *info)
 
 static void psci(uint32_t function)
 {
-    register unsigned long function_id __asm__("x0") = function;
-    __asm__ volatile ("hvc #0" : "+r"(function_id) :: "memory");
+    arch_psci(function);
     console_print("Firmware request failed.\n");
 }
 
@@ -249,13 +245,14 @@ void reboot(void)
     psci(0x84000009);
 }
 
-void kernel_main(void)
+void kernel_main(uint64_t boot_magic, uint64_t boot_generation)
 {
     boot_ticks = timer_ticks();
     console_init();
     user_init();
-    console_print("Solin | ARM64\nType help for commands.\n");
+    console_print(SOLIN_BANNER "\nType help for commands.\n");
     if (!store_load())
         console_print("Storage unavailable. File changes are disabled.\n");
+    kernel_boot_begin(boot_magic, boot_generation);
     process_boot();
 }

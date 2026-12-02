@@ -348,6 +348,7 @@ static int execute_builtin(struct shell *shell, enum builtin command, unsigned a
         return !write_string(output,
             "ls [-l] [PATH] | cat [PATH] | echo TEXT | mkdir PATH | rm PATH | touch PATH\n"
             "mv SOURCE DESTINATION | fsck | cc SOURCE OUTPUT | cc -c SOURCE OBJECT | ld OUTPUT OBJECT ...\n"
+            "as SOURCE.S -o OBJECT | build-kernel [OUTPUT] | kernel-install KERNEL.elf\n"
             "ps | kill PID | uname | free | uptime | poweroff | reboot\n"
             "cd [PATH] | pwd | exit [STATUS] | sh [SCRIPT] | grep PATTERN [FILE] | wc [-lwc] [FILE]\n"
             "write PATH TEXT | run PATH [ARGS] | COMMAND [ARGS] | help\n"

@@ -144,6 +144,22 @@ int main(int argc, char **argv)
         return system_poweroff() < 0;
     if (equal(cmd, "reboot"))
         return system_reboot() < 0;
+    if (equal(cmd, "kernel-install")) {
+        if (argc != 2) {
+            write_string(2, "Usage: kernel-install KERNEL.elf\n");
+            return 1;
+        }
+        long result = kernel_install(argv[1]);
+        if (result == SOLIN_FILE_BUSY)
+            write_string(2, "Boot the existing kernel trial before installing another.\n");
+        else if (result == SOLIN_FILE_BAD_EXECUTABLE)
+            write_string(2, "Invalid Solin ARM64 kernel ELF or kernel exceeds 2 MiB.\n");
+        else if (result < 0)
+            print_file_error(result);
+        else
+            write_string(1, "Kernel staged for trial on the next boot.\n");
+        return result < 0;
+    }
     if (equal(cmd, "mkdir") || equal(cmd, "touch") || equal(cmd, "write") || equal(cmd, "rm"))
         return change_file(cmd, argc, argv);
     return 1;

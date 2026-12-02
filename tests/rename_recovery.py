@@ -36,13 +36,13 @@ def cut_power(volume, config):
         "docker", "run", "--rm", "-i", "--name", name, "--network", "none",
         "-v", volume + ":/data", "-v", str(config) + ":/fault.cfg:ro",
         "--entrypoint", "qemu-system-aarch64", IMAGE,
-        "-machine", "virt,gic-version=2", "-cpu", "cortex-a53", "-m", "128M",
+        "-machine", "virt,gic-version=2,highmem-ecam=off", "-device", "i6300esb,addr=1", "-cpu", "cortex-a53", "-m", "128M",
         "-nodefaults", "-display", "none", "-serial", "stdio", "-nic", "none",
         "-qmp", "tcp:127.0.0.1:4444,server=on,wait=off",
         "-global", "virtio-mmio.force-legacy=false",
         "-drive", "if=none,id=storage,file=blkdebug:/fault.cfg:/data/solin.img,"
                   "format=raw,cache=writethrough,werror=stop",
-        "-device", "virtio-blk-device,drive=storage", "-kernel", "/solin.elf",
+        "-device", "virtio-blk-device,drive=storage", "-kernel", "/boot.elf",
     ]
     with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                           stderr=subprocess.STDOUT) as vm:

@@ -1,6 +1,8 @@
 /* Host-side image preparation uses the guest filesystem and ELF parser. */
 #include "block.h"
+#include "kernel_image.h"
 #include "program.h"
+#include "slots.h"
 #include "store.h"
 #include <stdio.h>
 #include <string.h>
@@ -12,6 +14,7 @@
 static FILE *disk;
 static long disk_bytes;
 static uint8_t input[FILE_MAX];
+_Static_assert(sizeof(input) >= BOOT_IMAGE_MAX, "disktool kernel input buffer");
 
 bool block_init(unsigned sectors)
 {
@@ -25,7 +28,8 @@ bool block_transfer(bool write, unsigned sector, void *data, unsigned bytes)
     if (write) {
         /* Persist staged blocks before publishing a checkpoint, as the guest's
            write-through device does. */
-        bool checkpoint = sector < 2 * SNAPSHOT_BYTES / 512;
+        bool checkpoint = sector < 2 * SNAPSHOT_BYTES / 512 ||
+                          (sector >= BOOT_METADATA_SECTOR && sector < BOOT_METADATA_SECTOR + 2);
         if (checkpoint && fsync(fileno(disk)) != 0)
             return false;
         return fwrite(data, 1, bytes, disk) == bytes && fflush(disk) == 0 &&
@@ -90,6 +94,72 @@ static int rename_file(const char *from, const char *to)
         ? 0 : error("Rename failed.");
 }
 
+static int boot_status(void)
+{
+    struct boot_state state;
+    if (!boot_read_state(&state))
+        return error("Boot metadata unavailable.");
+    char confirmed = 'A' + state.confirmed;
+    if (state.phase == BOOT_CONFIRMED)
+        printf("confirmed %c\n", confirmed);
+    else
+        printf("%s %c (confirmed %c)\n", state.phase == BOOT_PENDING ? "pending" : "attempted",
+               'A' + (state.confirmed ^ 1), confirmed);
+    return 0;
+}
+
+static int install_kernel(const char *path, bool seed)
+{
+    struct boot_state state;
+    if (seed && disk_bytes == BOOT_DISK_BYTES && boot_read_state(&state))
+        return 0;
+    if (seed && disk_bytes != DISK_BYTES)
+        return error("Cannot initialize the damaged boot area.");
+    if (!seed && (disk_bytes != BOOT_DISK_BYTES || !boot_read_state(&state)))
+        return error("Boot metadata unavailable.");
+    if (!seed && state.phase != BOOT_CONFIRMED)
+        return error("Boot the existing kernel trial before installing another.");
+    if (!seed && !boot_read_image(&state, state.confirmed, NULL))
+        return error("Confirmed kernel is damaged. Boot to recover before installing another.");
+    FILE *source = fopen(path, "rb");
+    if (!source)
+        return error("Cannot open kernel ELF.");
+    size_t size = fread(input, 1, BOOT_IMAGE_MAX, source);
+    bool readable = fgetc(source) == EOF && !ferror(source);
+    fclose(source);
+    struct kernel_image image;
+    size_t headers = size < BOOT_CHUNK_BYTES ? size : BOOT_CHUNK_BYTES;
+    if (!readable || !kernel_image_parse(input, headers, size, &image))
+        return error("Invalid Solin ARM64 kernel ELF or kernel exceeds 2 MiB.");
+    uint32_t now = (uint32_t)time(NULL);
+    if (seed) {
+        struct path directory;
+        if (store_lookup("/boot", false, &directory) ||
+            (directory.slot == NO_SLOT && !store_put(&directory, "", true, now)) ||
+            (directory.slot != NO_SLOT && !store_directory(directory.slot)))
+            return error("Cannot create the /boot directory for kernel images.");
+        for (unsigned i = 0; i < 2; ++i) {
+            struct path target;
+            if (store_lookup(boot_image_path(i), false, &target) || target.slot != NO_SLOT) {
+                fprintf(stderr, "Cannot reserve existing path %s for a boot image.\n", boot_image_path(i));
+                return 1;
+            }
+        }
+    }
+
+    unsigned index = seed ? 0 : state.confirmed ^ 1;
+    struct path destination;
+    if (store_lookup(boot_image_path(index), false, &destination) ||
+        !store_write_file(&destination, input, size, false, now))
+        return error("Cannot write the kernel image file.");
+    if (seed && ftruncate(fileno(disk), BOOT_DISK_BYTES) != 0)
+        return error("Cannot allocate boot metadata.");
+    struct boot_image slot = {size, boot_image_checksum(input, size)};
+    if (!(seed ? boot_seed(&slot) : boot_stage(&state, &slot)) || fclose(disk) != 0)
+        return error("Kernel installation failed.");
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
     if (argc >= 2 && strcmp(argv[1], "create") == 0 && (argc == 3 || argc == 4))
@@ -98,13 +168,22 @@ int main(int argc, char **argv)
         return error("Usage: disktool OPERATION DISK [PATH [INPUT]]");
     bool check = argc == 3 && strcmp(argv[1], "check") == 0;
     bool release = argc == 3 && strcmp(argv[1], "release") == 0;
+    bool status = argc == 3 && strcmp(argv[1], "boot-status") == 0;
+    bool boot_install = argc == 4 && strcmp(argv[1], "boot-install") == 0;
+    bool boot_seed_image = argc == 4 && strcmp(argv[1], "boot-seed") == 0;
     bool extract = strcmp(argv[1], "extract") == 0;
-    disk = fopen(argv[2], check || release || extract ? "rb" : "r+b");
+    disk = fopen(argv[2], check || release || extract || status ? "rb" : "r+b");
     if (!disk || fseek(disk, 0, SEEK_END) != 0)
         return error("Cannot open disk.");
     disk_bytes = ftell(disk);
-    if (disk_bytes != DISK_BYTES || !store_load())
+    if (disk_bytes != DISK_BYTES && disk_bytes != BOOT_DISK_BYTES)
         return error("Unrecognized or damaged disk.");
+    if (status)
+        return boot_status();
+    if (!store_load())
+        return error("Unrecognized or damaged disk.");
+    if (boot_install || boot_seed_image)
+        return install_kernel(argv[3], boot_seed_image);
     if (check) {
         if (!store_check())
             return error("Filesystem consistency check failed.");
@@ -116,7 +195,7 @@ int main(int argc, char **argv)
         return 0;
     }
     if (argc == 3 && strcmp(argv[1], "mark-release") == 0)
-        return store_set_system_release(2) && fclose(disk) == 0 ? 0 : error("Cannot mark system release.");
+        return store_set_system_release(3) && fclose(disk) == 0 ? 0 : error("Cannot mark system release.");
     if (argc == 5 && strcmp(argv[1], "rename") == 0)
         return rename_file(argv[3], argv[4]);
     bool directory = strcmp(argv[1], "mkdir") == 0;

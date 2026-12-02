@@ -3,6 +3,8 @@ long console_write(const char *text, unsigned long bytes);
 long file_read(const char *path, void *buffer, unsigned long bytes);
 long file_write(const char *path, const void *buffer, unsigned long bytes, unsigned long flags);
 void *user_alloc(unsigned long bytes);
+long process_spawn(const char *path, unsigned argc, char **argv, const void *options);
+long process_wait(unsigned long pid, void *status, unsigned flags);
 
 #include "cc_preprocess.h"
 #include "cc_object.h"
@@ -1021,6 +1023,8 @@ static long compile(long object_only)
     builtin("fd_write", TY_LONG, 12, 3);
     builtin("fd_close", TY_LONG, 13, 1);
     builtin("fd_isatty", TY_LONG, 15, 1);
+    builtin("process_spawn", TY_LONG, 16, 4);
+    builtin("process_wait", TY_LONG, 17, 3);
     builtin("file_rename", TY_LONG, 30, 2);
     builtin("file_check", TY_LONG, 31, 0);
     next();
@@ -1070,9 +1074,20 @@ int main(int argc, char **argv)
 {
     long size;
     long object_only;
+    long pid;
+    long status;
     const char *input;
     const char *output;
     char *object;
+    if (argc > 1 && same(argv[1], length(argv[1]), "--kernel", 8)) {
+        status = 0;
+        pid = process_spawn("/bin/kcc", argc - 1, argv + 1, 0);
+        if (pid <= 0 || process_wait(pid, &status, 0) != pid) {
+            print("cc: cannot run kernel compiler\n");
+            return 1;
+        }
+        return status != 0;
+    }
     object_only = argc > 1 && same(argv[1], length(argv[1]), "-c", 2);
     if (!object_only && argc == 3) {
         input = argv[1];
@@ -1084,7 +1099,7 @@ int main(int argc, char **argv)
         input = argv[2];
         output = argv[4];
     } else {
-        print("Usage: cc INPUT.c OUTPUT or cc -c INPUT.c [-o] OUTPUT.o\n");
+        print("Usage: cc INPUT.c OUTPUT, cc -c INPUT.c [-o] OUTPUT.o, or cc --kernel -c INPUT.c -o OUTPUT.o\n");
         return 1;
     }
 

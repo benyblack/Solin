@@ -1,0 +1,15 @@
+kernel/start.S
+kernel/user_entry.S
+kernel/arch.S
+kernel/block.c
+kernel/fd.c
+kernel/file_syscalls.c
+kernel/kernel.c
+kernel/kernel_boot.c
+kernel/memory.c
+kernel/program.c
+kernel/store.c
+kernel/user.c
+boot/slots.c
+boot/kernel_image.c
+boot/watchdog.c

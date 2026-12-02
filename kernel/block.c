@@ -1,3 +1,4 @@
+#include "arch.h"
 #include "block.h"
 #include "solin.h"
 
@@ -24,11 +25,6 @@ static volatile struct {
 static struct { uint32_t type, reserved; uint64_t sector; } request;
 static volatile uint8_t result;
 static bool ready;
-
-static void barrier(void)
-{
-    __asm__ volatile ("dmb sy" ::: "memory");
-}
 
 static void set_address(unsigned reg, uintptr_t address)
 {
@@ -74,7 +70,7 @@ bool block_init(unsigned sectors_needed)
     set_address(AVAIL_ADDR, (uintptr_t)&avail);
     set_address(USED_ADDR, (uintptr_t)&used);
     avail.flags = 1; /* Poll completions. */
-    barrier();
+    arch_barrier();
     REG(QUEUE_READY) = 1;
     REG(STATUS) = 15; /* DRIVER_OK */
     ready = true;
@@ -93,9 +89,9 @@ bool block_transfer(bool write, unsigned sector, void *buffer, unsigned bytes)
     desc[2] = (struct descriptor){(uintptr_t)&result, 1, DEVICE_WRITES, 0};
     uint16_t index = avail.index;
     avail.ring[index % QUEUE_SIZE] = 0;
-    barrier();
+    arch_barrier();
     avail.index = (uint16_t)(index + 1);
-    barrier();
+    arch_barrier();
     REG(NOTIFY) = 0;
     uint64_t start = timer_ticks();
     while (used.index == index) {
@@ -104,7 +100,7 @@ bool block_transfer(bool write, unsigned sector, void *buffer, unsigned bytes)
             return false;
         }
     }
-    barrier();
+    arch_barrier();
     REG(INT_ACK) = REG(INT_STATUS) & 3;
     return used.ring[index % QUEUE_SIZE].id == 0 && result == 0;
 }

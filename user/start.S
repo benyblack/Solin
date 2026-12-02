@@ -49,3 +49,4 @@ syscall system_reboot, SOLIN_SYS_REBOOT
 syscall process_info, SOLIN_SYS_PROCESS_INFO
 syscall file_rename, SOLIN_SYS_RENAME
 syscall file_check, SOLIN_SYS_FS_CHECK
+syscall kernel_install, SOLIN_SYS_KERNEL_INSTALL

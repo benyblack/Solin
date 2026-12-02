@@ -8,37 +8,61 @@ ENV LDFLAGS="-nostdlib -static -no-pie -Wl,--build-id=none,-z,max-page-size=4096
 
 FROM build AS kernel
 ARG SOLIN_RAM_MIB
-COPY kernel/ ./
-RUN gcc $CFLAGS -DSOLIN_RAM_MIB=$SOLIN_RAM_MIB $LDFLAGS -Wl,-T,link.ld *.S *.c -o /solin.elf
+COPY kernel/ kernel/
+COPY boot/ boot/
+RUN gcc $CFLAGS -DSOLIN_RAM_MIB=$SOLIN_RAM_MIB -Ikernel -Iboot $LDFLAGS -Wl,-T,kernel/link.ld $(cat kernel/units) -o /solin.elf && \
+    gcc $CFLAGS -ffunction-sections -fdata-sections -Ikernel -Iboot $LDFLAGS -Wl,--gc-sections,-T,boot/link.ld boot/start.S boot/loader.c boot/kernel_image.c boot/slots.c boot/watchdog.c kernel/block.c kernel/store.c kernel/memory.c kernel/arch.S -o /boot.elf
 
 FROM build AS user
+ARG SOLIN_RAM_MIB
+COPY kernel/memory.c /src/memory.c
 COPY user/ ./
 RUN gcc -E -P -I/include -x assembler-with-cpp link.ld.S -o link.ld && \
     mkdir /programs && \
-    for name in hello ls spin ed cc init sh grep wc core ld; do \
+    for name in hello ls spin ed cc init sh grep wc core ld as; do \
         gcc $CFLAGS $LDFLAGS -Wl,-T,link.ld start.S "$name.c" -o "/programs/$name.elf" || exit 1; \
     done && \
     gcc $CFLAGS $LDFLAGS -Wl,-T,link.ld start.S guest/cat.c guest/stream.c -o /programs/cat.elf && \
+    for name in elfld build-kernel; do \
+        gcc $CFLAGS -DSOLIN_RAM_MIB=$SOLIN_RAM_MIB $LDFLAGS -Wl,-T,link.ld start.S "$name.c" memory.c -o "/programs/$name.elf" || exit 1; \
+    done && \
+    sh build-kcc.sh && \
     cp cc.c ld.c cc_*.h /programs/ && cp -r guest /programs/src
+
+# Ship the corresponding compiler sources and the same user-stage build recipe.
+FROM build AS compiler-source
+COPY Dockerfile ./
+COPY user/ user/
+COPY include/ include/
+COPY kernel/memory.c kernel/memory.c
+RUN tar czf /solin-compiler-source.tar.gz Dockerfile user include kernel
 
 FROM build AS disktool
 COPY kernel/ /src/kernel/
 COPY tools/disktool.c ./
-RUN gcc -std=gnu11 -O2 -Wall -Wextra -Werror -DSOLIN_IMAGE_TOOL -Ikernel -I/include \
-        disktool.c kernel/store.c kernel/program.c -o /usr/local/bin/disktool
+COPY boot/ boot/
+RUN gcc -std=gnu11 -O2 -Wall -Wextra -Werror -DSOLIN_IMAGE_TOOL -Ikernel -I/include -Iboot \
+        disktool.c kernel/store.c kernel/program.c boot/kernel_image.c boot/slots.c -o /usr/local/bin/disktool
 
 FROM disktool AS image
 COPY --chmod=755 tools/seed.sh /usr/local/bin/solin-seed
 COPY --from=user /programs/ /usr/share/solin/
-RUN disktool create /solin.img && solin-seed /solin.img
+COPY --from=kernel /solin.elf /solin.elf
+COPY kernel/ /usr/share/solin/kernel/
+COPY boot/ /usr/share/solin/boot/
+COPY sdk/ include/ /usr/share/solin/include/
+RUN disktool create /solin.img && solin-seed /solin.img && disktool boot-seed /solin.img /solin.elf
 
 FROM debian:trixie-slim
 ARG SOLIN_RAM_MIB
 RUN apt-get update && apt-get install -y --no-install-recommends qemu-system-arm && rm -rf /var/lib/apt/lists/*
+COPY --from=compiler-source /solin-compiler-source.tar.gz /usr/share/doc/solin/solin-compiler-source.tar.gz
+COPY user/tinycc/COPYING /usr/share/doc/solin/TinyCC-COPYING
 COPY --from=image /usr/local/bin/ /usr/local/bin/
 COPY --from=image /solin.img /data/solin.img
-COPY --from=user /programs/ /usr/share/solin/
+COPY --from=image /usr/share/solin/ /usr/share/solin/
 COPY --from=kernel /solin.elf /solin.elf
+COPY --from=kernel /boot.elf /boot.elf
 RUN echo "$SOLIN_RAM_MIB" > /usr/share/solin/ram-mib
 COPY --chmod=755 tools/launch.sh /usr/local/bin/solin
 ENTRYPOINT ["flock", "--nonblock", "--no-fork", "/data/.solin.lock", "/usr/local/bin/solin"]

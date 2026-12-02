@@ -35,6 +35,9 @@ unsigned store_file_size(unsigned slot);
 int store_read_file(unsigned slot, void *buffer, unsigned capacity);
 bool store_write_file(const struct path *path, const void *buffer, unsigned size,
                       bool executable, uint32_t now);
+/* Publish a regular file in one checkpoint and return its FNV-1a checksum. */
+bool store_copy_file(unsigned source, const struct path *destination, uint32_t now,
+                     uint32_t *checksum);
 
 /* A held regular file keeps its slot reserved after unlink. */
 bool store_stream_hold(unsigned slot);

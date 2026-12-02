@@ -27,9 +27,13 @@ edit_disk() (
         532480:*) solin-seed "$pending" existing-program-disk || exit 1 ;;
         *:0) solin-seed "$pending" existing-userland || exit 1 ;;
         *:1) solin-seed "$pending" existing-shell || exit 1 ;;
-        *:2) ;;
+        *:2) solin-seed "$pending" existing-native || exit 1 ;;
+        *:3) ;;
         *) echo "Unsupported system release $release." >&2; exit 1 ;;
     esac
+    if [ "$(stat -c %s "$pending")" = 134217728 ]; then
+        disktool boot-seed "$pending" /solin.elf || exit 1
+    fi
     if [ "$1" = install ]; then
         disktool install "$pending" "$2" "$3" || exit 1
     fi
@@ -44,11 +48,11 @@ case $(stat -c %s "$disk") in
     8192|532480|67141632) edit_disk upgrade ;;
     *)
         release=$(disktool release "$disk")
-        if [ "$release" != 2 ]; then edit_disk upgrade; fi
+        if [ "$release" != 3 ]; then edit_disk upgrade; fi
         ;;
 esac
-exec qemu-system-aarch64 -machine virt,gic-version=2 -cpu cortex-a53 -smp 1 -m "$(cat /usr/share/solin/ram-mib)M" \
+exec qemu-system-aarch64 -machine virt,gic-version=2,highmem-ecam=off -device i6300esb,addr=1 -action watchdog=reset -cpu cortex-a53 -smp 1 -m "$(cat /usr/share/solin/ram-mib)M" \
     -nodefaults -display none -serial stdio -monitor none -nic none \
     -global virtio-mmio.force-legacy=false \
     -drive "if=none,id=storage,file=$disk,format=raw,cache=writethrough" \
-    -device virtio-blk-device,drive=storage -kernel /solin.elf "$@"
+    -device virtio-blk-device,drive=storage -kernel /boot.elf "$@"

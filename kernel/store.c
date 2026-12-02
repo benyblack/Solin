@@ -69,7 +69,8 @@ static _Alignas(SECTOR_BYTES) struct block_map pending_map, source_map, check_ma
 static _Alignas(SECTOR_BYTES) uint8_t transfer_page[BLOCK_BYTES];
 static uint8_t ownership[2][BLOCK_BITMAP_BYTES], scratch_ownership[BLOCK_BITMAP_BYTES];
 static uint8_t reserved[BLOCK_BITMAP_BYTES];
-static const struct file empty_files[FILE_COUNT];
+/* Keep the empty fallback in zero-filled BSS. Readers get a const pointer. */
+static struct file empty_files[FILE_COUNT];
 static unsigned active, next_free, next_namespace;
 static bool mounted, write_failed, out_of_space;
 
@@ -855,6 +856,47 @@ bool store_write_file(const struct path *path, const void *buffer, unsigned size
     if (write_file(path, slot, buffer, size, executable, now))
         return true;
     return out_of_space && reclaim_for_write() && write_file(path, slot, buffer, size, executable, now);
+}
+
+static bool copy_file(unsigned source, const struct path *destination, unsigned slot,
+                      uint32_t now, uint32_t *checksum)
+{
+    const struct extent *old = &namespaces[active].extents[source];
+    struct extent extent = {.size = store_file_size(source)};
+    struct namespace_state *ns = edit();
+    if (!ns || !load_map(old, &source_map))
+        return false;
+    pending_map = (struct block_map){0};
+    uint32_t hash = hash_start;
+    for (unsigned pos = 0; pos < extent.size; pos += BLOCK_BYTES) {
+        unsigned chunk = pos / BLOCK_BYTES;
+        if (!read_page(&source_map, chunk))
+            return false;
+        unsigned bytes = smaller(extent.size - pos, BLOCK_BYTES);
+        if (!old->size)
+            memcpy(transfer_page, store_files()[source].text, bytes);
+        memset(transfer_page + bytes, 0, BLOCK_BYTES - bytes);
+        hash = hash_extend(hash, transfer_page, bytes);
+        if (!stage_page(chunk))
+            return false;
+    }
+    if (!save_map(&extent) || !put(ns, destination, slot, "", false, extent, true, now))
+        return false;
+    *checksum = hash;
+    return true;
+}
+
+bool store_copy_file(unsigned source, const struct path *destination, uint32_t now,
+                     uint32_t *checksum)
+{
+    out_of_space = false;
+    unsigned slot = target_slot(destination);
+    if (!valid_target(destination) || write_failed || slot >= FILE_COUNT || store_directory(slot) ||
+        source >= FILE_COUNT || !store_files()[source].name[0] || store_directory(source))
+        return false;
+    if (copy_file(source, destination, slot, now, checksum))
+        return true;
+    return out_of_space && reclaim_for_write() && copy_file(source, destination, slot, now, checksum);
 }
 
 bool store_stream_hold(unsigned slot)

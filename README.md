@@ -1,6 +1,6 @@
 # Solin
 
-Solin is a small, single-core ARM64 operating system for the QEMU `virt` machine. It boots a user-space shell from disk, streams data between isolated programs through pipes, and can rebuild its native ARM64 C compiler, linker, and command-line programs inside the guest.
+Solin is a small, single-core ARM64 operating system for the QEMU `virt` machine. It boots a user-space shell from disk, streams data between isolated programs through pipes, and can assemble, compile, link, install, and boot its own kernel from source inside the guest. Its original C-subset compiler can also rebuild itself.
 
 ## Run
 
@@ -10,6 +10,8 @@ Start Docker and run `make run` from this directory. The first build downloads t
 solin# write note my first Solin file
 solin# reboot
 Rebooting.
+Solin bootloader
+Booting confirmed kernel.
 Solin | ARM64
 Type help for commands.
 solin# cat note
@@ -38,6 +40,9 @@ Type `help` at the `solin#` prompt for shell commands. For an external command s
 | `uptime` | Prints whole seconds since boot. |
 | `poweroff` | Shuts down the VM. |
 | `reboot` | Restarts the VM with the same disk. |
+| `as INPUT.S -o OUTPUT.o` | Assembles a source file into an AArch64 ELF relocatable object. |
+| `build-kernel [OUTPUT.elf]` | Rebuilds the kernel from source. The default output is `/kbuild/solin.elf`. |
+| `kernel-install PATH` | Copies a kernel ELF from the filesystem into the inactive boot slot for a trial on the next boot. |
 | `cd [PATH]`, `pwd` | Changes or prints this shell's working directory. A leading slash selects an absolute path. |
 | `grep [-nv] PATTERN [FILE]` | Prints lines containing a literal string. Use `-n` for line numbers or `-v` for nonmatching lines. |
 | `wc [-lwc] [FILE]` | Counts newline characters, words, and bytes from a file or standard input. |
@@ -136,7 +141,7 @@ solin# /cc2 /cc.c /cc3
 solin# /cc3 greet.c greet
 ```
 
-The compiler generates ARM64 instructions directly and accepts up to 96 KiB of expanded source per translation unit. Its C subset includes integer and character types, pointers, functions, locals, globals, conditionals, and `while` loops. The initial compiler is built with GCC. Each subsequent generation runs inside Solin and emits a freestanding ELF executable with its own code and data segments. Previously compiled applications continue to run. The kernel and initial boot image still use the host toolchain.
+The compiler generates ARM64 instructions directly and accepts up to 96 KiB of expanded source per translation unit. Its C subset includes integer and character types, pointers, functions, locals, globals, conditionals, and `while` loops. The initial compiler is built with GCC. Each subsequent generation runs inside Solin and emits a freestanding ELF executable with its own code and data segments. Previously compiled applications continue to run. The initial disk includes a host-built kernel so a fresh guest can start its first kernel build.
 
 ## Build a program from several C files
 
@@ -156,9 +161,37 @@ To install the result at the normal command path, run `ld /bin/cat cat.o stream.
 
 Quoted includes resolve relative to the source file, and angle-bracket includes search `/include`. The preprocessor supports object-like macros and conditional include guards. The guest linker accepts the object layout and relocations emitted by Solin's compiler. Link errors leave an existing output file intact. The implementation is in [the compiler](user/cc.c), [ARM64 backend](user/cc_native.h), and [linker](user/ld.c).
 
+## Rebuild and boot the kernel from inside Solin
+
+Run these commands at the Solin prompt.
+
+```text
+solin# build-kernel
+solin# kernel-install /kbuild/solin.elf
+Kernel staged for trial on the next boot.
+solin# reboot
+Rebooting.
+Solin bootloader
+Booting trial kernel.
+Solin | ARM64
+Type help for commands.
+```
+
+To see which kernel booted, change the string in `/kernel/banner.h` with `ed` before running `build-kernel`. The build reads the same source manifest as the Docker bootstrap. It assembles the startup code, exception vectors, and CPU routines with Solin's `as`. It compiles each C translation unit with `cc --kernel` and links the objects into a kernel ELF with `ld -k`. Sources and headers live in `/kernel`, `/boot`, and `/include`. The object files and their list remain in `/kbuild`. [Build manifest](kernel/units)
+
+After the first build, you can assemble or compile individual units and relink the saved object list.
+
+```text
+solin# as /kernel/start.S -o start.o
+solin# cc --kernel -c /kernel/memory.c -o memory.o
+solin# ld -k /another.elf @/kbuild/objects
+```
+
+Solin's assembler implements the ARM64 instructions and GNU-style directives used by this kernel. User programs can link its objects with C objects using `ld OUTPUT main.o function.o`. The original `cc` remains the self-hosting C-subset compiler. Kernel C mode runs a freestanding port of TinyCC in the guest for C structures, layout, and integer widths. The Docker build supplies the initial tools and kernel. The image includes the compiler sources and build recipe in `/usr/share/doc/solin/solin-compiler-source.tar.gz`. [Assembler](user/as.c) · [General ELF linker](user/elfld.c) · [TinyCC sources and license](user/tinycc/)
+
 ## Filesystem
 
-Solin uses a sparse 128 MiB VirtIO disk. It allocates 4 KiB blocks for directory metadata, file indexes, and file contents as they are needed. Directory pages grow in groups of 16 entries, up to 2,048 named entries in this implementation. Regular files can reach 2 MiB. Executables are limited to 512 KiB by the loader. Each path component can be up to 31 characters. The shell accepts lines up to 2,047 bytes, and a single path argument to a syscall is limited to 191 bytes.
+The first 128 MiB of the sparse VirtIO disk hold the Solin filesystem, including the installed kernels in `/boot/kernel-a.elf` and `/boot/kernel-b.elf`. Two 512-byte boot records after the filesystem track the selected kernel and trial status. It allocates 4 KiB blocks for directory metadata, file indexes, and file contents as they are needed. Directory pages grow in groups of 16 entries, up to 2,048 named entries in this implementation. Regular files can reach 2 MiB. Executables are limited to 512 KiB by the loader. Each path component can be up to 31 characters. The shell accepts lines up to 2,047 bytes, and a single path argument to a syscall is limited to 191 bytes.
 
 To save a replacement atomically, write it to a temporary path and then use `mv` to replace the destination. After a power loss, the destination contains the complete old file or the complete new file. Open descriptors for a replaced file continue to access the original contents.
 
@@ -179,9 +212,11 @@ The launcher converts earlier disk formats offline, including the previous 64-en
 
 ## How it boots
 
-QEMU loads `/solin.elf` into guest RAM. The assembly entry point in `kernel/start.S` sets up the stack, clears static storage, and calls the C kernel. The kernel initializes the PL011 serial port, installs exception vectors and identity-mapped page tables, mounts storage, and loads `/bin/init` as PID 1 in ARM64 user mode. Init starts `/bin/sh`, reaps exited children, and restarts the shell when it exits. Replace the shell executable on disk and init loads the replacement the next time it starts a shell. This version targets QEMU's fixed hardware layout and uses its own system call interface.
+QEMU loads a small bootstrap ELF, `/boot.elf`. The loader mounts the Solin filesystem, reads the selected kernel file from `/boot`, verifies its checksum and ELF load ranges, and transfers control to its entry point. Installation writes the inactive slot before publishing a pending trial. The trial becomes the confirmed kernel when init’s foreground shell reaches its first terminal read. If a candidate hangs first, QEMU’s watchdog resets the VM after about ten seconds. An interrupted or failed trial returns to the previous confirmed kernel on the next boot. User files stay on the same filesystem.
 
-Docker uses Debian to run GCC, the linker, and QEMU on the host side. The guest kernel and user executable are both freestanding and use no C runtime library.
+After the loader hands over, the assembly entry point in `kernel/start.S` sets up the stack, clears static storage, and calls the C kernel. The kernel initializes the PL011 serial port, installs exception vectors and identity-mapped page tables, mounts storage, and loads `/bin/init` as PID 1 in ARM64 user mode. Init starts `/bin/sh`, reaps exited children, and restarts the shell when it exits. Replace the shell executable on disk and init loads the replacement the next time it starts a shell. This version targets QEMU's fixed hardware layout and uses its own system call interface.
+
+Docker uses Debian for the host bootstrap toolchain and QEMU. The running Solin kernel, loader, shell, and guest build tools use Solin’s own freestanding runtime routines.
 
 
 ## Verify the milestones
@@ -196,8 +231,12 @@ python3 tests/streams.py
 python3 tests/native_tools.py
 python3 tests/project_fs.py
 python3 tests/rename_recovery.py
+python3 tests/native_assembler.py
+python3 tests/kernel_build.py --regressions
 ```
 
 The milestone test runs two CPU-bound background jobs, interrupts a foreground job, edits and compiles source inside Solin, compares two generations of its compiler byte for byte, and executes a saved program after a cold start. The stream tests copy a 100 KiB binary through a pipeline, verify it byte for byte after reboot, run scripts from disk and standard input, and boot a replacement shell.
 
 The native toolchain tests compare two compiler generations, inspect the ELF objects, and rebuild the linker and `cat`. The filesystem tests verify 1,000 source files after a cold start, stop QEMU on a rename checkpoint write, simulate a torn checkpoint, and check that payload corruption is detected.
+
+The kernel build test edits the banner in Solin, compiles all units, boots a second VM with the resulting ELF, then stages a kernel that hangs before init. It verifies automatic rollback and reads a saved file afterward. With `--regressions`, it runs the earlier suites on fresh disks seeded with the guest-built kernel.
