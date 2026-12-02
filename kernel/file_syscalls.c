@@ -1,4 +1,5 @@
 #include "file_syscalls.h"
+#include "kernel_boot.h"
 #include "program.h"
 #include "solin.h"
 #include "store.h"
@@ -132,6 +133,8 @@ static long rename_call(const struct path *source, uintptr_t destination)
     long result = user_path(destination, false, &target);
     if (result < 0)
         return result;
+    if (kernel_boot_protected(&target))
+        return SOLIN_FILE_BUSY;
     if (source->slot == ROOT_SLOT || target.slot == ROOT_SLOT)
         return SOLIN_FILE_ROOT;
     if (source->directory_alias || target.directory_alias)
@@ -163,6 +166,9 @@ long file_syscall(unsigned long call, uintptr_t a0, uintptr_t a1, uintptr_t a2, 
     long result = user_path(a0, call == SOLIN_SYS_MKDIR, &path);
     if (result < 0)
         return result;
+    if ((call == SOLIN_SYS_FILE_WRITE || call == SOLIN_SYS_MKDIR || call == SOLIN_SYS_TOUCH ||
+         call == SOLIN_SYS_REMOVE || call == SOLIN_SYS_RENAME) && kernel_boot_protected(&path))
+        return SOLIN_FILE_BUSY;
     if (call == SOLIN_SYS_FILE_WRITE)
         return file_write_call(&path, a1, a2, a3);
     if (call == SOLIN_SYS_MKDIR || (call == SOLIN_SYS_TOUCH && path.slot == NO_SLOT)) {

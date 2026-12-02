@@ -26,6 +26,9 @@ bool store_put(const struct path *path, const char *text, bool directory, uint32
 bool store_touch(unsigned slot, uint32_t now);
 bool store_remove(unsigned slot);
 bool store_rename(const struct path *source, const struct path *destination);
+/* Move named live entries to saved and restore their replacements in one checkpoint. */
+bool store_exchange_children(unsigned live, unsigned saved, unsigned next, unsigned marker,
+                             char selection, const char *const names[], unsigned count);
 bool store_check(void);
 unsigned store_allocated_blocks(void);
 unsigned store_program_size(unsigned slot);
@@ -37,7 +40,7 @@ bool store_write_file(const struct path *path, const void *buffer, unsigned size
                       bool executable, uint32_t now);
 /* Publish a regular file in one checkpoint and return its FNV-1a checksum. */
 bool store_copy_file(unsigned source, const struct path *destination, uint32_t now,
-                     uint32_t *checksum);
+                     bool executable, uint32_t *checksum);
 
 /* A held regular file keeps its slot reserved after unlink. */
 bool store_stream_hold(unsigned slot);

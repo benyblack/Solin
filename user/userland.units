@@ -1,0 +1,41 @@
+# Declare objects first with their source and all headers they read.
+as start /user/start.S /include/user_abi.h /include/process_abi.h /include/fd_abi.h
+cc memory /kernel/memory.c /include/stddef.h /include/stdint.h
+cc init /user/init.c /user/api.h /include/user_abi.h /include/process_abi.h /include/fd_abi.h
+cc sh /user/sh.c /user/stream.h /user/api.h /include/user_abi.h /include/process_abi.h /include/fd_abi.h /include/stdbool.h /include/stdint.h
+cc core /user/core.c /user/stream.h /user/api.h /include/user_abi.h /include/process_abi.h /include/fd_abi.h /include/stdbool.h /include/stddef.h
+cc cat /user/guest/cat.c /user/guest/stream.h
+cc stream /user/guest/stream.c /user/guest/stream.h
+cc ls /user/ls.c /user/api.h /include/user_abi.h /include/process_abi.h /include/fd_abi.h /include/stdbool.h
+cc ed /user/ed.c /user/api.h /include/user_abi.h /include/process_abi.h /include/fd_abi.h
+cc grep /user/grep.c /user/stream.h /user/api.h /include/user_abi.h /include/process_abi.h /include/fd_abi.h /include/stdbool.h
+cc wc /user/wc.c /user/stream.h /user/api.h /include/user_abi.h /include/process_abi.h /include/fd_abi.h /include/stdbool.h
+cc spin /user/spin.c
+cc hello /user/hello.c /include/stddef.h
+
+# Link targets from named objects, then install aliases of linked targets.
+ld init start memory init
+ld sh start memory sh
+ld core start memory core
+ld cat start memory cat stream
+ld ls start memory ls
+ld ed start memory ed
+ld grep start memory grep
+ld wc start memory wc
+ld spin start memory spin
+ld hello start memory hello
+alias echo core
+alias mkdir core
+alias rm core
+alias touch core
+alias write core
+alias ps core
+alias uname core
+alias free core
+alias uptime core
+alias poweroff core
+alias reboot core
+alias mv core
+alias fsck core
+alias kernel-install core
+alias release-install core

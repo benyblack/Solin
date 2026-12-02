@@ -52,7 +52,8 @@ def boot(volume):
     )
     console = Console(vm)
     try:
-        assert "Storage unavailable" not in console.until()
+        console.startup = console.until()
+        assert "Storage unavailable" not in console.startup, console.startup
         yield console
         console.send(b"poweroff\n")
         assert vm.wait(timeout=10) == 0

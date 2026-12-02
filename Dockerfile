@@ -10,8 +10,10 @@ FROM build AS kernel
 ARG SOLIN_RAM_MIB
 COPY kernel/ kernel/
 COPY boot/ boot/
+# The loader publishes filesystem checkpoints before enabling the MMU. Its
+# memory accesses must respect the alignment of the on-disk fields.
 RUN gcc $CFLAGS -DSOLIN_RAM_MIB=$SOLIN_RAM_MIB -Ikernel -Iboot $LDFLAGS -Wl,-T,kernel/link.ld $(cat kernel/units) -o /solin.elf && \
-    gcc $CFLAGS -ffunction-sections -fdata-sections -Ikernel -Iboot $LDFLAGS -Wl,--gc-sections,-T,boot/link.ld boot/start.S boot/loader.c boot/kernel_image.c boot/slots.c boot/watchdog.c kernel/block.c kernel/store.c kernel/memory.c kernel/arch.S -o /boot.elf
+    gcc $CFLAGS -mstrict-align -ffunction-sections -fdata-sections -Ikernel -Iboot $LDFLAGS -Wl,--gc-sections,-T,boot/link.ld boot/start.S boot/loader.c boot/kernel_image.c boot/slots.c boot/watchdog.c kernel/block.c kernel/store.c kernel/memory.c kernel/arch.S -o /boot.elf
 
 FROM build AS user
 ARG SOLIN_RAM_MIB
@@ -23,11 +25,14 @@ RUN gcc -E -P -I/include -x assembler-with-cpp link.ld.S -o link.ld && \
         gcc $CFLAGS $LDFLAGS -Wl,-T,link.ld start.S "$name.c" -o "/programs/$name.elf" || exit 1; \
     done && \
     gcc $CFLAGS $LDFLAGS -Wl,-T,link.ld start.S guest/cat.c guest/stream.c -o /programs/cat.elf && \
-    for name in elfld build-kernel; do \
+    for name in elfld build-kernel build-userland; do \
         gcc $CFLAGS -DSOLIN_RAM_MIB=$SOLIN_RAM_MIB $LDFLAGS -Wl,-T,link.ld start.S "$name.c" memory.c -o "/programs/$name.elf" || exit 1; \
     done && \
     sh build-kcc.sh && \
-    cp cc.c ld.c cc_*.h /programs/ && cp -r guest /programs/src
+    cp cc.c ld.c cc_*.h /programs/ && cp -r guest /programs/src && \
+    mkdir -p /programs/user && \
+    cp start.S api.h stream.h init.c sh.c core.c ed.c grep.c wc.c ls.c hello.c spin.c userland.units /programs/user/ && \
+    cp -r guest /programs/user/
 
 # Ship the corresponding compiler sources and the same user-stage build recipe.
 FROM build AS compiler-source
@@ -46,11 +51,13 @@ RUN gcc -std=gnu11 -O2 -Wall -Wextra -Werror -DSOLIN_IMAGE_TOOL -Ikernel -I/incl
 
 FROM disktool AS image
 COPY --chmod=755 tools/seed.sh /usr/local/bin/solin-seed
+COPY tools/stock-v3.sha256 /usr/share/solin/stock-v3.sha256
 COPY --from=user /programs/ /usr/share/solin/
 COPY --from=kernel /solin.elf /solin.elf
 COPY kernel/ /usr/share/solin/kernel/
 COPY boot/ /usr/share/solin/boot/
 COPY sdk/ include/ /usr/share/solin/include/
+COPY user/api.h user/stream.h /usr/share/solin/include/
 RUN disktool create /solin.img && solin-seed /solin.img && disktool boot-seed /solin.img /solin.elf
 
 FROM debian:trixie-slim

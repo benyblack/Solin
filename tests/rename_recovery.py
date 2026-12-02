@@ -28,10 +28,9 @@ exit 1
     return json.loads(raw)["return"]["status"]
 
 
-def cut_power(volume, config):
+def cut_power(volume, config, *, during_boot=False):
     name = "solin-interrupt-" + uuid.uuid4().hex
-    # The prepared disk already contains both versions of the file. Boot and
-    # program loading only read it. The fault is limited to root-checkpoint sectors.
+    # Limit the injected fault to a filesystem root checkpoint.
     command = [
         "docker", "run", "--rm", "-i", "--name", name, "--network", "none",
         "-v", volume + ":/data", "-v", str(config) + ":/fault.cfg:ro",
@@ -48,12 +47,15 @@ def cut_power(volume, config):
                           stderr=subprocess.STDOUT) as vm:
         try:
             guest = Console(vm)
-            guest.until()
-            assert status(name) == "running"
-            guest.send(b"mv replacement current\n")
+            if during_boot:
+                guest.until(b"Solin bootloader")
+            else:
+                guest.until()
+                assert status(name) == "running"
+                guest.send(b"mv replacement current\n")
             deadline = time.monotonic() + 10
             while status(name) != "io-error":
-                assert time.monotonic() < deadline, "the VM never stopped on the rename write"
+                assert time.monotonic() < deadline, "the VM never stopped on the checkpoint write"
                 time.sleep(0.05)
         finally:
             subprocess.run(["docker", "rm", "-f", name], capture_output=True)
@@ -61,6 +63,12 @@ def cut_power(volume, config):
 
 
 CHECKPOINT = 64 * 1024
+
+
+def checkpoint_fault(config):
+    config.write_text("".join(
+        f'[inject-error]\nevent = "write_aio"\nsector = "{sector}"\nerrno = "5"\nonce = "on"\n'
+        for sector in (0, CHECKPOINT // 512)))
 
 
 def checkpoint_io(volume, *args, data=None):
@@ -101,9 +109,7 @@ def main():
             assert sh("write replacement complete-new-file") == ""
         with tempfile.TemporaryDirectory() as temp:
             config = Path(os.path.realpath(temp)) / "fault.cfg"
-            config.write_text("".join(
-                f'[inject-error]\nevent = "write_aio"\nsector = "{sector}"\nerrno = "5"\nonce = "on"\n'
-                for sector in (0, CHECKPOINT // 512)))
+            checkpoint_fault(config)
             cut_power(volume, config)
         with boot(volume) as sh:
             assert sh("cat current") == "complete-old-file\n"

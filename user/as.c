@@ -1,6 +1,8 @@
 /* A bounded AArch64 assembler for Solin's freestanding sources. */
 #include "api.h"
 #include "cc_elf_records.h"
+#define SOLIN_ASSEMBLER_PREPROCESS
+#include "cc_preprocess.h"
 
 enum {
     SOURCE_LIMIT = 65536, LINE_LIMIT = 4096, LINE_LENGTH = 512,
@@ -1410,6 +1412,11 @@ static void diagnostic(const struct assembler *as)
 
 int main(int argc, char **argv)
 {
+    int preprocess = argc > 1 && equal(argv[1], "--cpp");
+    if (preprocess) {
+        --argc;
+        ++argv;
+    }
     const char *input;
     const char *output;
     if (argc == 3 && !equal(argv[1], "-o")) {
@@ -1422,7 +1429,7 @@ int main(int argc, char **argv)
         input = argv[3];
         output = argv[2];
     } else {
-        print("Usage: as INPUT.S [-o] OUTPUT.o\n");
+        print("Usage: as [--cpp] INPUT.S [-o] OUTPUT.o\n");
         return 1;
     }
     struct assembler *as = user_alloc(sizeof *as);
@@ -1435,7 +1442,10 @@ int main(int argc, char **argv)
     as->source = source;
     as->path = input;
     as->budget = LINE_BUDGET;
-    long bytes = file_read(input, source, SOURCE_LIMIT);
+    long bytes = preprocess ? cc_preprocess(input, source, SOURCE_LIMIT) :
+                 file_read(input, source, SOURCE_LIMIT);
+    if (preprocess && bytes < 0)
+        return 1;
     if (bytes < 0 || bytes > SOURCE_LIMIT) {
         fail(as, "cannot read source or source exceeds 64 KiB");
         diagnostic(as);

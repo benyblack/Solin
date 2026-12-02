@@ -1,4 +1,4 @@
-#include "user_abi.h"
+#include <user_abi.h>
 
 .section .text.start, "ax"
 .global _start
@@ -50,3 +50,5 @@ syscall process_info, SOLIN_SYS_PROCESS_INFO
 syscall file_rename, SOLIN_SYS_RENAME
 syscall file_check, SOLIN_SYS_FS_CHECK
 syscall kernel_install, SOLIN_SYS_KERNEL_INSTALL
+syscall release_install, SOLIN_SYS_RELEASE_INSTALL
+syscall shell_ready, SOLIN_SYS_SHELL_READY

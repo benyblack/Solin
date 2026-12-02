@@ -1,6 +1,6 @@
 # Solin
 
-Solin is a small, single-core ARM64 operating system for the QEMU `virt` machine. It boots a user-space shell from disk, streams data between isolated programs through pipes, and can assemble, compile, link, install, and boot its own kernel from source inside the guest. Its original C-subset compiler can also rebuild itself.
+Solin is a small, single-core ARM64 operating system for the QEMU `virt` machine. It boots a user-space shell from disk, streams data between isolated programs through pipes, and can assemble, compile, link, install, and boot its own kernel from source inside the guest. Inside the guest you can also rebuild the shell and core utilities, try a matched kernel and userland release, and roll back automatically if the new shell fails to start.
 
 ## Run
 
@@ -40,6 +40,9 @@ Type `help` at the `solin#` prompt for shell commands. For an external command s
 | `uptime` | Prints whole seconds since boot. |
 | `poweroff` | Shuts down the VM. |
 | `reboot` | Restarts the VM with the same disk. |
+| `cc --user INPUT.c -o PROGRAM` | Compiles a C program and links Solin's startup code, syscall wrappers, and memory routines. |
+| `build-userland` | Builds the shell and utilities into `/ubuild/bin` and reuses up-to-date objects and programs. |
+| `release-install KERNEL.elf BIN-DIRECTORY` | Stages a kernel and the required user programs for a matched trial boot. |
 | `as INPUT.S -o OUTPUT.o` | Assembles a source file into an AArch64 ELF relocatable object. |
 | `build-kernel [OUTPUT.elf]` | Rebuilds the kernel from source. The default output is `/kbuild/solin.elf`. |
 | `kernel-install PATH` | Copies a kernel ELF from the filesystem into the inactive boot slot for a trial on the next boot. |
@@ -189,6 +192,47 @@ solin# ld -k /another.elf @/kbuild/objects
 
 Solin's assembler implements the ARM64 instructions and GNU-style directives used by this kernel. User programs can link its objects with C objects using `ld OUTPUT main.o function.o`. The original `cc` remains the self-hosting C-subset compiler. Kernel C mode runs a freestanding port of TinyCC in the guest for C structures, layout, and integer widths. The Docker build supplies the initial tools and kernel. The image includes the compiler sources and build recipe in `/usr/share/doc/solin/solin-compiler-source.tar.gz`. [Assembler](user/as.c) · [General ELF linker](user/elfld.c) · [TinyCC sources and license](user/tinycc/)
 
+## Build real user programs
+
+The C userspace SDK includes `<api.h>`, the Solin ABI headers, and freestanding C headers under `/include`. The `--user` mode uses the guest TinyCC backend. Try the same source as the installed `ls` and compare the two commands on an unchanged directory.
+
+```text
+solin# cc --user /user/ls.c -o /my-ls
+solin# /my-ls -l /user
+solin# ls -l /user
+```
+
+For a program with multiple C files, compile each with `cc --user -c`. Assemble the startup code with header preprocessing, then link with `ld -u`, which uses the program's `_start` entry. The original `cc SOURCE OUTPUT` and `ld OUTPUT OBJECT...` modes are still available.
+
+```text
+solin# mkdir app
+solin# cd app
+solin# as --cpp /user/start.S -o start.o
+solin# cc --user -c /kernel/memory.c -o memory.o
+solin# cc --user -c /user/guest/stream.c -o stream.o
+solin# cc --user -c /user/guest/cat.c -o cat.o
+solin# ld -u cat start.o memory.o stream.o cat.o
+solin# echo hello | ./cat
+hello
+```
+
+## Build and try a system release
+
+`build-userland` reads `/user/userland.units`. Each object rule lists its source and header dependencies. Link rules list objects, and alias rules copy an executable under its command name. Add new header dependencies to the rule when editing the source. The builder checks file contents, tool binaries, and cached output fingerprints. Changing the help text in `/user/sh.c` rebuilds the shell object and relinks the staged shell. A second build without edits performs no compilation or linking. [Userland build manifest](user/userland.units)
+
+```text
+solin# build-userland
+solin# /ubuild/bin/sh -c help
+solin# /ubuild/bin/sh -c '/ubuild/bin/echo staged | /ubuild/bin/cat | /ubuild/bin/wc -l'
+1
+solin# build-kernel
+solin# release-install /kbuild/solin.elf /ubuild/bin
+Release staged for trial on the next boot.
+solin# reboot
+```
+
+Installation validates the kernel, `init`, the shell, and 20 utility executables, then records the pending trial. On restart the loader switches the release commands in `/bin` in one filesystem checkpoint and boots the selected kernel. A complete release confirms when init's foreground shell writes its prompt and signals readiness on the terminal. An early shell exit or pre-init hang restores the previous kernel and command set. User files and unrelated commands in `/bin` stay shared. You can edit the live release's commands, and those edits follow that release through rollback. The build toolchain stays available across releases. Use `kernel-install` for a kernel-only trial with the current userland.
+
 ## Filesystem
 
 The first 128 MiB of the sparse VirtIO disk hold the Solin filesystem, including the installed kernels in `/boot/kernel-a.elf` and `/boot/kernel-b.elf`. Two 512-byte boot records after the filesystem track the selected kernel and trial status. It allocates 4 KiB blocks for directory metadata, file indexes, and file contents as they are needed. Directory pages grow in groups of 16 entries, up to 2,048 named entries in this implementation. Regular files can reach 2 MiB. Executables are limited to 512 KiB by the loader. Each path component can be up to 31 characters. The shell accepts lines up to 2,047 bytes, and a single path argument to a syscall is limited to 191 bytes.
@@ -208,7 +252,7 @@ Updates write changed blocks before publishing a checksummed checkpoint. Two alt
 
 `make run` and `make install` use the Docker volume `solin-data`. Files survive reboot, shutdown, and image rebuilds. To use a separate disk, pass the same `SOLIN_VOLUME=solin-second` to both targets.
 
-The launcher converts earlier disk formats offline, including the previous 64-entry filesystem. It migrates into a temporary image and replaces the original after conversion and installation succeed. Upgrades refresh recognized stock tools, preserve user replacements, and install the new compiler headers and sample sources.
+The launcher converts earlier disk formats offline, including the previous 64-entry filesystem. It migrates into a temporary image and replaces the original after conversion and installation succeed. Upgrades refresh recognized stock tools and sources, preserve user replacements and deletions, and add the SDK and userland sources. On a milestone-12 disk with the original 128 MiB guest configuration, a sole, unmodified factory kernel gets the new kernel as a trial. If your disk already has a custom kernel or a previous kernel slot, boot your updated kernel with `build-kernel`, `kernel-install /kbuild/solin.elf`, and `reboot` before using `release-install`.
 
 ## How it boots
 
@@ -233,6 +277,9 @@ python3 tests/project_fs.py
 python3 tests/rename_recovery.py
 python3 tests/native_assembler.py
 python3 tests/kernel_build.py --regressions
+python3 tests/user_sdk.py
+python3 tests/userland_build.py
+python3 tests/system_release.py --regressions
 ```
 
 The milestone test runs two CPU-bound background jobs, interrupts a foreground job, edits and compiles source inside Solin, compares two generations of its compiler byte for byte, and executes a saved program after a cold start. The stream tests copy a 100 KiB binary through a pipeline, verify it byte for byte after reboot, run scripts from disk and standard input, and boot a replacement shell.
@@ -240,3 +287,5 @@ The milestone test runs two CPU-bound background jobs, interrupts a foreground j
 The native toolchain tests compare two compiler generations, inspect the ELF objects, and rebuild the linker and `cat`. The filesystem tests verify 1,000 source files after a cold start, stop QEMU on a rename checkpoint write, simulate a torn checkpoint, and check that payload corruption is detected.
 
 The kernel build test edits the banner in Solin, compiles all units, boots a second VM with the resulting ELF, then stages a kernel that hangs before init. It verifies automatic rollback and reads a saved file afterward. With `--regressions`, it runs the earlier suites on fresh disks seeded with the guest-built kernel.
+
+The SDK and userland tests run the guest-built `ls`, check same-second edits and header dependencies, and exercise staged pipelines. The system release test cold-boots a guest-built kernel and shell, then tries a shell that exits before showing a prompt. It also interrupts the filesystem checkpoint that switches `/bin`, then checks the recovered commands and user files. To exercise a milestone-12 disk upgrade, pass a Docker image built from that release to `python3 tests/system_upgrade.py IMAGE`.

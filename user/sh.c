@@ -349,6 +349,7 @@ static int execute_builtin(struct shell *shell, enum builtin command, unsigned a
             "ls [-l] [PATH] | cat [PATH] | echo TEXT | mkdir PATH | rm PATH | touch PATH\n"
             "mv SOURCE DESTINATION | fsck | cc SOURCE OUTPUT | cc -c SOURCE OBJECT | ld OUTPUT OBJECT ...\n"
             "as SOURCE.S -o OBJECT | build-kernel [OUTPUT] | kernel-install KERNEL.elf\n"
+            "cc --user SOURCE.c -o PROGRAM | build-userland | release-install KERNEL.elf BIN-DIRECTORY\n"
             "ps | kill PID | uname | free | uptime | poweroff | reboot\n"
             "cd [PATH] | pwd | exit [STATUS] | sh [SCRIPT] | grep PATTERN [FILE] | wc [-lwc] [FILE]\n"
             "write PATH TEXT | run PATH [ARGS] | COMMAND [ARGS] | help\n"
@@ -694,7 +695,8 @@ static int interactive(struct shell *shell)
     unsigned length = 0;
     bool overflow = false;
     process_foreground(0);
-    write_string(1, "solin# ");
+    if (write_string(1, "solin# "))
+        shell_ready();
     while (!shell->exiting) {
         unsigned char c;
         if (fd_read(0, &c, 1) != 1)

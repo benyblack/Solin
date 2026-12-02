@@ -1,6 +1,7 @@
 #include "fd.h"
 #include "fd_abi.h"
 #include "file_syscalls.h"
+#include "kernel_boot.h"
 #include "solin.h"
 #include "store.h"
 #include "user_abi.h"
@@ -279,7 +280,11 @@ long fd_syscall(struct fd_table *table, unsigned long call, uintptr_t a0, uintpt
     if (call == SOLIN_SYS_FD_OPEN) {
         struct path path;
         long result = user_path(a0, false, &path);
-        return result < 0 ? result : open_path(table, &path, a1);
+        if (result < 0)
+            return result;
+        if (a1 != SOLIN_FD_RDONLY && kernel_boot_protected(&path))
+            return SOLIN_FILE_BUSY;
+        return open_path(table, &path, a1);
     }
     if (call == SOLIN_SYS_FD_PIPE) {
         int pair[2];

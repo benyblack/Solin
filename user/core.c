@@ -144,6 +144,22 @@ int main(int argc, char **argv)
         return system_poweroff() < 0;
     if (equal(cmd, "reboot"))
         return system_reboot() < 0;
+    if (equal(cmd, "release-install")) {
+        if (argc != 3) {
+            write_string(2, "Usage: release-install KERNEL.elf BIN-DIRECTORY\n");
+            return 1;
+        }
+        long result = release_install(argv[1], argv[2]);
+        if (result == SOLIN_FILE_BUSY)
+            write_string(2, "Boot the existing trial before staging a release. Use an ordinary build directory.\n");
+        else if (result == SOLIN_FILE_MISSING)
+            write_string(2, "A release input is missing. Build the kernel and userland first.\n");
+        else if (result < 0)
+            print_file_error(result);
+        else
+            write_string(1, "Release staged for trial on the next boot.\n");
+        return result < 0;
+    }
     if (equal(cmd, "kernel-install")) {
         if (argc != 2) {
             write_string(2, "Usage: kernel-install KERNEL.elf\n");

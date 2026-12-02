@@ -28,7 +28,23 @@ edit_disk() (
         *:0) solin-seed "$pending" existing-userland || exit 1 ;;
         *:1) solin-seed "$pending" existing-shell || exit 1 ;;
         *:2) solin-seed "$pending" existing-native || exit 1 ;;
-        *:3) ;;
+        *:3)
+            solin-seed "$pending" existing-bootstrap || exit 1
+            # A pristine stock kernel can take a normal trial upgrade. Keep
+            # customized kernels and pending or previous slots under user control.
+            state=$(disktool boot-status "$pending") || exit 1
+            if [ "$state" = "confirmed A" ]; then
+                if disktool extract "$pending" /boot/kernel-b.elf > /dev/null; then
+                    :
+                else
+                    [ "$?" = 3 ] || exit 1
+                    factory=$(disktool extract "$pending" /boot/kernel-a.elf | sha256sum)
+                    if [ "${factory%% *}" = fc9048fc4643fb8577e693a410327b4f2b69a41a314847626ca18f3c072c2f79 ]; then
+                        disktool boot-install "$pending" /solin.elf || exit 1
+                    fi
+                fi
+            fi ;;
+        *:4) ;;
         *) echo "Unsupported system release $release." >&2; exit 1 ;;
     esac
     if [ "$(stat -c %s "$pending")" = 134217728 ]; then
@@ -48,7 +64,7 @@ case $(stat -c %s "$disk") in
     8192|532480|67141632) edit_disk upgrade ;;
     *)
         release=$(disktool release "$disk")
-        if [ "$release" != 3 ]; then edit_disk upgrade; fi
+        if [ "$release" != 4 ]; then edit_disk upgrade; fi
         ;;
 esac
 exec qemu-system-aarch64 -machine virt,gic-version=2,highmem-ecam=off -device i6300esb,addr=1 -action watchdog=reset -cpu cortex-a53 -smp 1 -m "$(cat /usr/share/solin/ram-mib)M" \

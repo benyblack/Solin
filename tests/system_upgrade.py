@@ -1,0 +1,42 @@
+"""Upgrade a milestone-12 disk using the new image. Pass the previous Docker image as argv[1]."""
+import argparse
+import subprocess
+
+from shell_tools import IMAGE, boot
+import shell_tools
+
+
+def upgrade(old_image):
+    volume = subprocess.check_output(["docker", "volume", "create"], text=True).strip()
+    try:
+        shell_tools.IMAGE = old_image
+        with boot(volume) as sh:
+            assert sh("write /upgrade-note original") == ""
+            assert sh("write /kernel/banner.h " + '#define SOLIN_BANNER "Saved banner"') == ""
+            assert sh("rm /bin/ed") == ""
+        shell_tools.IMAGE = IMAGE
+        with boot(volume) as sh:
+            assert "Booting trial kernel." in sh.startup, sh.startup
+            assert sh("cat /upgrade-note") == "original\n"
+            assert sh("cat /kernel/banner.h").strip() == '#define SOLIN_BANNER "Saved banner"'
+            assert "File not found" in sh("cat /bin/ed")
+            assert sh("cc /cc.c /cc2", timeout=120) == ""
+            assert sh("/cc2 --user /user/ls.c -o /ls") == ""
+            assert sh("/ls -l /upgrade-note") == sh("ls -l /upgrade-note")
+            assert "Userland staged" in sh("build-userland", timeout=180)
+            assert "ld /kbuild/solin.elf" in sh("build-kernel", timeout=180)
+            report = sh("release-install /kbuild/solin.elf /ubuild/bin", timeout=60)
+            assert "staged" in report, report
+            report = sh("reboot", timeout=45)
+            assert "Saved banner" in report and "Booting trial release." in report, report
+            assert sh("cat /upgrade-note") == "original\n" and "consistent" in sh("fsck")
+    finally:
+        shell_tools.IMAGE = IMAGE
+        subprocess.run(["docker", "volume", "rm", volume], check=True, stdout=subprocess.DEVNULL)
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("old_image")
+    upgrade(parser.parse_args().old_image)
+    print("Release 3 upgrade preserved edits, deletion, and data, then built and booted a matched release.")

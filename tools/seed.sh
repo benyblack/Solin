@@ -3,7 +3,65 @@ set -eu
 disk=$1
 mode=${2:-fresh}
 files=/usr/share/solin
+# The release 3 disk already includes kernel sources and a bootable system.
+# Refresh stock inputs by content, leaving edited files and deletions alone.
+upgrade_v3() (
+    old=$(mktemp)
+    trap 'rm -f "$old"' EXIT
+    update_stock() {
+        path=$1 input=$2 op=$3
+        hash=$(awk -v path="$input" '$2 == path {print $1}' "$files/stock-v3.sha256")
+        if [ -z "$hash" ]; then
+            if [ "$op" = install ]; then op=seed; else op=source; fi
+            disktool "$op" "$disk" "$path" "$files/$input"
+            return
+        fi
+        new=$(sha256sum "$files/$input")
+        [ "${new%% *}" != "$hash" ] || return 0
+        if disktool extract "$disk" "$path" > "$old"; then
+            actual=$(sha256sum "$old")
+            if [ "${actual%% *}" = "$hash" ]; then disktool "$op" "$disk" "$path" "$files/$input"; fi
+        else
+            [ "$?" = 3 ] || return 1
+        fi
+    }
+    for name in as kcc cc ld elfld build-kernel init sh ls spin ed grep wc cat; do
+        update_stock "/bin/$name" "$name.elf" install
+    done
+    for name in echo mkdir rm touch write ps uname free uptime poweroff reboot fsck mv kernel-install; do
+        update_stock "/bin/$name" core.elf install
+    done
+    for src in "$files"/cc_*.h "$files/cc.c" "$files/ld.c"; do
+        update_stock "/${src##*/}" "${src##*/}" replace-source
+    done
+    for directory in kernel boot include; do
+        disktool mkdir "$disk" "/$directory"
+        for src in "$files/$directory"/*; do
+            update_stock "/$directory/${src##*/}" "$directory/${src##*/}" replace-source
+        done
+    done
+)
+
+seed_development_tools() {
+    disktool seed "$disk" /bin/build-userland "$files/build-userland.elf"
+    disktool seed "$disk" /bin/release-install "$files/core.elf"
+    disktool mkdir "$disk" /user
+    disktool mkdir "$disk" /user/guest
+    for src in "$files"/user/*; do
+        if [ -f "$src" ]; then disktool source "$disk" "/user/${src##*/}" "$src"; fi
+    done
+    for src in "$files"/user/guest/*; do
+        disktool source "$disk" "/user/guest/${src##*/}" "$src"
+    done
+}
+
 disktool mkdir "$disk" /bin
+if [ "$mode" = existing-bootstrap ]; then
+    upgrade_v3
+    seed_development_tools
+    disktool mark-release "$disk"
+    exit
+fi
 
 if [ "$mode" = existing-userland ] || [ "$mode" = existing-shell ] || [ "$mode" = existing-native ]; then
     # Refresh the previous release's stock tools. Preserve locally replaced
@@ -21,6 +79,7 @@ if [ "$mode" = existing-userland ] || [ "$mode" = existing-shell ] || [ "$mode" 
             [ "$status" = 3 ] || exit "$status"
         fi
     done <<'STOCK'
+bc020231f06a310c27574e13d28adec1b23ed8f4ab0ca1a464c3f11a975b13be /cc_preprocess.h cc_preprocess.h replace-source
 0a9d681564b827628d8b91ec2bf99b031e19339813e3c9221ebe0d28327b9cb7 /bin/cc cc.elf install
 90746d518de370ffbb596e29cc77356c7f1bd91d203485349bdd6926e1e0cebc /cc.c cc.c replace-source
 59960354eee4016d6f926562327152fd9ca3edc5e394e2a161f82487c5a531cf /ld.c ld.c replace-source
@@ -70,6 +129,7 @@ if [ "$mode" != existing-native ]; then
         disktool source "$disk" "/src/${source##*/}" "$source"
     done
 fi
+disktool source "$disk" /cc_spawn.h "$files/cc_spawn.h"
 disktool source "$disk" /cc_elf_records.h "$files/cc_elf_records.h"
 for name in as kcc elfld build-kernel; do
     disktool seed "$disk" "/bin/$name" "$files/$name.elf"
@@ -81,4 +141,5 @@ for directory in kernel boot include; do
         disktool source "$disk" "/$directory/${input##*/}" "$input"
     done
 done
+seed_development_tools
 disktool mark-release "$disk"

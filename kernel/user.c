@@ -50,7 +50,7 @@ struct process {
     uint64_t pid, parent, group, group_owner;
     size_t heap_used, heap_mapped, legacy_written;
     unsigned cwd;
-    bool blocked, exited, terminal_raw;
+    bool blocked, exited, terminal_raw, boot_shell;
     int status;
     char name[NAME_SIZE];
 };
@@ -227,6 +227,8 @@ static long select_foreground(uint64_t group)
 
 static void finish(struct process *process, int status)
 {
+    if (process->pid == 1 || process->boot_shell)
+        kernel_boot_shell_lost();
     process->status = status;
     process->exited = true;
     process->blocked = false;
@@ -512,6 +514,7 @@ static long spawn_program(unsigned slot, unsigned argc, const char *const argv[]
     process->blocked = false;
     process->exited = false;
     process->terminal_raw = false;
+    process->boot_shell = false;
     process->cwd = current ? current->cwd : ROOT_SLOT;
     process->parent = current ? current->pid : 0;
     process->pid = next_pid++;
@@ -572,8 +575,12 @@ static long process_spawn(uintptr_t name, unsigned long argc, uintptr_t addresse
     }
 
     result = spawn_program(path.slot, argc, argv, &options);
-    if (result > 0 && (options.flags & SOLIN_SPAWN_FOREGROUND))
+    if (result > 0 && (options.flags & SOLIN_SPAWN_FOREGROUND)) {
         select_foreground(options.group ? options.group : (uint64_t)result);
+        struct path shell;
+        if (current->pid == 1 && !store_lookup("/bin/sh", false, &shell) && shell.slot == path.slot)
+            find_process(result)->boot_shell = true;
+    }
     return result;
 }
 
@@ -662,7 +669,8 @@ static long dispatch(const struct user_context *frame)
         return -1;
     case SOLIN_SYS_PROCESS_INFO:
         return process_info(a0, a1);
-    case SOLIN_SYS_KERNEL_INSTALL: {
+    case SOLIN_SYS_KERNEL_INSTALL:
+    case SOLIN_SYS_RELEASE_INSTALL: {
         struct path path;
         long result = user_path(a0, false, &path);
         if (result < 0)
@@ -671,8 +679,26 @@ static long dispatch(const struct user_context *frame)
             return SOLIN_FILE_MISSING;
         if (store_directory(path.slot))
             return SOLIN_FILE_IS_DIRECTORY;
-        return kernel_boot_install(path.slot);
+        unsigned tools = NO_SLOT;
+        if (call == SOLIN_SYS_RELEASE_INSTALL) {
+            struct path directory;
+            result = user_path(a1, false, &directory);
+            if (result < 0)
+                return result;
+            if (directory.slot == NO_SLOT)
+                return SOLIN_FILE_MISSING;
+            if (!store_directory(directory.slot))
+                return SOLIN_FILE_NOT_DIRECTORY;
+            tools = directory.slot;
+        }
+        return kernel_boot_install(path.slot, tools, image);
     }
+    case SOLIN_SYS_SHELL_READY:
+        if (current->boot_shell && process_terminal_foreground() &&
+            fd_syscall(&current->descriptors, SOLIN_SYS_FD_ISATTY, 0, 0, 0, true) == 1 &&
+            fd_syscall(&current->descriptors, SOLIN_SYS_FD_ISATTY, 1, 0, 0, true) == 1)
+            kernel_boot_shell_ready(true);
+        return 0;
     }
     return -1;
 }
@@ -704,7 +730,7 @@ bool user_trap(struct user_context *frame, bool irq)
          (frame->x[8] == SOLIN_SYS_FD_READ && frame->x[0] == 0)) &&
         current->parent == 1 && !strcmp(current->name, "sh") && process_terminal_foreground() &&
         fd_syscall(&current->descriptors, SOLIN_SYS_FD_ISATTY, 0, 0, 0, true) == 1)
-        kernel_boot_shell_ready();
+        kernel_boot_shell_ready(false);
     if (result == SOLIN_FD_BLOCKED || result == PROCESS_WAIT_BLOCKED) {
         current->blocked = true;
         current->context = *frame;
@@ -773,6 +799,7 @@ void process_boot(void)
     const char *error = store_lookup(argv[0], false, &path);
     if (error || spawn_program(path.slot, 1, argv, &options) != 1) {
         console_print("Cannot start /bin/init.\n");
+        kernel_boot_shell_lost();
         console_rx_irq(false);
         for (;;)
             console_wait();

@@ -52,25 +52,33 @@ void boot_main(void)
 
     struct kernel_image image;
     if (state.phase == BOOT_PENDING) {
-        if (read_kernel(&state, state.confirmed ^ 1, &image) && boot_watchdog_arm()) {
-            if (boot_begin_trial(&state)) {
-                boot_print("Booting trial kernel.\r\n");
+        unsigned candidate = state.confirmed ^ 1;
+        bool release = state.userlands[candidate] != state.userlands[state.confirmed];
+        if (read_kernel(&state, candidate, &image) && (!release || boot_read_release(&state, candidate)) &&
+            boot_watchdog_arm()) {
+            if (boot_begin_trial(&state) && boot_activate_userland(&state, candidate)) {
+                boot_print(release ? "Booting trial release.\r\n" : "Booting trial kernel.\r\n");
                 run_kernel(&image, BOOT_TRIAL_MAGIC, state.generation);
             }
             boot_watchdog_disarm();
         }
-        boot_print("Trial kernel unavailable. Falling back.\r\n");
+        boot_print(release ? "Trial release unavailable. Falling back.\r\n"
+                           : "Trial kernel unavailable. Falling back.\r\n");
         boot_finish_trial(&state, false);
     } else if (state.phase == BOOT_ATTEMPTED) {
-        boot_print("Trial kernel did not reach the shell. Falling back.\r\n");
+        if (state.userlands[state.confirmed] != state.userlands[state.confirmed ^ 1])
+            boot_print("Trial release did not reach the shell prompt. Falling back.\r\n");
+        else
+            boot_print("Trial kernel did not reach the shell. Falling back.\r\n");
         boot_finish_trial(&state, false);
     }
 
-    if (read_kernel(&state, state.confirmed, &image)) {
+    if (read_kernel(&state, state.confirmed, &image) && boot_activate_userland(&state, state.confirmed)) {
         boot_print("Booting confirmed kernel.\r\n");
         run_kernel(&image, 0, 0);
     }
-    if (state.phase == BOOT_CONFIRMED && read_kernel(&state, state.confirmed ^ 1, &image)) {
+    if (state.phase == BOOT_CONFIRMED && read_kernel(&state, state.confirmed ^ 1, &image) &&
+        boot_activate_userland(&state, state.confirmed ^ 1)) {
         boot_print("Confirmed kernel is damaged. Booting previous kernel.\r\n");
         if (boot_recover_previous(&state))
             run_kernel(&image, 0, 0);

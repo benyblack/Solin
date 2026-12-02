@@ -31,6 +31,8 @@ long system_memory(struct solin_memory_info *info);
 long system_poweroff(void);
 long system_reboot(void);
 long kernel_install(const char *path);
+long release_install(const char *kernel, const char *tools);
+long shell_ready(void);
 
 long fd_open(const char *path, unsigned long flags);
 long fd_read(int fd, void *buffer, unsigned long size);

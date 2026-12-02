@@ -1,4 +1,4 @@
-/* Static AArch64 linker used by ld for kernel and general assembler objects.
+/* Static AArch64 linker used by ld for kernel, user SDK and assembly objects.
    The target layout is shared with the bootstrap kernel and user linker scripts. */
 #include "api.h"
 #include <elf.h>
@@ -7,7 +7,7 @@
 #include <string.h>
 
 enum { MAX_OBJECTS = 40, MAX_SECTIONS = 256, MAX_GLOBALS = 4096, MAX_GOT = 512 };
-enum { BOOT_TEXT, TEXT, RODATA, DATA, BSS, DISCARD };
+enum { START_TEXT, TEXT, RODATA, DATA, BSS, DISCARD };
 struct section {
     Elf64_Shdr h;
     uint64_t address;
@@ -31,7 +31,7 @@ static uint64_t got_values[MAX_GOT], got_base;
 static uint64_t rx, rw, text_end, data_end, bss_end, stack_top;
 static size_t rw_offset, file_size;
 static unsigned char *image;
-static bool kernel;
+static bool kernel, user_sdk;
 static const char *context;
 
 static bool fail(const char *msg)
@@ -98,7 +98,7 @@ static bool load(const char *path)
                 (h->sh_addralign & (h->sh_addralign - 1))) return fail("invalid section alignment or size");
             if (h->sh_type == SHT_NOBITS) s->group = BSS;
             else if (h->sh_type != SHT_PROGBITS) return fail("unsupported allocated section");
-            else if (!strcmp(name, ".text.boot")) s->group = BOOT_TEXT;
+            else if (!strcmp(name, user_sdk ? ".text.start" : ".text.boot")) s->group = START_TEXT;
             else if (h->sh_flags & SHF_EXECINSTR) s->group = TEXT;
             else if (h->sh_flags & SHF_WRITE) s->group = DATA;
             else s->group = RODATA;
@@ -290,9 +290,10 @@ static bool link_output(const char *out)
 {
     rx = kernel ? 0x40080000 : SOLIN_USER_TEXT;
     rw = kernel ? 0x40400000 : SOLIN_USER_DATA;
-    uint64_t pos = place(TEXT, place(BOOT_TEXT, rx + (kernel ? 0 : 16)));
-    text_end = kernel ? place(RODATA, pos) : pos;
-    pos = place(DATA, kernel ? rw : place(RODATA, rw));
+    bool generated_start = !kernel && !user_sdk;
+    uint64_t pos = place(TEXT, place(START_TEXT, rx + (generated_start ? 16 : 0)));
+    text_end = generated_start ? pos : place(RODATA, pos);
+    pos = place(DATA, generated_start ? place(RODATA, rw) : rw);
     got_base = align_up(pos, 8);
     /* Reserve the maximum number of slots actually referenced by input relocations. */
     unsigned slots = 0;
@@ -314,7 +315,7 @@ static bool link_output(const char *out)
     if (kernel && (!define("__bss_start", 0, 0, bss_start) || !define("__bss_end", 0, 0, bss_end) ||
         !define("__stack_top", 0, 0, stack_top) || !define("__kernel_code_end", 0, 0, text_end) ||
         !define("__kernel_data_base", 0, 0, rw))) return false;
-    struct definition *entry = lookup(kernel ? "_start" : "main");
+    struct definition *entry = lookup(generated_start ? "main" : "_start");
     uint64_t start;
     if (!entry || !entry->obj) return fail("missing entry point");
     if (!address(entry->obj, entry->index, &start)) return false;
@@ -328,12 +329,13 @@ static bool link_output(const char *out)
     memcpy(e->e_ident, "\177ELF\2\1\1", 7);
     e->e_type = ET_EXEC; e->e_machine = EM_AARCH64; e->e_version = EV_CURRENT;
     e->e_ehsize = sizeof(*e); e->e_phoff = sizeof(*e); e->e_phnum = 2; e->e_phentsize = sizeof(Elf64_Phdr);
-    e->e_entry = kernel ? start : rx;
+    e->e_entry = generated_start ? rx : start;
     Elf64_Phdr *ph = (void *)(image + sizeof(*e));
     ph[0] = (Elf64_Phdr){PT_LOAD, PF_R|PF_X, 4096, rx, rx, text_end-rx, text_end-rx, 4096};
     ph[1] = (Elf64_Phdr){PT_LOAD, PF_R|PF_W, rw_offset, rw, rw, data_end-rw, stack_top-rw, 4096};
-    if (!kernel) {
-        uint32_t startup[] = {0x94000000U | ((start-rx)/4), 0xd2800048, 0xd4000001, 0xd4200000};
+    if (generated_start) {
+        uint32_t startup[] = {0x94000000U | ((start-rx)/4), 0xd2800008U | (SOLIN_SYS_EXIT << 5),
+                              0xd4000001, 0xd4200000};
         memcpy(image + 4096, startup, sizeof(startup));
     }
     if (!emit()) return false;
@@ -344,8 +346,9 @@ static bool link_output(const char *out)
 int main(int argc, char **argv)
 {
     kernel = argc > 1 && !strcmp(argv[1], "-k");
-    int first = kernel ? 3 : 2;
-    if (argc <= first) { fail("usage: ld [-k] OUTPUT OBJECT..."); return 1; }
+    user_sdk = argc > 1 && !strcmp(argv[1], "-u");
+    int first = kernel || user_sdk ? 3 : 2;
+    if (argc <= first) { fail("usage: ld [-k|-u] OUTPUT OBJECT..."); return 1; }
     for (int i = first; i < argc; ++i) {
         if (argv[i][0] != '@') { if (!load(argv[i])) return 1; continue; }
         static char list[4096];

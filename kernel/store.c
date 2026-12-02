@@ -774,6 +774,37 @@ bool store_rename(const struct path *source, const struct path *destination)
     return false;
 }
 
+bool store_exchange_children(unsigned live, unsigned saved, unsigned next, unsigned marker,
+                             char selection, const char *const names[], unsigned count)
+{
+    out_of_space = false;
+    struct namespace_state *ns = edit();
+    if (!ns)
+        return false;
+    bool changed[NAMESPACE_PAGES] = {0};
+    for (unsigned i = 0; i < count; ++i) {
+        unsigned old = child(live, names[i]);
+        unsigned replacement = child(next, names[i]);
+        if (child(saved, names[i]) != NO_SLOT)
+            return false;
+        if (old != NO_SLOT) {
+            ns->attrs[old].parent = saved + 1;
+            changed[old / ENTRIES_PER_PAGE] = true;
+        }
+        if (replacement != NO_SLOT) {
+            ns->attrs[replacement].parent = live + 1;
+            changed[replacement / ENTRIES_PER_PAGE] = true;
+        }
+    }
+    ns->files[marker].text[0] = selection;
+    changed[marker / ENTRIES_PER_PAGE] = true;
+    memcpy(scratch_ownership, ownership[active], sizeof(scratch_ownership));
+    for (unsigned i = 0; i < NAMESPACE_PAGES; ++i)
+        if (changed[i] && !stage_group(ns, i))
+            return false;
+    return commit();
+}
+
 unsigned store_program_size(unsigned slot)
 {
     return mounted && slot < FILE_COUNT && !namespaces[active].attrs[slot].regular_payload
@@ -859,7 +890,7 @@ bool store_write_file(const struct path *path, const void *buffer, unsigned size
 }
 
 static bool copy_file(unsigned source, const struct path *destination, unsigned slot,
-                      uint32_t now, uint32_t *checksum)
+                      uint32_t now, bool executable, uint32_t *checksum)
 {
     const struct extent *old = &namespaces[active].extents[source];
     struct extent extent = {.size = store_file_size(source)};
@@ -880,23 +911,25 @@ static bool copy_file(unsigned source, const struct path *destination, unsigned 
         if (!stage_page(chunk))
             return false;
     }
-    if (!save_map(&extent) || !put(ns, destination, slot, "", false, extent, true, now))
+    if (!save_map(&extent) || !put(ns, destination, slot, "", false, extent, !executable, now))
         return false;
     *checksum = hash;
     return true;
 }
 
 bool store_copy_file(unsigned source, const struct path *destination, uint32_t now,
-                     uint32_t *checksum)
+                     bool executable, uint32_t *checksum)
 {
     out_of_space = false;
     unsigned slot = target_slot(destination);
     if (!valid_target(destination) || write_failed || slot >= FILE_COUNT || store_directory(slot) ||
-        source >= FILE_COUNT || !store_files()[source].name[0] || store_directory(source))
+        source >= FILE_COUNT || !store_files()[source].name[0] || store_directory(source) ||
+        (executable && !store_program_size(source)))
         return false;
-    if (copy_file(source, destination, slot, now, checksum))
+    if (copy_file(source, destination, slot, now, executable, checksum))
         return true;
-    return out_of_space && reclaim_for_write() && copy_file(source, destination, slot, now, checksum);
+    return out_of_space && reclaim_for_write() &&
+           copy_file(source, destination, slot, now, executable, checksum);
 }
 
 bool store_stream_hold(unsigned slot)

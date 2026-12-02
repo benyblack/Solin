@@ -1,6 +1,12 @@
 #ifndef SOLIN_CC_PREPROCESS_H
 #define SOLIN_CC_PREPROCESS_H
 
+#ifdef SOLIN_ASSEMBLER_PREPROCESS
+#define PP_TOOL "as: "
+#else
+#define PP_TOOL "cc: "
+#endif
+
 enum {
     PP_PATH = 192, PP_INCLUDE_DEPTH = 16, PP_BRANCH_DEPTH = 24,
     PP_MACRO_COUNT = 128, PP_MACRO_BYTES = 8192, PP_EXPANSION_DEPTH = 16,
@@ -30,7 +36,7 @@ static long pp_length_of(const char *str)
 static long pp_error(const char *message)
 {
     if (!pp_failed) {
-        console_write("cc: ", 4);
+        console_write(PP_TOOL, 4);
         console_write(message, pp_length_of(message));
         console_write("\n", 1);
     }
@@ -303,7 +309,8 @@ static long pp_file(const char *path, long start, long depth)
     file = pp_inputs + start;
     size = file_read(path, file, pp_capacity - start);
     if (size < 0 || size > pp_capacity - start) {
-        console_write("cc: cannot read ", 16);
+        console_write(PP_TOOL, 4);
+        console_write("cannot read ", 12);
         console_write(path, pp_length_of(path));
         console_write(" within the source limit\n", 25);
         pp_failed = 1;
@@ -388,6 +395,11 @@ static long cc_preprocess(const char *path, char *output, long capacity)
     pp_macro_data = user_alloc(PP_MACRO_BYTES + PP_INCLUDE_DEPTH * (PP_PATH + PP_BRANCH_DEPTH));
     if (!pp_inputs || !pp_macros || !pp_macro_data)
         return pp_error("out of memory preprocessing source");
+#ifdef SOLIN_ASSEMBLER_PREPROCESS
+    const char *assembly_flag = "__ASSEMBLER__ 1";
+    pp_define(assembly_flag, assembly_flag + sizeof("__ASSEMBLER__") - 1,
+              assembly_flag + sizeof("__ASSEMBLER__ 1") - 1);
+#endif
     if (pp_file(path, 0, 0) < 0)
         return -1;
     pp_output[pp_length] = 0;

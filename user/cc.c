@@ -9,6 +9,7 @@ long process_wait(unsigned long pid, void *status, unsigned flags);
 #include "cc_preprocess.h"
 #include "cc_object.h"
 #include "cc_exec.h"
+#include "cc_spawn.h"
 
 enum {
     IR_CONST = 1, IR_LOCAL, IR_LOAD8, IR_LOAD64, IR_STORE8, IR_STORE64,
@@ -1074,16 +1075,27 @@ int main(int argc, char **argv)
 {
     long size;
     long object_only;
+    long user_mode;
     long pid;
     long status;
+    void *options;
     const char *input;
     const char *output;
     char *object;
-    if (argc > 1 && same(argv[1], length(argv[1]), "--kernel", 8)) {
+    user_mode = argc > 1 && same(argv[1], length(argv[1]), "--user", 6);
+    if (user_mode || (argc > 1 && same(argv[1], length(argv[1]), "--kernel", 8))) {
         status = 0;
-        pid = process_spawn("/bin/kcc", argc - 1, argv + 1, 0);
+        options = 0;
+        if (user_mode) {
+            options = job_options();
+            if (!options) {
+                print("cc: out of memory\n");
+                return 1;
+            }
+        }
+        pid = process_spawn("/bin/kcc", argc - 1, argv + 1, options);
         if (pid <= 0 || process_wait(pid, &status, 0) != pid) {
-            print("cc: cannot run kernel compiler\n");
+            print("cc: cannot run freestanding C compiler\n");
             return 1;
         }
         return status != 0;
@@ -1099,7 +1111,8 @@ int main(int argc, char **argv)
         input = argv[2];
         output = argv[4];
     } else {
-        print("Usage: cc INPUT.c OUTPUT, cc -c INPUT.c [-o] OUTPUT.o, or cc --kernel -c INPUT.c -o OUTPUT.o\n");
+        print("Usage: cc INPUT.c OUTPUT, cc -c INPUT.c [-o] OUTPUT.o,\n");
+        print("       cc --user [-c] INPUT.c -o OUTPUT, or cc --kernel -c INPUT.c -o OUTPUT.o\n");
         return 1;
     }
 

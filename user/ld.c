@@ -8,13 +8,23 @@ long process_spawn(const char *path, unsigned argc, char **argv, const void *opt
 long process_wait(unsigned long pid, long *status, unsigned flags);
 
 #include "cc_link.h"
+#include "cc_spawn.h"
 
-static int general_link(int argc, char **argv)
+static int general_link(int argc, char **argv, long user_mode)
 {
     long pid;
     long status;
+    void *options;
     status = 0;
-    pid = process_spawn("/bin/elfld", argc, argv, 0);
+    options = 0;
+    if (user_mode) {
+        options = job_options();
+        if (!options) {
+            link_fail("out of memory");
+            return 1;
+        }
+    }
+    pid = process_spawn("/bin/elfld", argc, argv, options);
     if (pid < 0 || process_wait(pid, &status, 0) != pid) {
         link_fail("cannot run /bin/elfld");
         return 1;
@@ -54,10 +64,10 @@ int main(int argc, char **argv)
     long size;
     long capacity;
     char *output;
-    if (argc >= 4 && argv[1][0] == '-' && argv[1][1] == 'k' && !argv[1][2])
-        return general_link(argc, argv);
+    if (argc >= 2 && argv[1][0] == '-' && (argv[1][1] == 'k' || argv[1][1] == 'u') && !argv[1][2])
+        return general_link(argc, argv, argv[1][1] == 'u');
     if (argc < 3 || argc - 2 > LINK_INPUT_LIMIT) {
-        console_write("Usage: ld OUTPUT INPUT.o...\n", 28);
+        console_write("Usage: ld [-k|-u] OUTPUT INPUT.o...\n", 36);
         return 1;
     }
 
@@ -78,7 +88,7 @@ int main(int argc, char **argv)
         }
         /* The bootstrap linker knows Solin cc's fixed section layout. */
         if (!bootstrap_object(inputs + used, size))
-            return general_link(argc, argv);
+            return general_link(argc, argv, 0);
         if (link_prepare(objects + (i - 2) * LINK_FIELDS, inputs + used, size) < 0)
             return 1;
         used = used + size;
