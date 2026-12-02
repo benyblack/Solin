@@ -197,7 +197,7 @@ int main(int argc, char **argv)
         return 0;
     }
     if (argc == 3 && strcmp(argv[1], "mark-release") == 0)
-        return store_set_system_release(11) && fclose(disk) == 0 ? 0 : error("Cannot mark system release.");
+        return store_set_system_release(12) && fclose(disk) == 0 ? 0 : error("Cannot mark system release.");
     if (argc == 5 && strcmp(argv[1], "rename") == 0)
         return rename_file(argv[3], argv[4]);
     bool directory = strcmp(argv[1], "mkdir") == 0;
@@ -252,7 +252,7 @@ int main(int argc, char **argv)
                              : "Unreadable input or executable exceeds 512 KiB.");
     struct program program;
     if (!regular && !program_parse(input, size, &program))
-        return error("Unsupported executable. Supply a Solin ARM64 ELF.");
+        return error("Unsupported executable. Supply a native Solin ELF or a supported static Linux AArch64 ELF.");
     if (!store_write_file(&path, input, size, !regular, now))
         return error(store_out_of_space() ? "Storage is full." : "File installation failed.");
     if (fclose(disk) != 0)

@@ -16,6 +16,7 @@ void fd_init_stdio(struct fd_table *table, bool console_input);
 bool fd_inherit(struct fd_table *dest, const struct fd_table *source, const int stdio[3]);
 void fd_close_all(struct fd_table *table);
 long fd_read(struct fd_table *table, int fd, void *buffer, size_t count, bool console_input);
+bool fd_can_write(const struct fd_table *table, int fd);
 long fd_write(struct fd_table *table, int fd, const void *buffer, size_t count);
 long fd_close(struct fd_table *table, int fd);
 long fd_pipe(struct fd_table *table, int out[2]);

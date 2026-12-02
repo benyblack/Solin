@@ -234,15 +234,45 @@ make run
 
 At the Solin prompt, enter `run greet`. It prints `Hello from user mode!`.
 
-Omit `PROGRAM` to install the sample. To install your own compiled program, set `PROGRAM` to the path of a Solin ELF on your host and `NAME` to the filename you want in Solin. If the file is missing or unreadable, `make install` reports its path and stops before starting Docker.
+Omit `PROGRAM` to install the sample. To install your own compiled program, set `PROGRAM` to the path of a native Solin or supported Linux ARM64 executable on your host and `NAME` to the filename you want in Solin. If the file is missing or unreadable, `make install` reports its path and stops before starting Docker.
 
 To modify the sample, edit [user/hello.c](user/hello.c) and run `make install NAME=greet` followed by `make run`. The installer can replace an existing executable. It reports a name conflict if the name belongs to a text file. In Solin, `rm NAME` deletes either kind of file and `write NAME TEXT` replaces its contents with text. Deleting the sample persists across boots.
 
-Programs use the [Solin startup code](user/start.S) and [linker script](user/link.ld.S). The loader accepts static little-endian AArch64 ELF64 files up to 512 KiB. Each process has its own page tables, up to 256 KiB of read-only executable code, up to 256 KiB of writable data/BSS, a 64 KiB stack, and a 1 MiB heap. Existing one-segment Solin executables still run. The kernel checks the file checksum, segment bounds, and entry point before entering ARM64 user mode (EL0).
+Native programs use the [Solin startup code](user/start.S) and [linker script](user/link.ld.S). The executable size limit is 512 KiB. A native process has its own page tables, up to 256 KiB of read-only executable code, up to 256 KiB of writable data/BSS, a 64 KiB stack, and a 1 MiB heap. Existing one-segment Solin executables still run. The kernel checks the file checksum, segment bounds, and entry point before entering ARM64 user mode (EL0).
 
 `/bin/cat` and `/bin/ls` are executables that use the file and directory system calls. Replace `/bin/cat` with another Solin program and the next `cat` command runs that file. Native programs can use the calls declared in [user/api.h](user/api.h).
 
 Each process has 16 descriptor slots. Standard input, output, and error use slots 0, 1, and 2. `fd_open`, `fd_read`, `fd_write`, and `fd_close` support incremental I/O. Reads return zero at EOF. Check the returned byte count when writing to a pipe. `fd_pipe` creates a read/write pair, and `process_spawn` maps selected descriptors to the child's standard streams. Inherited file descriptors share an offset. An open file remains accessible after another program removes its name.
+
+### Run a static ARM64 Linux executable
+
+Solin can run a freestanding Linux AArch64 executable directly from its filesystem. Build the sample with GNU binutils on ARM64 Linux and run it there first.
+
+```sh
+as -o linux-hello.o tests/linux_hello.S
+ld -static -o linux-hello linux-hello.o
+./linux-hello
+echo "$?"
+sha256sum linux-hello
+```
+
+Linux prints `Hello from Linux` and returns status `7`. With the VM powered off, point the host installer at that same file.
+
+```sh
+make install NAME=linux-hello PROGRAM=./linux-hello
+make run
+```
+
+```text
+solin# run linux-hello
+Hello from Linux
+Program exited with status 7
+solin# pkg digest /linux-hello
+```
+
+The digest should match the Linux result. The shell can also redirect the program's output to a file or pipe it into a native Solin command, for example `./linux-hello | cat`.
+
+This first Linux ABI supports little-endian static AArch64 `ET_EXEC` files with integer instructions and Linux `write`, `exit`, and `exit_group` system calls. Other Linux system calls return `-ENOSYS`. Loadable segments must fit below the stack and guard page in a single 2 MiB window starting at `0x400000` or `0x200000`. The loader accepts read-only, read/execute, and read/write segments on distinct pages. Dynamically linked programs, PIE, TLS, and programs that require a full Linux C runtime are outside this subset.
 
 ## Background jobs
 
@@ -576,7 +606,7 @@ Updates write changed blocks before publishing a checksummed checkpoint. Two alt
 
 `make run` and `make install` use the Docker volume `solin-data`. Files survive reboot, shutdown, and image rebuilds. To use a separate disk, pass the same `SOLIN_VOLUME=solin-second` to both targets.
 
-The launcher converts earlier disk formats offline, including the previous 64-entry filesystem. It migrates into a temporary image and replaces the original after conversion and installation succeed. Upgrades refresh recognized stock tools and sources, preserve user replacements and deletions, and add the SDK and userland sources. On milestone-12, milestone-15, milestone-18, milestone-21, milestone-24, milestone-27, milestone-30, and milestone-33 disks with a sole, unmodified factory kernel, the launcher stages the new kernel for a trial boot. If your disk already has a custom kernel or a previous kernel slot, boot your updated kernel with `build-kernel`, `kernel-install /kbuild/solin.elf`, and `reboot` before using `release-install`.
+The launcher converts earlier disk formats offline, including the previous 64-entry filesystem. It migrates into a temporary image and replaces the original after conversion and installation succeed. Upgrades refresh recognized stock tools and sources, preserve user replacements and deletions, and add the SDK and userland sources. On milestone-12, milestone-15, milestone-18, milestone-21, milestone-24, milestone-27, milestone-30, milestone-33, and milestone-36 disks with a sole, unmodified factory kernel, the launcher stages the new kernel for a trial boot. If your disk already has a custom kernel or a previous kernel slot, boot your updated kernel with `build-kernel`, `kernel-install /kbuild/solin.elf`, and `reboot` before using `release-install`.
 
 ## How it boots
 
@@ -620,6 +650,7 @@ python3 tests/service_state.py
 python3 tests/service_backup.py
 python3 tests/service_restore.py
 python3 tests/restore_recovery.py
+python3 tests/linux_compat.py
 ```
 
 The two signing tests use OpenSSL 3 as an independent implementation. If the default `openssl` is LibreSSL, set `OPENSSL` to the OpenSSL 3 executable before running them.
@@ -630,7 +661,7 @@ The native toolchain tests compare two compiler generations, inspect the ELF obj
 
 The kernel build test edits the banner in Solin, compiles all units, boots a second VM with the resulting ELF, then stages a kernel that hangs before init. It verifies automatic rollback and reads a saved file afterward. With `--regressions`, it runs the earlier suites on fresh disks seeded with the guest-built kernel.
 
-The SDK and userland tests run the guest-built `ls`, check same-second edits and header dependencies, and exercise staged pipelines. The system release test cold-boots a guest-built kernel and shell, then tries a shell that exits before showing a prompt. It also interrupts the filesystem checkpoint that switches `/bin`, then checks the recovered commands and user files. To exercise a milestone-12, milestone-15, milestone-18, milestone-21, milestone-24, milestone-27, milestone-30, or milestone-33 disk upgrade, pass a Docker image built from that release to `python3 tests/system_upgrade.py IMAGE`.
+The SDK and userland tests run the guest-built `ls`, check same-second edits and header dependencies, and exercise staged pipelines. The system release test cold-boots a guest-built kernel and shell, then tries a shell that exits before showing a prompt. It also interrupts the filesystem checkpoint that switches `/bin`, then checks the recovered commands and user files. To exercise a milestone-12, milestone-15, milestone-18, milestone-21, milestone-24, milestone-27, milestone-30, milestone-33, or milestone-36 disk upgrade, pass a Docker image built from that release to `python3 tests/system_upgrade.py IMAGE`.
 
 The networking test connects two disposable VMs, sends Ethernet frames in both directions, rebuilds and boots both kernels inside Solin, and compiles the UDP tools in the guests. It checks full-size binary, odd-length, and empty datagrams, then verifies the packets and checksums from a capture of the private link.
 

@@ -24,7 +24,7 @@
 #define PRIV_XN (1ul << 53)
 #define USER_XN (1ul << 54)
 
-#define BLOCK_SIZE 0x200000ul
+#define BLOCK_SIZE SOLIN_PROGRAM_WINDOW_SIZE
 #define RAM_BASE 0x40000000ul
 #define POOL_BASE 0x40800000ul
 #define LEGACY_STACK_BASE (SOLIN_USER_TEXT + 4 * SOLIN_PAGE_SIZE)
@@ -34,7 +34,7 @@ _Static_assert(POOL_BASE + SOLIN_PROCESS_MAX * BLOCK_SIZE <= RAM_BASE + SOLIN_RA
                "RAM configuration is too small for the process pool");
 
 struct address_space {
-    uint64_t root[512], ram[512], app[512];
+    uint64_t root[512], regions[512], app[512];
 };
 
 /* This layout is also used by the exception vectors in user_entry.S. */
@@ -52,8 +52,9 @@ enum service_request_state {
 struct process {
     struct user_context context;
     struct fd_table descriptors;
-    uintptr_t backing;
+    uintptr_t backing, memory_base;
     struct address_space *tables;
+    enum program_abi abi;
     uint64_t pid, parent, group, group_owner;
     size_t heap_used, heap_mapped, legacy_written;
     struct ipv4_ping_state ping;
@@ -88,22 +89,18 @@ void user_init(void)
 {
     const uint64_t normal_ram = NORMAL | INNER_SHAREABLE | ACCESSED;
     kernel_tables.root[0] = BLOCK | ACCESSED | PRIV_XN | USER_XN;
-    kernel_tables.root[1] = (uintptr_t)kernel_tables.ram | TABLE_OR_PAGE;
-    kernel_tables.ram[0] = RAM_BASE | BLOCK | normal_ram | USER_XN;
+    kernel_tables.root[1] = (uintptr_t)kernel_tables.regions | TABLE_OR_PAGE;
+    kernel_tables.regions[0] = RAM_BASE | BLOCK | normal_ram | USER_XN;
 
-    /* RAM at ram[1] is the process window. Kernel data and backing memory
+    /* The second RAM block is the native process window. Kernel data and backing memory
        live above it and remain privileged in every address space. */
     uintptr_t limit = POOL_BASE + SOLIN_PROCESS_MAX * BLOCK_SIZE;
     for (uintptr_t address = RAM_BASE + 2 * BLOCK_SIZE; address < limit; address += BLOCK_SIZE)
-        kernel_tables.ram[(address - RAM_BASE) / BLOCK_SIZE] =
+        kernel_tables.regions[(address - RAM_BASE) / BLOCK_SIZE] =
             address | BLOCK | normal_ram | PRIV_XN | USER_XN;
 
     for (unsigned i = 0; i < SOLIN_PROCESS_MAX; ++i) {
-        struct address_space *tables = &process_tables[i];
-        memcpy(tables, &kernel_tables, sizeof(*tables));
-        tables->root[1] = (uintptr_t)tables->ram | TABLE_OR_PAGE;
-        tables->ram[1] = (uintptr_t)tables->app | TABLE_OR_PAGE;
-        processes[i].tables = tables;
+        processes[i].tables = &process_tables[i];
         processes[i].backing = POOL_BASE + i * BLOCK_SIZE;
     }
 
@@ -120,9 +117,30 @@ size_t process_memory_reserved(void)
     return SOLIN_PROCESS_MAX * BLOCK_SIZE;
 }
 
+static void reset_process_tables(struct process *process, const struct program *program)
+{
+    struct address_space *tables = process->tables;
+    process->abi = program->abi;
+    process->memory_base = program->base;
+    memcpy(tables->root, kernel_tables.root, sizeof(tables->root));
+    memset(tables->app, 0, sizeof(tables->app));
+    if (program->abi == PROGRAM_LINUX) {
+        /* Split the privileged low device block around this process's EL0 window.
+           High RAM still uses the shared kernel table with the native window absent. */
+        tables->root[0] = (uintptr_t)tables->regions | TABLE_OR_PAGE;
+        for (size_t i = 0; i < sizeof(tables->regions) / sizeof(tables->regions[0]); ++i)
+            tables->regions[i] = (i * BLOCK_SIZE) | BLOCK | ACCESSED | PRIV_XN | USER_XN;
+        tables->regions[program->base / BLOCK_SIZE] = (uintptr_t)tables->app | TABLE_OR_PAGE;
+    } else {
+        memcpy(tables->regions, kernel_tables.regions, sizeof(tables->regions));
+        tables->root[1] = (uintptr_t)tables->regions | TABLE_OR_PAGE;
+        tables->regions[1] = (uintptr_t)tables->app | TABLE_OR_PAGE;
+    }
+}
+
 static void *backing_address(const struct process *process, uintptr_t address)
 {
-    return (void *)(process->backing + (address - SOLIN_USER_TEXT));
+    return (void *)(process->backing + (address - process->memory_base));
 }
 
 static size_t round_pages(size_t bytes)
@@ -130,14 +148,17 @@ static size_t round_pages(size_t bytes)
     return (bytes + SOLIN_PAGE_SIZE - 1) & ~(SOLIN_PAGE_SIZE - 1ul);
 }
 
-static void map_pages(struct process *process, uintptr_t start, size_t bytes, bool executable)
+static void map_pages(struct process *process, uintptr_t start, size_t bytes, bool writable, bool executable)
 {
     uint64_t flags = NORMAL | INNER_SHAREABLE | ACCESSED | TABLE_OR_PAGE | USER | PRIV_XN;
-    flags |= executable ? READ_ONLY : USER_XN;
+    if (!writable)
+        flags |= READ_ONLY;
+    if (!executable)
+        flags |= USER_XN;
     memset(backing_address(process, start), 0, bytes);
     for (size_t offset = 0; offset < bytes; offset += SOLIN_PAGE_SIZE) {
         uintptr_t va = start + offset;
-        process->tables->app[(va - SOLIN_USER_TEXT) / SOLIN_PAGE_SIZE] =
+        process->tables->app[(va - process->memory_base) / SOLIN_PAGE_SIZE] =
             (uintptr_t)backing_address(process, va) | flags;
     }
 }
@@ -148,12 +169,12 @@ bool user_range(uintptr_t address, size_t bytes, bool writable)
         return false;
     if (!bytes)
         return true;
-    if (address < SOLIN_USER_TEXT || address - SOLIN_USER_TEXT >= BLOCK_SIZE ||
-        bytes > BLOCK_SIZE - (address - SOLIN_USER_TEXT))
+    uintptr_t base = current->memory_base;
+    if (address < base || address - base >= BLOCK_SIZE || bytes > BLOCK_SIZE - (address - base))
         return false;
 
-    size_t first = (address - SOLIN_USER_TEXT) / SOLIN_PAGE_SIZE;
-    size_t last = (address - SOLIN_USER_TEXT + bytes - 1) / SOLIN_PAGE_SIZE;
+    size_t first = (address - base) / SOLIN_PAGE_SIZE;
+    size_t last = (address - base + bytes - 1) / SOLIN_PAGE_SIZE;
     for (size_t page = first; page <= last; ++page) {
         uint64_t descriptor = current->tables->app[page];
         if ((descriptor & (TABLE_OR_PAGE | USER)) != (TABLE_OR_PAGE | USER) ||
@@ -177,7 +198,7 @@ static uintptr_t user_allocate(size_t bytes)
     current->heap_used = start + bytes;
     size_t mapped = round_pages(current->heap_used);
     if (mapped > current->heap_mapped) {
-        map_pages(current, SOLIN_USER_HEAP + current->heap_mapped, mapped - current->heap_mapped, false);
+        map_pages(current, SOLIN_USER_HEAP + current->heap_mapped, mapped - current->heap_mapped, true, false);
         current->heap_mapped = mapped;
         arch_invalidate_translations();
     }
@@ -710,12 +731,34 @@ static long process_getcwd(uintptr_t address, size_t capacity)
     return length;
 }
 
-static bool load_arguments(struct process *process, unsigned argc, const char *const argv[])
+static uintptr_t load_linux_stack(struct process *process, const struct program *program,
+                                  uintptr_t cursor, unsigned argc, const uintptr_t addresses[])
+{
+    enum { AUX_NULL = 0, AUX_PHDR = 3, AUX_PHENT = 4, AUX_PHNUM = 5,
+           AUX_PAGESZ = 6, AUX_BASE = 7, AUX_FLAGS = 8, AUX_ENTRY = 9 };
+    const uintptr_t program_headers[] = {AUX_PHDR, program->phdr, AUX_PHENT, sizeof(Elf64_Phdr),
+                                         AUX_PHNUM, program->phnum};
+    const uintptr_t auxv[] = {AUX_PAGESZ, SOLIN_PAGE_SIZE, AUX_BASE, 0, AUX_FLAGS, 0,
+                              AUX_ENTRY, program->entry, AUX_NULL, 0};
+    size_t phdr_bytes = program->phdr ? sizeof(program_headers) : 0;
+    /* argc, argv[], the argv and envp terminators, then the auxiliary vector. */
+    uintptr_t vectors[SOLIN_ARG_MAX + 3] = {argc};
+    memcpy(vectors + 1, addresses, argc * sizeof(*addresses));
+    size_t vectors_bytes = (argc + 3) * sizeof(*vectors);
+    cursor = (cursor - vectors_bytes - phdr_bytes - sizeof(auxv)) & ~15ul;
+    memcpy(backing_address(process, cursor), vectors, vectors_bytes);
+    if (phdr_bytes)
+        memcpy(backing_address(process, cursor + vectors_bytes), program_headers, phdr_bytes);
+    memcpy(backing_address(process, cursor + vectors_bytes + phdr_bytes), auxv, sizeof(auxv));
+    return cursor;
+}
+
+static bool load_arguments(struct process *process, const struct program *program,
+                           uintptr_t top, unsigned argc, const char *const argv[])
 {
     if (argc > SOLIN_ARG_MAX)
         return false;
 
-    uintptr_t top = SOLIN_USER_STACK + SOLIN_STACK_SIZE;
     uintptr_t cursor = top;
     uintptr_t addresses[SOLIN_ARG_MAX + 1];
     addresses[argc] = 0;
@@ -733,21 +776,26 @@ static bool load_arguments(struct process *process, unsigned argc, const char *c
         addresses[i - 1] = cursor;
     }
 
-    size_t argv_size = (argc + 1) * sizeof(addresses[0]);
-    cursor = (cursor - argv_size) & ~15ul;
-    memcpy(backing_address(process, cursor), addresses, argv_size);
+    if (program->abi == PROGRAM_LINUX) {
+        cursor = load_linux_stack(process, program, cursor, argc, addresses);
+    } else {
+        size_t argv_size = (argc + 1) * sizeof(addresses[0]);
+        cursor = (cursor - argv_size) & ~15ul;
+        memcpy(backing_address(process, cursor), addresses, argv_size);
+        process->context.x[0] = argc;
+        process->context.x[1] = cursor;
+    }
     process->context.sp = cursor;
-    process->context.x[0] = argc;
-    process->context.x[1] = cursor;
     return true;
 }
 
-static void load_segment(struct process *process, uintptr_t start,
-                         const struct program_segment *segment, bool executable)
+static void load_segment(struct process *process, const struct program_segment *segment)
 {
     if (segment->memory_size) {
-        map_pages(process, start, round_pages(segment->memory_size), executable);
-        memcpy(backing_address(process, start), segment->data, segment->file_size);
+        uintptr_t start = program_page_start(segment->address);
+        uintptr_t end = program_page_end(segment->address + segment->memory_size);
+        map_pages(process, start, end - start, segment->flags & PF_W, segment->flags & PF_X);
+        memcpy(backing_address(process, segment->address), segment->data, segment->file_size);
     }
 }
 
@@ -784,14 +832,16 @@ static long spawn_program(unsigned slot, unsigned argc, const char *const argv[]
     if (!program_parse(image, size, &program))
         return SOLIN_FILE_BAD_EXECUTABLE;
 
-    memset(process->tables->app, 0, sizeof(process->tables->app));
+    reset_process_tables(process, &program);
     process->context = (struct user_context){.pc = program.entry, .pstate = 0x340};
-    load_segment(process, SOLIN_USER_TEXT, &program.text, true);
-    load_segment(process, SOLIN_USER_DATA, &program.data, false);
-    map_pages(process, SOLIN_USER_STACK, SOLIN_STACK_SIZE, false);
+    for (unsigned i = 0; i < program.segment_count; ++i)
+        load_segment(process, &program.segments[i]);
+    uintptr_t stack_base = program.abi == PROGRAM_LINUX ? program.base + BLOCK_SIZE - SOLIN_STACK_SIZE
+                                                        : SOLIN_USER_STACK;
+    map_pages(process, stack_base, SOLIN_STACK_SIZE, true, false);
     if (program.legacy_stack)
-        map_pages(process, LEGACY_STACK_BASE, LEGACY_STACK_SIZE, false);
-    if (!load_arguments(process, argc, argv))
+        map_pages(process, LEGACY_STACK_BASE, LEGACY_STACK_SIZE, true, false);
+    if (!load_arguments(process, &program, stack_base + SOLIN_STACK_SIZE, argc, argv))
         return SOLIN_PROCESS_ARGUMENTS;
 
     if (current) {
@@ -917,8 +967,79 @@ static long legacy_write(uintptr_t address, size_t count)
     return result;
 }
 
+enum {
+    LINUX_SYS_WRITE = 64,
+    LINUX_SYS_EXIT = 93,
+    LINUX_SYS_EXIT_GROUP = 94,
+};
+
+enum {
+    LINUX_EIO = 5,
+    LINUX_EBADF = 9,
+    LINUX_EFAULT = 14,
+    LINUX_EBUSY = 16,
+    LINUX_ENODEV = 19,
+    LINUX_EINVAL = 22,
+    LINUX_ENOSPC = 28,
+    LINUX_EPIPE = 32,
+    LINUX_ENOSYS = 38,
+    LINUX_EADDRNOTAVAIL = 99,
+    LINUX_ENETDOWN = 100,
+    LINUX_ENETUNREACH = 101,
+    LINUX_ECONNRESET = 104,
+    LINUX_ENOTCONN = 107,
+    LINUX_ETIMEDOUT = 110,
+    LINUX_ECONNREFUSED = 111,
+};
+
+static long linux_write(unsigned fd, uintptr_t buffer, size_t count)
+{
+    if (fd >= SOLIN_FD_MAX || !fd_can_write(&current->descriptors, fd))
+        return -LINUX_EBADF;
+    if (!user_range(buffer, count, false))
+        return -LINUX_EFAULT;
+
+    long result = fd_write(&current->descriptors, fd, (const void *)buffer, count);
+    if (result >= 0 || result == SOLIN_FD_BLOCKED)
+        return result;
+    switch (result) {
+    case SOLIN_FD_BAD_FD: return -LINUX_EBADF;
+    case SOLIN_FD_BROKEN_PIPE: return -LINUX_EPIPE;
+    case SOLIN_FILE_FULL: return -LINUX_ENOSPC;
+    case SOLIN_FILE_BUSY: return -LINUX_EBUSY;
+    case SOLIN_NET_NO_DEVICE: return -LINUX_ENODEV;
+    case SOLIN_NET_INVALID: return -LINUX_EINVAL;
+    case SOLIN_NET_UNREACHABLE: return -LINUX_ENETUNREACH;
+    case SOLIN_NET_DOWN: return -LINUX_ENETDOWN;
+    case SOLIN_NET_ADDRESS_NOT_AVAILABLE: return -LINUX_EADDRNOTAVAIL;
+    case SOLIN_NET_CONNECTION_RESET: return -LINUX_ECONNRESET;
+    case SOLIN_NET_NOT_CONNECTED: return -LINUX_ENOTCONN;
+    case SOLIN_NET_TIMED_OUT: return -LINUX_ETIMEDOUT;
+    case SOLIN_NET_CONNECTION_REFUSED: return -LINUX_ECONNREFUSED;
+    default: return -LINUX_EIO;
+    }
+}
+
+static long linux_dispatch(const struct user_context *frame)
+{
+    switch (frame->x[8]) {
+    case LINUX_SYS_WRITE:
+        return linux_write(frame->x[0], frame->x[1], frame->x[2]);
+    case LINUX_SYS_EXIT:
+    case LINUX_SYS_EXIT_GROUP:
+        /* A Solin process has one thread, independent of shell job groups. */
+        finish(current, frame->x[0] & 255);
+        return 0;
+    default:
+        return -LINUX_ENOSYS;
+    }
+}
+
 static long dispatch(const struct user_context *frame)
 {
+    if (current->abi == PROGRAM_LINUX)
+        return linux_dispatch(frame);
+
     unsigned long call = frame->x[8];
     uintptr_t a0 = frame->x[0], a1 = frame->x[1], a2 = frame->x[2], a3 = frame->x[3];
 
@@ -1134,7 +1255,7 @@ bool user_trap(struct user_context *frame, bool irq)
         return false;
     /* A foreground shell started by init has reached its terminal read loop.
        This also works with shells installed by earlier Solin releases. */
-    if ((result > 0 || result == SOLIN_FD_BLOCKED) &&
+    if (current->abi != PROGRAM_LINUX && (result > 0 || result == SOLIN_FD_BLOCKED) &&
         (frame->x[8] == SOLIN_SYS_CONSOLE_READ ||
          (frame->x[8] == SOLIN_SYS_FD_READ && frame->x[0] == 0)) &&
         current->parent == 1 && !strcmp(current->name, "sh") && process_terminal_foreground() &&
@@ -1152,6 +1273,10 @@ bool user_trap(struct user_context *frame, bool irq)
 static bool blocked_ready(struct process *p)
 {
     bool console_input = p->group == foreground_group;
+    if (p->abi == PROGRAM_LINUX)
+        return p->context.x[8] == LINUX_SYS_WRITE &&
+               fd_ready(&p->descriptors, (unsigned)p->context.x[0], true, console_input);
+
     switch (p->context.x[8]) {
     case SOLIN_SYS_RECVFROM_TIMEOUT:
         return timer_ticks() >= p->socket_deadline ||
@@ -1230,7 +1355,7 @@ static bool timed_process_pending(void)
         const struct process *p = &processes[i];
         if (p->pid && !p->exited && p->alarm_deadline)
             return true;
-        if (!p->blocked)
+        if (!p->blocked || p->abi == PROGRAM_LINUX)
             continue;
         unsigned long call = p->context.x[8];
         if (call == SOLIN_SYS_RECVFROM_TIMEOUT || call == SOLIN_SYS_SERVICE_CALL)

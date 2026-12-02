@@ -35,7 +35,7 @@ install:
 ifdef PROGRAM
 	@if [ ! -f "$$PROGRAM" ] || [ ! -r "$$PROGRAM" ]; then \
 		printf 'Cannot read program file: %s\n' "$$PROGRAM" >&2; \
-		printf 'Supply an existing Solin ELF, or omit PROGRAM to install the sample.\n' >&2; \
+		printf 'Supply an existing ARM64 executable, or omit PROGRAM to install the sample.\n' >&2; \
 		exit 1; \
 	fi
 endif

@@ -299,12 +299,25 @@ long fd_read(struct fd_table *table, int fd, void *buffer, size_t count, bool co
     return bytes;
 }
 
-long fd_write(struct fd_table *table, int fd, const void *buffer, size_t count)
+static struct fd_description *writable_description(const struct fd_table *table, int fd)
 {
     struct fd_description *description = lookup(table, fd);
     if (!description || description->kind == CONSOLE_IN || description->kind == PIPE_IN ||
         description->kind == UDP_SOCKET ||
         (description->kind == REGULAR && !(description->file.flags & (SOLIN_FD_WRONLY | SOLIN_FD_RDWR))))
+        return NULL;
+    return description;
+}
+
+bool fd_can_write(const struct fd_table *table, int fd)
+{
+    return writable_description(table, fd) != NULL;
+}
+
+long fd_write(struct fd_table *table, int fd, const void *buffer, size_t count)
+{
+    struct fd_description *description = writable_description(table, fd);
+    if (!description)
         return SOLIN_FD_BAD_FD;
     if (!count)
         return 0;
