@@ -34,6 +34,18 @@ long kernel_install(const char *path);
 long release_install(const char *kernel, const char *tools);
 long shell_ready(void);
 
+long netdev_get_stats(struct solin_netdev_stats *stats);
+long ether_hello_send(void);
+long ether_hello_receive(char *message, unsigned long capacity);
+long solin_ipv4_configure(unsigned address, unsigned mask, unsigned gateway);
+long solin_ipv4_status(struct solin_ipv4_config *config);
+long solin_ipv4_ping(unsigned destination, unsigned timeout_ms);
+
+long socket(unsigned domain, unsigned type, unsigned protocol);
+long bind(int fd, const struct solin_sockaddr_in *address);
+long sendto(int fd, const void *buf, unsigned long bytes, const struct solin_sockaddr_in *address);
+long recvfrom(int fd, void *buf, unsigned long capacity, struct solin_sockaddr_in *address);
+
 long fd_open(const char *path, unsigned long flags);
 long fd_read(int fd, void *buffer, unsigned long size);
 long fd_write(int fd, const void *buffer, unsigned long size);

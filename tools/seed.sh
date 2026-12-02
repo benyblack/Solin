@@ -3,14 +3,16 @@ set -eu
 disk=$1
 mode=${2:-fresh}
 files=/usr/share/solin
-# The release 3 disk already includes kernel sources and a bootable system.
 # Refresh stock inputs by content, leaving edited files and deletions alone.
-upgrade_v3() (
+upgrade_stock() (
     old=$(mktemp)
     trap 'rm -f "$old"' EXIT
+    set -- "$files/$mode.sha256"
+    if [ "$mode" = stock-v4 ]; then set -- "$@" "$files/stock-v3.sha256"; fi
+    stock=$(cat "$@")
     update_stock() {
         path=$1 input=$2 op=$3
-        hash=$(awk -v path="$input" '$2 == path {print $1}' "$files/stock-v3.sha256")
+        hash=$(printf '%s\n' "$stock" | awk -v path="$input" '$2 == path {print $1; exit}')
         if [ -z "$hash" ]; then
             if [ "$op" = install ]; then op=seed; else op=source; fi
             disktool "$op" "$disk" "$path" "$files/$input"
@@ -25,24 +27,32 @@ upgrade_v3() (
             [ "$?" = 3 ] || return 1
         fi
     }
-    for name in as kcc cc ld elfld build-kernel init sh ls spin ed grep wc cat; do
+    for name in as kcc cc ld elfld build-kernel build-userland init sh ls spin ed grep wc cat; do
         update_stock "/bin/$name" "$name.elf" install
     done
-    for name in echo mkdir rm touch write ps uname free uptime poweroff reboot fsck mv kernel-install; do
+    for name in echo mkdir rm touch write ps uname free uptime poweroff reboot fsck mv kernel-install release-install; do
         update_stock "/bin/$name" core.elf install
     done
     for src in "$files"/cc_*.h "$files/cc.c" "$files/ld.c"; do
         update_stock "/${src##*/}" "${src##*/}" replace-source
     done
-    for directory in kernel boot include; do
+    for directory in kernel boot include user user/guest; do
         disktool mkdir "$disk" "/$directory"
         for src in "$files/$directory"/*; do
+            [ -f "$src" ] || continue
             update_stock "/$directory/${src##*/}" "$directory/${src##*/}" replace-source
         done
     done
 )
 
+seed_network_tools() {
+    for name in netstat ether ifconfig ping udp-echo udp-send; do
+        disktool seed "$disk" "/bin/$name" "$files/$name.elf"
+    done
+}
+
 seed_development_tools() {
+    seed_network_tools
     disktool seed "$disk" /bin/build-userland "$files/build-userland.elf"
     disktool seed "$disk" /bin/release-install "$files/core.elf"
     disktool mkdir "$disk" /user
@@ -56,9 +66,13 @@ seed_development_tools() {
 }
 
 disktool mkdir "$disk" /bin
-if [ "$mode" = existing-bootstrap ]; then
-    upgrade_v3
-    seed_development_tools
+if [ "$mode" = stock-v3 ] || [ "$mode" = stock-v4 ]; then
+    upgrade_stock
+    seed_network_tools
+    # Release 3 had core.elf but did not yet expose its release-install alias.
+    if [ "$mode" = stock-v3 ]; then
+        disktool seed "$disk" /bin/release-install "$files/core.elf"
+    fi
     disktool mark-release "$disk"
     exit
 fi

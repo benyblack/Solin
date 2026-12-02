@@ -1,17 +1,24 @@
 # Declare objects first with their source and all headers they read.
-as start /user/start.S /include/user_abi.h /include/process_abi.h /include/fd_abi.h
+as start /user/start.S /include/user_abi.h /include/process_abi.h /include/fd_abi.h /include/net_abi.h /include/netdev_abi.h /include/ipv4_abi.h
 cc memory /kernel/memory.c /include/stddef.h /include/stdint.h
-cc init /user/init.c /user/api.h /include/user_abi.h /include/process_abi.h /include/fd_abi.h
-cc sh /user/sh.c /user/stream.h /user/api.h /include/user_abi.h /include/process_abi.h /include/fd_abi.h /include/stdbool.h /include/stdint.h
-cc core /user/core.c /user/stream.h /user/api.h /include/user_abi.h /include/process_abi.h /include/fd_abi.h /include/stdbool.h /include/stddef.h
+cc init /user/init.c /user/api.h /include/user_abi.h /include/process_abi.h /include/fd_abi.h /include/net_abi.h /include/netdev_abi.h /include/ipv4_abi.h /include/stdint.h
+cc sh /user/sh.c /user/stream.h /user/api.h /include/user_abi.h /include/process_abi.h /include/fd_abi.h /include/stdbool.h /include/stdint.h /include/net_abi.h /include/netdev_abi.h /include/ipv4_abi.h
+cc core /user/core.c /user/stream.h /user/api.h /include/user_abi.h /include/process_abi.h /include/fd_abi.h /include/stdbool.h /include/stddef.h /include/net_abi.h /include/netdev_abi.h /include/ipv4_abi.h /include/stdint.h
 cc cat /user/guest/cat.c /user/guest/stream.h
 cc stream /user/guest/stream.c /user/guest/stream.h
-cc ls /user/ls.c /user/api.h /include/user_abi.h /include/process_abi.h /include/fd_abi.h /include/stdbool.h
-cc ed /user/ed.c /user/api.h /include/user_abi.h /include/process_abi.h /include/fd_abi.h
-cc grep /user/grep.c /user/stream.h /user/api.h /include/user_abi.h /include/process_abi.h /include/fd_abi.h /include/stdbool.h
-cc wc /user/wc.c /user/stream.h /user/api.h /include/user_abi.h /include/process_abi.h /include/fd_abi.h /include/stdbool.h
+cc ls /user/ls.c /user/api.h /include/user_abi.h /include/process_abi.h /include/fd_abi.h /include/stdbool.h /include/net_abi.h /include/netdev_abi.h /include/ipv4_abi.h /include/stdint.h
+cc ed /user/ed.c /user/api.h /include/user_abi.h /include/process_abi.h /include/fd_abi.h /include/net_abi.h /include/netdev_abi.h /include/ipv4_abi.h /include/stdint.h
+cc grep /user/grep.c /user/stream.h /user/api.h /include/user_abi.h /include/process_abi.h /include/fd_abi.h /include/stdbool.h /include/net_abi.h /include/netdev_abi.h /include/ipv4_abi.h /include/stdint.h
+cc wc /user/wc.c /user/stream.h /user/api.h /include/user_abi.h /include/process_abi.h /include/fd_abi.h /include/stdbool.h /include/net_abi.h /include/netdev_abi.h /include/ipv4_abi.h /include/stdint.h
 cc spin /user/spin.c
 cc hello /user/hello.c /include/stddef.h
+
+cc ether /user/ether.c /user/api.h /include/user_abi.h /include/process_abi.h /include/fd_abi.h /user/stream.h /include/stdbool.h /include/net_abi.h /include/netdev_abi.h /include/ipv4_abi.h /include/stdint.h
+cc netstat /user/netstat.c /user/api.h /include/user_abi.h /include/process_abi.h /include/fd_abi.h /user/stream.h /include/stdbool.h /include/net_abi.h /include/netdev_abi.h /include/ipv4_abi.h /include/stdint.h
+cc ifconfig /user/ifconfig.c /user/api.h /include/user_abi.h /include/process_abi.h /include/fd_abi.h /user/ipv4_text.h /user/stream.h /include/stdbool.h /include/net_abi.h /include/netdev_abi.h /include/ipv4_abi.h /include/stdint.h
+cc ping /user/ping.c /user/api.h /include/user_abi.h /include/process_abi.h /include/fd_abi.h /user/ipv4_text.h /user/stream.h /include/stdbool.h /include/net_abi.h /include/netdev_abi.h /include/ipv4_abi.h /include/stdint.h
+cc udp-echo /user/udp-echo.c /user/api.h /include/user_abi.h /include/process_abi.h /include/fd_abi.h /user/udp-tools.h /include/stdbool.h /include/net_abi.h /include/netdev_abi.h /include/ipv4_abi.h /include/stdint.h
+cc udp-send /user/udp-send.c /user/api.h /include/user_abi.h /include/process_abi.h /include/fd_abi.h /user/udp-tools.h /user/ipv4_text.h /user/stream.h /include/stdbool.h /include/net_abi.h /include/netdev_abi.h /include/ipv4_abi.h /include/stdint.h
 
 # Link targets from named objects, then install aliases of linked targets.
 ld init start memory init
@@ -24,6 +31,12 @@ ld grep start memory grep
 ld wc start memory wc
 ld spin start memory spin
 ld hello start memory hello
+ld ether start memory ether
+ld netstat start memory netstat
+ld ifconfig start memory ifconfig
+ld ping start memory ping
+ld udp-echo start memory udp-echo
+ld udp-send start memory udp-send
 alias echo core
 alias mkdir core
 alias rm core

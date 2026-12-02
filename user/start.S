@@ -52,3 +52,13 @@ syscall file_check, SOLIN_SYS_FS_CHECK
 syscall kernel_install, SOLIN_SYS_KERNEL_INSTALL
 syscall release_install, SOLIN_SYS_RELEASE_INSTALL
 syscall shell_ready, SOLIN_SYS_SHELL_READY
+syscall netdev_get_stats, SOLIN_SYS_NETDEV_STATS
+syscall ether_hello_send, SOLIN_SYS_ETHER_HELLO_SEND
+syscall ether_hello_receive, SOLIN_SYS_ETHER_HELLO_RECEIVE
+syscall solin_ipv4_configure, SOLIN_SYS_IPV4_CONFIGURE
+syscall solin_ipv4_status, SOLIN_SYS_IPV4_STATUS
+syscall solin_ipv4_ping, SOLIN_SYS_IPV4_PING
+syscall socket, SOLIN_SYS_SOCKET
+syscall bind, SOLIN_SYS_BIND
+syscall sendto, SOLIN_SYS_SENDTO
+syscall recvfrom, SOLIN_SYS_RECVFROM

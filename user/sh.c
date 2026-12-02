@@ -350,6 +350,8 @@ static int execute_builtin(struct shell *shell, enum builtin command, unsigned a
             "mv SOURCE DESTINATION | fsck | cc SOURCE OUTPUT | cc -c SOURCE OBJECT | ld OUTPUT OBJECT ...\n"
             "as SOURCE.S -o OBJECT | build-kernel [OUTPUT] | kernel-install KERNEL.elf\n"
             "cc --user SOURCE.c -o PROGRAM | build-userland | release-install KERNEL.elf BIN-DIRECTORY\n"
+            "netstat | ether send|receive [COUNT] | ifconfig [ADDRESS NETMASK [GATEWAY]] | ping ADDRESS [TIMEOUT_MS]\n"
+            "udp-echo [PORT] | udp-send ADDRESS PORT MESSAGE | udp-send ADDRESS PORT -f FILE\n"
             "ps | kill PID | uname | free | uptime | poweroff | reboot\n"
             "cd [PATH] | pwd | exit [STATUS] | sh [SCRIPT] | grep PATTERN [FILE] | wc [-lwc] [FILE]\n"
             "write PATH TEXT | run PATH [ARGS] | COMMAND [ARGS] | help\n"

@@ -1,4 +1,6 @@
 #include "arch.h"
+#include "netdev.h"
+#include "ipv4.h"
 #include "solin.h"
 #include "fd.h"
 #include "fd_abi.h"
@@ -49,6 +51,8 @@ struct process {
     struct address_space *tables;
     uint64_t pid, parent, group, group_owner;
     size_t heap_used, heap_mapped, legacy_written;
+    struct ipv4_ping_state ping;
+    uint64_t socket_deadline;
     unsigned cwd;
     bool blocked, exited, terminal_raw, boot_shell;
     int status;
@@ -232,6 +236,7 @@ static void finish(struct process *process, int status)
     process->status = status;
     process->exited = true;
     process->blocked = false;
+    ipv4_ping_cancel(&process->ping);
     fd_close_all(&process->descriptors);
 
     struct process *init = find_process(1);
@@ -509,6 +514,8 @@ static long spawn_program(unsigned slot, unsigned argc, const char *const argv[]
     /* Ensure instructions are visible at the EL0 alias after copying. */
     arch_sync_instructions();
     process->heap_used = 0;
+    process->socket_deadline = 0;
+    process->ping = (struct ipv4_ping_state){0};
     process->heap_mapped = 0;
     process->legacy_written = 0;
     process->blocked = false;
@@ -609,6 +616,44 @@ static long dispatch(const struct user_context *frame)
     uintptr_t a0 = frame->x[0], a1 = frame->x[1], a2 = frame->x[2], a3 = frame->x[3];
 
     switch (call) {
+    case SOLIN_SYS_NETDEV_STATS: {
+        struct solin_netdev_stats stats;
+        if (!user_range(a0, sizeof(stats), true))
+            return SOLIN_NET_INVALID;
+        netdev_stats(&stats);
+        memcpy((void *)a0, &stats, sizeof(stats));
+        return 0;
+    }
+    case SOLIN_SYS_ETHER_HELLO_SEND:
+        return ether_hello_send();
+    case SOLIN_SYS_ETHER_HELLO_RECEIVE:
+        if (a1 < SOLIN_ETHER_HELLO_SIZE || !user_range(a0, SOLIN_ETHER_HELLO_SIZE, true))
+            return SOLIN_NET_INVALID;
+        return ether_hello_receive((char *)a0, SOLIN_ETHER_HELLO_SIZE);
+    case SOLIN_SYS_IPV4_CONFIGURE:
+        if (a0 > UINT32_MAX || a1 > UINT32_MAX || a2 > UINT32_MAX)
+            return SOLIN_NET_INVALID;
+        return ipv4_configure(a0, a1, a2);
+    case SOLIN_SYS_IPV4_STATUS: {
+        struct solin_ipv4_config config;
+        if (!user_range(a0, sizeof(config), true))
+            return SOLIN_NET_INVALID;
+        ipv4_status(&config);
+        memcpy((void *)a0, &config, sizeof(config));
+        return 0;
+    }
+    case SOLIN_SYS_IPV4_PING: {
+        if (a0 > UINT32_MAX || a1 > SOLIN_PING_MAX_MS)
+            return SOLIN_NET_INVALID;
+        int result = ipv4_ping_step(a0, a1, &current->ping);
+        return result == SOLIN_NET_AGAIN ? SOLIN_FD_BLOCKED : result;
+    }
+    case SOLIN_SYS_SOCKET:
+    case SOLIN_SYS_BIND:
+    case SOLIN_SYS_SENDTO:
+    case SOLIN_SYS_RECVFROM:
+        return fd_socket_syscall(&current->descriptors, call, a0, a1, a2, a3,
+                                 &current->socket_deadline);
     case SOLIN_SYS_EXIT:
         finish(current, a0 & 255);
         return 0;
@@ -744,6 +789,13 @@ static bool blocked_ready(struct process *p)
 {
     bool console_input = p->group == foreground_group;
     switch (p->context.x[8]) {
+    case SOLIN_SYS_IPV4_PING:
+        return ipv4_ping_ready(&p->ping);
+    case SOLIN_SYS_RECVFROM:
+        return fd_socket_ready(&p->descriptors, p->context.x[0]);
+    case SOLIN_SYS_SENDTO:
+        /* ARP retries and their timeout are advanced on scheduler passes. */
+        return true;
     case SOLIN_SYS_WAIT: {
         bool has_child;
         return wait_child(p, p->context.x[0], &has_child) || !has_child;
@@ -807,11 +859,12 @@ void process_boot(void)
 
     foreground_group = 1;
     for (;;) {
+        netdev_poll();
         service_console();
         if (!process_step()) {
             bool rx = console_buffer_ready();
             console_rx_irq(rx);
-            if (!rx)
+            if (!rx || netdev_present())
                 timer_arm();
             console_wait();
             timer_stop();

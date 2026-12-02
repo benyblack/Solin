@@ -1,4 +1,4 @@
-"""Upgrade a milestone-12 disk using the new image. Pass the previous Docker image as argv[1]."""
+"""Upgrade a milestone-12 or milestone-15 disk using the new image. Pass the previous Docker image as argv[1]."""
 import argparse
 import subprocess
 
@@ -23,6 +23,8 @@ def upgrade(old_image):
             assert sh("cc /cc.c /cc2", timeout=120) == ""
             assert sh("/cc2 --user /user/ls.c -o /ls") == ""
             assert sh("/ls -l /upgrade-note") == sh("ls -l /upgrade-note")
+            assert sh("netstat") == "eth0 unavailable\n"
+            assert "No network interface" in sh("ifconfig")
             assert "Userland staged" in sh("build-userland", timeout=180)
             assert "ld /kbuild/solin.elf" in sh("build-kernel", timeout=180)
             report = sh("release-install /kbuild/solin.elf /ubuild/bin", timeout=60)
@@ -39,4 +41,4 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("old_image")
     upgrade(parser.parse_args().old_image)
-    print("Release 3 upgrade preserved edits, deletion, and data, then built and booted a matched release.")
+    print("Disk upgrade preserved edits, deletion, and data, then built and booted a matched release.")

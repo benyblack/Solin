@@ -2,6 +2,9 @@ kernel/start.S
 kernel/user_entry.S
 kernel/arch.S
 kernel/block.c
+kernel/netdev.c
+kernel/ipv4.c
+kernel/udp.c
 kernel/fd.c
 kernel/file_syscalls.c
 kernel/kernel.c

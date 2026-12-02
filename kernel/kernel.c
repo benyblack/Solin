@@ -1,4 +1,5 @@
 #include "arch.h"
+#include "netdev.h"
 #include "kernel_boot.h"
 #include "banner.h"
 #include "solin.h"
@@ -250,6 +251,7 @@ void kernel_main(uint64_t boot_magic, uint64_t boot_generation)
     boot_ticks = timer_ticks();
     console_init();
     user_init();
+    netdev_init();
     console_print(SOLIN_BANNER "\nType help for commands.\n");
     if (!store_load())
         console_print("Storage unavailable. File changes are disabled.\n");

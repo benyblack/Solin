@@ -22,5 +22,8 @@ long fd_pipe(struct fd_table *table, int out[2]);
 bool fd_ready(struct fd_table *table, int fd, bool writing, bool console_input);
 long fd_syscall(struct fd_table *table, unsigned long call, uintptr_t a0, uintptr_t a1,
                 uintptr_t a2, bool console_input);
+long fd_socket_syscall(struct fd_table *table, unsigned long call, uintptr_t a0, uintptr_t a1,
+                       uintptr_t a2, uintptr_t a3, uint64_t *send_deadline);
+bool fd_socket_ready(const struct fd_table *table, int fd);
 
 #endif

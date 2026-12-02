@@ -4,11 +4,12 @@
 #include "kernel_boot.h"
 #include "solin.h"
 #include "store.h"
+#include "udp.h"
 #include "user_abi.h"
 #include <string.h>
 
 enum { DESCRIPTION_COUNT = SOLIN_PROCESS_MAX * SOLIN_FD_MAX, PIPE_COUNT = 16, PIPE_BYTES = 4096 };
-enum fd_kind { REGULAR, CONSOLE_IN, CONSOLE_OUT, PIPE_IN, PIPE_OUT };
+enum fd_kind { REGULAR, CONSOLE_IN, CONSOLE_OUT, PIPE_IN, PIPE_OUT, UDP_SOCKET };
 
 struct pipe {
     bool reader, writer;
@@ -24,6 +25,7 @@ struct fd_description {
     union {
         struct { unsigned slot, offset, flags; } file;
         struct pipe *pipe;
+        struct udp_socket *socket;
     };
 };
 
@@ -95,6 +97,7 @@ long fd_close(struct fd_table *table, int fd)
     case REGULAR: store_stream_drop(description->file.slot); break;
     case PIPE_IN: description->pipe->reader = false; break;
     case PIPE_OUT: description->pipe->writer = false; break;
+    case UDP_SOCKET: udp_close(description->socket); break;
     default: break;
     }
     return 0;
@@ -210,6 +213,7 @@ long fd_read(struct fd_table *table, int fd, void *buffer, size_t count, bool co
 {
     struct fd_description *description = lookup(table, fd);
     if (!description || description->kind == CONSOLE_OUT || description->kind == PIPE_OUT ||
+        description->kind == UDP_SOCKET ||
         (description->kind == REGULAR && (description->file.flags & SOLIN_FD_WRONLY)))
         return SOLIN_FD_BAD_FD;
     if (!count)
@@ -235,6 +239,7 @@ long fd_write(struct fd_table *table, int fd, const void *buffer, size_t count)
 {
     struct fd_description *description = lookup(table, fd);
     if (!description || description->kind == CONSOLE_IN || description->kind == PIPE_IN ||
+        description->kind == UDP_SOCKET ||
         (description->kind == REGULAR && !(description->file.flags & (SOLIN_FD_WRONLY | SOLIN_FD_RDWR))))
         return SOLIN_FD_BAD_FD;
     if (!count)
@@ -315,4 +320,90 @@ long fd_syscall(struct fd_table *table, unsigned long call, uintptr_t a0, uintpt
     default:
         return SOLIN_FILE_INVALID;
     }
+}
+
+static long socket_open(struct fd_table *table, uintptr_t domain, uintptr_t type, uintptr_t protocol)
+{
+    if (domain != SOLIN_AF_INET || type != SOLIN_SOCK_DGRAM ||
+        (protocol && protocol != SOLIN_IPPROTO_UDP))
+        return SOLIN_NET_INVALID;
+    int fd = find_fd(table, 0);
+    struct fd_description *description = find_description(0);
+    if (fd < 0 || !description)
+        return SOLIN_FD_TABLE_FULL;
+    struct udp_socket *socket = udp_open();
+    if (!socket)
+        return SOLIN_NET_NO_BUFFERS;
+    *description = (struct fd_description){.kind = UDP_SOCKET, .refs = 1, .socket = socket};
+    table->entries[fd] = description;
+    return fd;
+}
+
+static long socket_send(struct udp_socket *socket, uintptr_t address, uintptr_t buffer,
+                        size_t count, uint64_t *deadline)
+{
+    struct solin_sockaddr_in peer;
+    long result;
+    if (count > SOLIN_UDP_MAX_PAYLOAD) {
+        result = SOLIN_NET_TOO_BIG;
+    } else if (!user_range(address, sizeof(peer), false) || !user_range(buffer, count, false)) {
+        result = SOLIN_NET_INVALID;
+    } else {
+        memcpy(&peer, (const void *)address, sizeof(peer));
+        result = udp_send(socket, (const void *)buffer, count, &peer);
+    }
+
+    if (result == SOLIN_NET_AGAIN) {
+        uint64_t now = timer_ticks();
+        if (!*deadline)
+            *deadline = now + timer_frequency();
+        if (now < *deadline)
+            return SOLIN_FD_BLOCKED;
+        result = SOLIN_NET_TIMED_OUT;
+    }
+    *deadline = 0;
+    return result;
+}
+
+long fd_socket_syscall(struct fd_table *table, unsigned long call, uintptr_t a0, uintptr_t a1,
+                       uintptr_t a2, uintptr_t a3, uint64_t *send_deadline)
+{
+    if (call == SOLIN_SYS_SOCKET)
+        return socket_open(table, a0, a1, a2);
+
+    struct fd_description *description = a0 < SOLIN_FD_MAX ? lookup(table, a0) : NULL;
+    if (!description || description->kind != UDP_SOCKET) {
+        if (call == SOLIN_SYS_SENDTO)
+            *send_deadline = 0;
+        return description ? SOLIN_NET_NOT_SOCKET : SOLIN_FD_BAD_FD;
+    }
+
+    struct solin_sockaddr_in peer;
+    switch (call) {
+    case SOLIN_SYS_BIND:
+        if (!user_range(a1, sizeof(peer), false))
+            return SOLIN_NET_INVALID;
+        memcpy(&peer, (const void *)a1, sizeof(peer));
+        return udp_bind(description->socket, &peer);
+    case SOLIN_SYS_SENDTO:
+        return socket_send(description->socket, a3, a1, a2, send_deadline);
+    case SOLIN_SYS_RECVFROM: {
+        /* Any datagram can fill at most this much of a larger user buffer. */
+        size_t count = a2 < SOLIN_UDP_MAX_PAYLOAD ? a2 : SOLIN_UDP_MAX_PAYLOAD;
+        if (!user_range(a1, count, true) || (a3 && !user_range(a3, sizeof(peer), true)))
+            return SOLIN_NET_INVALID;
+        long result = udp_read(description->socket, (void *)a1, count, &peer);
+        if (result >= 0 && a3)
+            memcpy((void *)a3, &peer, sizeof(peer));
+        return result;
+    }
+    default:
+        return SOLIN_NET_INVALID;
+    }
+}
+
+bool fd_socket_ready(const struct fd_table *table, int fd)
+{
+    struct fd_description *description = lookup(table, fd);
+    return !description || description->kind != UDP_SOCKET || udp_ready(description->socket);
 }

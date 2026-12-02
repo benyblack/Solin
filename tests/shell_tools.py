@@ -43,11 +43,19 @@ class Console:
 
 
 @contextmanager
-def boot(volume):
+def boot(volume, *, peer=None, link=None, capture=False):
     name = "solin-test-" + uuid.uuid4().hex
+    command = ["docker", "run", "--rm", "-i", "--name", name, "--network", "none", "-v", volume + ":/data"]
+    if peer:
+        assert peer in ("peer-a", "peer-b") and link
+        command.extend(["-v", link + ":/link"])
+    command.append(IMAGE)
+    if peer:
+        command.append(peer)
+        if capture:
+            command.extend(["-object", "filter-dump,id=trace,netdev=wire,file=/data/link.pcap"])
     vm = subprocess.Popen(
-        ["docker", "run", "--rm", "-i", "--name", name, "--network", "none",
-         "-v", volume + ":/data", IMAGE],
+        command,
         stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
     )
     console = Console(vm)

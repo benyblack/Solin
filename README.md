@@ -19,6 +19,27 @@ my first Solin file
 solin# poweroff
 ```
 
+## Connect two Solin VMs
+
+Run `make peer-a` in one host terminal and `make peer-b` in another. Each VM has its own persistent disk. Their VirtIO Ethernet cards share a private QEMU link over a Unix socket. Both containers run with Docker networking disabled. The ordinary `make run` boots without a network card.
+
+Once both prompts appear, try these commands in order.
+
+| Step | Peer A | Peer B |
+| --- | --- | --- |
+| 1. Send an Ethernet frame | `ether send` | `ether receive` prints `hello from Solin` |
+| 2. Configure IPv4 | `ifconfig 10.0.0.1 255.255.255.0` | `ifconfig 10.0.0.2 255.255.255.0` |
+| 3. Check connectivity | `ping 10.0.0.2` | `ping 10.0.0.1` |
+| 4. Compile the UDP tools inside each guest | `cc --user /user/udp-send.c -o /client` | `cc --user /user/udp-echo.c -o /server` |
+| 5. Start the echo server | | `/server 9000 > /echo.log &` |
+| 6. Send a datagram and check its reply | `/client 10.0.0.2 9000 'hello from Solin'` prints `UDP echo matched.` | |
+
+The same tools ship in `/bin` as `udp-send` and `udp-echo`. `build-userland` also rebuilds all six network commands in `/ubuild/bin`. These optional commands are shared across kernel and core-userland trials. For binary data use `udp-send 10.0.0.2 9000 -f FILE`. It waits for the echo and compares the sender, length, and contents. Use Ctrl-C to interrupt a foreground client waiting for a reply. To stop the background server, pass its printed PID to `kill`.
+
+`netstat` shows the MAC address and Ethernet counters. `ifconfig` shows the current IPv4 settings. It accepts an optional on-link gateway, and `ifconfig down` clears the settings. Addresses are configured again after reboot. Solin resolves neighbors with ARP. `ping ADDRESS [TIMEOUT_MS]` sends one ICMP echo request with a timeout of 1–5,000 ms.
+
+Guest programs can include `<api.h>` and use `socket`, `bind`, `sendto`, `recvfrom`, and `fd_close`. Solin supports IPv4 unicast UDP payloads of 0–1,472 bytes on this link. Address and port fields in `struct solin_sockaddr_in` use host byte order. A receive consumes one datagram, truncates it to the supplied buffer, and sleeps if the bound socket has no queued data. Each socket can queue four datagrams.
+
 ## Shell tools
 
 Type `help` at the `solin#` prompt for shell commands. For an external command such as `cat`, the shell searches `/bin` and passes the command name and arguments to the program. A path containing `/` runs directly. Use `run PATH [ARGS]` for lookup in the current directory and to display a nonzero exit status.
@@ -252,7 +273,7 @@ Updates write changed blocks before publishing a checksummed checkpoint. Two alt
 
 `make run` and `make install` use the Docker volume `solin-data`. Files survive reboot, shutdown, and image rebuilds. To use a separate disk, pass the same `SOLIN_VOLUME=solin-second` to both targets.
 
-The launcher converts earlier disk formats offline, including the previous 64-entry filesystem. It migrates into a temporary image and replaces the original after conversion and installation succeed. Upgrades refresh recognized stock tools and sources, preserve user replacements and deletions, and add the SDK and userland sources. On a milestone-12 disk with the original 128 MiB guest configuration, a sole, unmodified factory kernel gets the new kernel as a trial. If your disk already has a custom kernel or a previous kernel slot, boot your updated kernel with `build-kernel`, `kernel-install /kbuild/solin.elf`, and `reboot` before using `release-install`.
+The launcher converts earlier disk formats offline, including the previous 64-entry filesystem. It migrates into a temporary image and replaces the original after conversion and installation succeed. Upgrades refresh recognized stock tools and sources, preserve user replacements and deletions, and add the SDK and userland sources. On milestone-12 and milestone-15 disks with a sole, unmodified factory kernel, the launcher stages the new kernel for a trial boot. If your disk already has a custom kernel or a previous kernel slot, boot your updated kernel with `build-kernel`, `kernel-install /kbuild/solin.elf`, and `reboot` before using `release-install`.
 
 ## How it boots
 
@@ -280,6 +301,7 @@ python3 tests/kernel_build.py --regressions
 python3 tests/user_sdk.py
 python3 tests/userland_build.py
 python3 tests/system_release.py --regressions
+python3 tests/network.py
 ```
 
 The milestone test runs two CPU-bound background jobs, interrupts a foreground job, edits and compiles source inside Solin, compares two generations of its compiler byte for byte, and executes a saved program after a cold start. The stream tests copy a 100 KiB binary through a pipeline, verify it byte for byte after reboot, run scripts from disk and standard input, and boot a replacement shell.
@@ -288,4 +310,6 @@ The native toolchain tests compare two compiler generations, inspect the ELF obj
 
 The kernel build test edits the banner in Solin, compiles all units, boots a second VM with the resulting ELF, then stages a kernel that hangs before init. It verifies automatic rollback and reads a saved file afterward. With `--regressions`, it runs the earlier suites on fresh disks seeded with the guest-built kernel.
 
-The SDK and userland tests run the guest-built `ls`, check same-second edits and header dependencies, and exercise staged pipelines. The system release test cold-boots a guest-built kernel and shell, then tries a shell that exits before showing a prompt. It also interrupts the filesystem checkpoint that switches `/bin`, then checks the recovered commands and user files. To exercise a milestone-12 disk upgrade, pass a Docker image built from that release to `python3 tests/system_upgrade.py IMAGE`.
+The SDK and userland tests run the guest-built `ls`, check same-second edits and header dependencies, and exercise staged pipelines. The system release test cold-boots a guest-built kernel and shell, then tries a shell that exits before showing a prompt. It also interrupts the filesystem checkpoint that switches `/bin`, then checks the recovered commands and user files. To exercise a milestone-12 or milestone-15 disk upgrade, pass a Docker image built from that release to `python3 tests/system_upgrade.py IMAGE`.
+
+The networking test connects two disposable VMs, sends Ethernet frames in both directions, rebuilds and boots both kernels inside Solin, and compiles the UDP tools in the guests. It checks full-size binary, odd-length, and empty datagrams, then verifies the packets and checksums from a capture of the private link.

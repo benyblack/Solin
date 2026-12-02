@@ -9,13 +9,17 @@ PROGRAM_MOUNT = --mount "type=bind,source=$$(realpath "$$PROGRAM"),target=/input
 PROGRAM_INPUT = /input.elf
 endif
 
-.PHONY: build run install
+.PHONY: build run install peer-a peer-b
 
 build:
 	docker build --platform linux/arm64 -t solin-vm .
 
 run: build
 	docker run --rm -it --platform linux/arm64 --network none -v "$(SOLIN_VOLUME):/data" solin-vm
+
+peer-a peer-b: build
+	docker run --rm -it --platform linux/arm64 --network none \
+		-v "$(SOLIN_VOLUME)-$@:/data" -v "$(SOLIN_VOLUME)-link:/link" solin-vm $@
 
 install:
 ifdef PROGRAM

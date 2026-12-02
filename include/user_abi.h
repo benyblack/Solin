@@ -3,6 +3,8 @@
 
 #include "process_abi.h"
 #include "fd_abi.h"
+#include "net_abi.h"
+#include "ipv4_abi.h"
 
 #define SOLIN_SYS_WRITE 1
 #define SOLIN_SYS_EXIT  2
