@@ -2,6 +2,7 @@
 #define SOLIN_USER_ABI_H
 
 #include "process_abi.h"
+#include "fd_abi.h"
 
 #define SOLIN_SYS_WRITE 1
 #define SOLIN_SYS_EXIT  2
@@ -43,6 +44,11 @@ enum solin_file_error {
     SOLIN_FILE_IO = -8,
     SOLIN_FILE_FULL = -9,
     SOLIN_FILE_BAD_EXECUTABLE = -10,
+    SOLIN_FILE_EXISTS = -11,
+    SOLIN_FILE_NOT_EMPTY = -12,
+    SOLIN_FILE_BUSY = -13,
+    SOLIN_FILE_DIRECTORY_ALIAS = -14,
+    SOLIN_FILE_ROOT = -15,
 };
 #endif
 

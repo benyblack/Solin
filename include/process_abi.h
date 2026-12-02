@@ -14,4 +14,59 @@
 
 #define SOLIN_SYS_ALLOC 9
 
+#define SOLIN_SYS_SPAWN 16
+#define SOLIN_SYS_WAIT 17
+#define SOLIN_SYS_KILL 18
+#define SOLIN_SYS_FOREGROUND 19
+#define SOLIN_SYS_CHDIR 20
+#define SOLIN_SYS_GETCWD 21
+#define SOLIN_SYS_MKDIR 22
+#define SOLIN_SYS_REMOVE 23
+#define SOLIN_SYS_TOUCH 24
+#define SOLIN_SYS_UPTIME 25
+#define SOLIN_SYS_MEMORY 26
+#define SOLIN_SYS_POWEROFF 27
+#define SOLIN_SYS_REBOOT 28
+#define SOLIN_SYS_PROCESS_INFO 29
+
+#define SOLIN_SPAWN_FOREGROUND 1
+#define SOLIN_SPAWN_SAME_GROUP 2
+#define SOLIN_WAIT_NOHANG 1
+#define SOLIN_PROCESS_INTERRUPTED 130
+#define SOLIN_PROCESS_NAME_MAX 32
+#define SOLIN_PROCESS_MAX 10
+
+#ifndef __ASSEMBLER__
+struct solin_spawn_options {
+    int input_fd, output_fd, error_fd;
+    unsigned flags;
+    unsigned long group;
+};
+
+enum solin_process_error {
+    SOLIN_PROCESS_FULL = -20,
+    SOLIN_PROCESS_ARGUMENTS = -21,
+    SOLIN_PROCESS_GROUP = -22,
+    SOLIN_PROCESS_DESCRIPTORS = -23,
+    SOLIN_PROCESS_NOT_EXECUTABLE = -24,
+};
+
+enum solin_process_state {
+    SOLIN_PROCESS_RUNNING,
+    SOLIN_PROCESS_RUNNABLE,
+    SOLIN_PROCESS_WAITING,
+    SOLIN_PROCESS_EXITED,
+};
+
+struct solin_process_info {
+    unsigned long pid;
+    unsigned state;
+    char name[SOLIN_PROCESS_NAME_MAX];
+};
+
+struct solin_memory_info {
+    unsigned long total_kib, reserved_kib, free_kib;
+};
+#endif
+
 #endif

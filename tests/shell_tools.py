@@ -72,7 +72,12 @@ def main():
             assert "bin/" in initial.splitlines()
             assert cmd("uname") == "Solin aarch64\n"
             assert cmd("echo hello world") == "hello world\n"
-            assert cmd("ps").splitlines()[-1].split() == ["1", "running", "shell"]
+            processes = [line.split() for line in cmd("ps").splitlines()[1:]]
+            assert any(pid == "1" and name == "init" and state in ("waiting", "runnable")
+                       for pid, state, name in processes), processes
+            assert any(name == "sh" and state in ("waiting", "runnable")
+                       for _, state, name in processes), processes
+            assert any(row[1:] == ["running", "ps"] for row in processes), processes
             memory = re.fullmatch(r"RAM \(KiB\)  total (\d+)  reserved (\d+)  free (\d+)\n", cmd("free"))
             assert memory
             total, reserved, free = map(int, memory.groups())

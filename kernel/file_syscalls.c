@@ -7,7 +7,7 @@
 
 _Static_assert(NAME_SIZE == SOLIN_NAME_MAX, "directory entry name size");
 
-static long user_path(uintptr_t address, struct path *path)
+long user_path(uintptr_t address, bool directory_suffix, struct path *path)
 {
     char name[SOLIN_PATH_MAX];
     for (unsigned i = 0; i < sizeof(name); ++i) {
@@ -15,7 +15,7 @@ static long user_path(uintptr_t address, struct path *path)
             return SOLIN_FILE_INVALID;
         name[i] = *(const char *)(address + i);
         if (name[i] == 0) {
-            const char *reason = store_lookup(name, false, path);
+            const char *reason = process_lookup(name, directory_suffix, path);
             if (!reason)
                 return 0;
             if (strcmp(reason, "Directory not found.") == 0)
@@ -123,11 +123,18 @@ static long file_stat_call(unsigned slot, uintptr_t buffer, unsigned index)
 long file_syscall(unsigned long call, uintptr_t a0, uintptr_t a1, uintptr_t a2, uintptr_t a3)
 {
     struct path path;
-    long result = user_path(a0, &path);
+    long result = user_path(a0, call == SOLIN_SYS_MKDIR, &path);
     if (result < 0)
         return result;
     if (call == SOLIN_SYS_FILE_WRITE)
         return file_write_call(&path, a1, a2, a3);
+    if (call == SOLIN_SYS_MKDIR || (call == SOLIN_SYS_TOUCH && path.slot == NO_SLOT)) {
+        if (path.slot != NO_SLOT)
+            return SOLIN_FILE_EXISTS;
+        if (store_full())
+            return SOLIN_FILE_FULL;
+        return store_put(&path, "", call == SOLIN_SYS_MKDIR, wall_seconds()) ? 0 : SOLIN_FILE_IO;
+    }
     if (path.slot == NO_SLOT)
         return SOLIN_FILE_MISSING;
     switch (call) {
@@ -137,6 +144,22 @@ long file_syscall(unsigned long call, uintptr_t a0, uintptr_t a1, uintptr_t a2, 
         return dir_entry_call(path.slot, a1, a2, a3);
     case SOLIN_SYS_FILE_STAT:
         return file_stat_call(path.slot, a1, a2);
+    case SOLIN_SYS_TOUCH:
+        if (path.slot == ROOT_SLOT)
+            return SOLIN_FILE_ROOT;
+        return store_touch(path.slot, wall_seconds()) ? 0 : SOLIN_FILE_IO;
+    case SOLIN_SYS_REMOVE:
+        if (path.slot == ROOT_SLOT)
+            return SOLIN_FILE_ROOT;
+        if (store_directory(path.slot)) {
+            if (path.directory_alias)
+                return SOLIN_FILE_DIRECTORY_ALIAS;
+            if (store_has_children(path.slot))
+                return SOLIN_FILE_NOT_EMPTY;
+            if (process_uses_directory(path.slot))
+                return SOLIN_FILE_BUSY;
+        }
+        return store_remove(path.slot) ? 0 : SOLIN_FILE_IO;
     default:
         return SOLIN_FILE_INVALID;
     }

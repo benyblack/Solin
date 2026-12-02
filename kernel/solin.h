@@ -5,34 +5,31 @@
 #include <stddef.h>
 #include <stdint.h>
 
+struct solin_memory_info;
+
 uint64_t timer_ticks(void);
 uint64_t timer_frequency(void);
 uint64_t uptime_seconds(void);
 void console_uint(uint64_t value);
 uint32_t wall_seconds(void);
-void memory_report(void);
-void process_report(void);
-bool process_kill(uint64_t pid);
-bool process_step(void);
+void memory_info(struct solin_memory_info *info);
+bool process_uses_directory(unsigned slot);
 size_t process_memory_reserved(void);
 void reboot(void);
 void console_putc(char c);
 void console_print(const char *text);
-char console_getc(void);
 void console_wait(void);
-bool console_buffer_input(void);
+bool console_buffer_input(bool interruptible);
 bool console_buffer_ready(void);
 bool console_input_ready(void);
 size_t console_read_input(char *buffer, size_t capacity);
 void console_rx_irq(bool enabled);
 void poweroff(void);
 void user_init(void);
-uint64_t run_program(unsigned slot, bool background, unsigned argc,
-                     const char *const argv[], int *status);
+void process_boot(void);
 bool user_range(uintptr_t address, size_t bytes, bool writable);
 void timer_arm(void);
 void timer_stop(void);
 void acknowledge_irq(void);
-void shell_run(void);
 
 #endif

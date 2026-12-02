@@ -1,4 +1,6 @@
 #include "solin.h"
+#include "fd.h"
+#include "fd_abi.h"
 #include "file_syscalls.h"
 #include "program.h"
 #include "store.h"
@@ -20,11 +22,10 @@
 #define BLOCK_SIZE 0x200000ul
 #define RAM_BASE 0x40000000ul
 #define POOL_BASE 0x40800000ul
-#define PROCESS_COUNT 8
 #define LEGACY_STACK_BASE (SOLIN_USER_TEXT + 4 * SOLIN_PAGE_SIZE)
 #define LEGACY_STACK_SIZE (4 * SOLIN_PAGE_SIZE)
 
-_Static_assert(POOL_BASE + PROCESS_COUNT * BLOCK_SIZE <= RAM_BASE + SOLIN_RAM_MIB * 1024ul * 1024,
+_Static_assert(POOL_BASE + SOLIN_PROCESS_MAX * BLOCK_SIZE <= RAM_BASE + SOLIN_RAM_MIB * 1024ul * 1024,
                "RAM configuration is too small for the process pool");
 
 struct address_space {
@@ -41,21 +42,23 @@ _Static_assert(sizeof(struct user_context) == 288 && offsetof(struct user_contex
 
 struct process {
     struct user_context context;
+    struct fd_table descriptors;
     uintptr_t backing;
     struct address_space *tables;
-    uint64_t pid;
-    size_t heap_used, heap_mapped;
-    bool waiting_input;
+    uint64_t pid, parent, group, group_owner;
+    size_t heap_used, heap_mapped, legacy_written;
+    unsigned cwd;
+    bool blocked, exited, terminal_raw;
     int status;
     char name[NAME_SIZE];
 };
 
-static _Alignas(SOLIN_PAGE_SIZE) struct address_space shell_tables;
-static _Alignas(SOLIN_PAGE_SIZE) struct address_space process_tables[PROCESS_COUNT];
-static struct process processes[PROCESS_COUNT];
-static struct process *current, *foreground;
+static _Alignas(SOLIN_PAGE_SIZE) struct address_space kernel_tables;
+static _Alignas(SOLIN_PAGE_SIZE) struct address_space process_tables[SOLIN_PROCESS_MAX];
+static struct process processes[SOLIN_PROCESS_MAX];
+static struct process *current;
 static unsigned scheduler_next;
-static uint64_t next_pid = 2;
+static uint64_t next_pid = 1, foreground_group, foreground_owner;
 
 static uint8_t image[PROGRAM_MAX];
 
@@ -76,20 +79,20 @@ static void switch_tables(const struct address_space *tables)
 void user_init(void)
 {
     const uint64_t normal_ram = NORMAL | INNER_SHAREABLE | ACCESSED;
-    shell_tables.root[0] = BLOCK | ACCESSED | PRIV_XN | USER_XN;
-    shell_tables.root[1] = (uintptr_t)shell_tables.ram | TABLE_OR_PAGE;
-    shell_tables.ram[0] = RAM_BASE | BLOCK | normal_ram | USER_XN;
+    kernel_tables.root[0] = BLOCK | ACCESSED | PRIV_XN | USER_XN;
+    kernel_tables.root[1] = (uintptr_t)kernel_tables.ram | TABLE_OR_PAGE;
+    kernel_tables.ram[0] = RAM_BASE | BLOCK | normal_ram | USER_XN;
 
     /* RAM at ram[1] is the process window. Kernel data and backing memory
        live above it and remain privileged in every address space. */
-    uintptr_t limit = POOL_BASE + PROCESS_COUNT * BLOCK_SIZE;
+    uintptr_t limit = POOL_BASE + SOLIN_PROCESS_MAX * BLOCK_SIZE;
     for (uintptr_t address = RAM_BASE + 2 * BLOCK_SIZE; address < limit; address += BLOCK_SIZE)
-        shell_tables.ram[(address - RAM_BASE) / BLOCK_SIZE] =
+        kernel_tables.ram[(address - RAM_BASE) / BLOCK_SIZE] =
             address | BLOCK | normal_ram | PRIV_XN | USER_XN;
 
-    for (unsigned i = 0; i < PROCESS_COUNT; ++i) {
+    for (unsigned i = 0; i < SOLIN_PROCESS_MAX; ++i) {
         struct address_space *tables = &process_tables[i];
-        memcpy(tables, &shell_tables, sizeof(*tables));
+        memcpy(tables, &kernel_tables, sizeof(*tables));
         tables->root[1] = (uintptr_t)tables->ram | TABLE_OR_PAGE;
         tables->ram[1] = (uintptr_t)tables->app | TABLE_OR_PAGE;
         processes[i].tables = tables;
@@ -107,14 +110,14 @@ void user_init(void)
     __asm__ volatile ("msr vbar_el1, %1; msr mair_el1, %2; msr tcr_el1, %3; mrs %0, sctlr_el1"
                       : "=r"(control) : "r"(exception_vectors), "r"(0x4400ul), "r"(tcr)
                       : "memory");
-    switch_tables(&shell_tables);
+    switch_tables(&kernel_tables);
     control |= 1; /* Enable translation at EL1 and EL0. */
     __asm__ volatile ("msr sctlr_el1, %0; isb" :: "r"(control) : "memory");
 }
 
 size_t process_memory_reserved(void)
 {
-    return PROCESS_COUNT * BLOCK_SIZE;
+    return SOLIN_PROCESS_MAX * BLOCK_SIZE;
 }
 
 static void *backing_address(const struct process *process, uintptr_t address)
@@ -181,73 +184,255 @@ static uintptr_t user_allocate(size_t bytes)
     return address;
 }
 
-static void finish(struct process *process, int status)
+static struct process *find_process(uint64_t pid)
 {
-    process->status = status;
-    process->pid = 0;
+    if (pid) {
+        for (unsigned i = 0; i < SOLIN_PROCESS_MAX; ++i) {
+            if (processes[i].pid == pid)
+                return &processes[i];
+        }
+    }
+    return NULL;
 }
 
-bool process_kill(uint64_t pid)
+static bool group_active(uint64_t group)
 {
-    if (pid <= 1)
-        return false;
-    for (unsigned i = 0; i < PROCESS_COUNT; ++i) {
-        if (processes[i].pid == pid) {
-            finish(&processes[i], -1);
+    for (unsigned i = 0; i < SOLIN_PROCESS_MAX; ++i) {
+        const struct process *p = &processes[i];
+        if (p->pid && p->group == group && !p->exited)
             return true;
-        }
     }
     return false;
 }
 
-void process_report(void)
+static bool child_group(const struct process *parent, uint64_t group)
 {
+    for (unsigned i = 0; i < SOLIN_PROCESS_MAX; ++i) {
+        const struct process *p = &processes[i];
+        if (p->pid && p->parent == parent->pid && p->group == group)
+            return true;
+    }
+    return false;
+}
+
+static bool process_terminal_foreground(void)
+{
+    return current->group == foreground_group;
+}
+
+static bool can_select_foreground(void)
+{
+    return process_terminal_foreground() || current->pid == foreground_owner;
+}
+
+static long select_foreground(uint64_t group)
+{
+    if (!can_select_foreground())
+        return -1;
+    if (group == 0) {
+        current->terminal_raw = true;
+        foreground_group = current->group;
+        foreground_owner = current->group_owner;
+    } else {
+        if (group == current->group || !child_group(current, group) || !group_active(group))
+            return -1;
+        foreground_group = group;
+        foreground_owner = current->pid;
+    }
+    return 0;
+}
+
+static void finish(struct process *process, int status)
+{
+    process->status = status;
+    process->exited = true;
+    process->blocked = false;
+    fd_close_all(&process->descriptors);
+
+    struct process *init = find_process(1);
+    bool init_alive = init && !init->exited;
+    for (unsigned i = 0; i < SOLIN_PROCESS_MAX; ++i) {
+        struct process *child = &processes[i];
+        if (child->pid && child->parent == process->pid) {
+            child->parent = init_alive ? 1 : 0;
+            if (!init_alive && child->exited)
+                child->pid = 0;
+        }
+    }
+
+    if (process->group == foreground_group && !group_active(foreground_group)) {
+        const struct process *owner = find_process(foreground_owner);
+        if (!owner || owner->exited)
+            owner = init_alive ? init : NULL;
+        foreground_group = owner ? owner->group : 0;
+        foreground_owner = owner ? owner->group_owner : 0;
+    }
+    if (!process->parent || !find_process(process->parent))
+        process->pid = 0;
+}
+
+static void service_console(void)
+{
+    bool interruptible = foreground_group > 1;
+    for (unsigned i = 0; interruptible && i < SOLIN_PROCESS_MAX; ++i) {
+        const struct process *p = &processes[i];
+        if (p->pid && p->group == foreground_group && !p->exited && p->terminal_raw)
+            interruptible = false;
+    }
+    if (!console_buffer_input(interruptible))
+        return;
+
+    uint64_t group = foreground_group;
+    console_print("^C\n");
+    for (unsigned i = 0; i < SOLIN_PROCESS_MAX; ++i) {
+        struct process *p = &processes[i];
+        if (p->pid && p->group == group && !p->exited)
+            finish(p, SOLIN_PROCESS_INTERRUPTED);
+    }
+}
+
+static long process_kill(uint64_t pid)
+{
+    struct process *p = find_process(pid);
+    if (pid <= 1 || !p || p->exited)
+        return -1;
+    finish(p, SOLIN_PROCESS_INTERRUPTED);
+    return 0;
+}
+
+enum { PROCESS_WAIT_BLOCKED = -1001 };
+
+static struct process *wait_child(const struct process *parent, uint64_t pid, bool *has_child)
+{
+    *has_child = false;
+    for (unsigned i = 0; i < SOLIN_PROCESS_MAX; ++i) {
+        struct process *p = &processes[i];
+        if (p->pid && p->parent == parent->pid && (!pid || p->pid == pid)) {
+            *has_child = true;
+            if (p->exited)
+                return p;
+        }
+    }
+    return NULL;
+}
+
+static long process_wait(uint64_t pid, uintptr_t address, unsigned long flags)
+{
+    if ((flags & ~SOLIN_WAIT_NOHANG) || (address && !user_range(address, sizeof(int), true)))
+        return -1;
+    bool has_child;
+    struct process *p = wait_child(current, pid, &has_child);
+    if (!has_child)
+        return -1;
+    if (!p)
+        return flags & SOLIN_WAIT_NOHANG ? 0 : PROCESS_WAIT_BLOCKED;
+    if (address)
+        memcpy((void *)address, &p->status, sizeof(p->status));
+    uint64_t reaped = p->pid;
+    p->pid = 0;
+    return reaped;
+}
+
+static unsigned process_state(const struct process *p)
+{
+    if (p->exited)
+        return SOLIN_PROCESS_EXITED;
+    if (p == current)
+        return SOLIN_PROCESS_RUNNING;
+    return p->blocked ? SOLIN_PROCESS_WAITING : SOLIN_PROCESS_RUNNABLE;
+}
+
+static long process_info(unsigned long index, uintptr_t address)
+{
+    if (!user_range(address, sizeof(struct solin_process_info), true))
+        return -1;
+    for (unsigned i = 0; i < SOLIN_PROCESS_MAX; ++i) {
+        const struct process *p = &processes[i];
+        if (!p->pid)
+            continue;
+        if (index) {
+            --index;
+            continue;
+        }
+        struct solin_process_info info = {.pid = p->pid, .state = process_state(p)};
+        memcpy(info.name, p->name, sizeof(info.name));
+        memcpy((void *)address, &info, sizeof(info));
+        return 1;
+    }
+    return 0;
+}
+
+static void process_report(void)
+{
+    static const char *const states[] = {"running", "runnable", "waiting", "exited"};
     console_print("PID  STATE       COMMAND\n");
-    console_print(foreground ? "1    waiting     shell\n" : "1    running     shell\n");
-    for (unsigned i = 0; i < PROCESS_COUNT; ++i) {
+    for (unsigned i = 0; i < SOLIN_PROCESS_MAX; ++i) {
         const struct process *p = &processes[i];
         if (!p->pid)
             continue;
         console_uint(p->pid);
-        if (p == current)
-            console_print("    running     ");
-        else if (p->waiting_input)
-            console_print("    waiting     ");
-        else
-            console_print("    runnable    ");
+        console_print("    ");
+        console_print(states[process_state(p)]);
+        console_print("    ");
         console_print(p->name);
         console_putc('\n');
     }
 }
 
-bool process_step(void)
+const char *process_lookup(const char *name, bool directory_suffix, struct path *path)
 {
-    for (unsigned i = 0; i < PROCESS_COUNT; ++i) {
-        unsigned index = (scheduler_next + i) % PROCESS_COUNT;
-        struct process *process = &processes[index];
-        if (!process->pid || (process->waiting_input && !console_input_ready()))
-            continue;
+    return store_lookup_at(current ? current->cwd : ROOT_SLOT, name, directory_suffix, path);
+}
 
-        scheduler_next = (index + 1) % PROCESS_COUNT;
-        current = process;
-        switch_tables(process->tables);
-        if (process->waiting_input) {
-            process->context.x[0] =
-                console_read_input((char *)process->context.x[0], process->context.x[1]);
-            process->waiting_input = false;
-        }
-        /* A foreground run can service RX immediately when input can move.
-           Leave IRQs from a backed-up UART masked while a reader catches up. */
-        console_rx_irq(foreground && console_buffer_ready());
-        timer_arm();
-        user_resume(&process->context);
-        timer_stop();
-        console_rx_irq(true);
-        switch_tables(&shell_tables);
-        current = NULL;
-        return true;
+bool process_uses_directory(unsigned slot)
+{
+    for (unsigned i = 0; i < SOLIN_PROCESS_MAX; ++i) {
+        const struct process *p = &processes[i];
+        if (p->pid && !p->exited && p->cwd == slot)
+            return true;
     }
     return false;
+}
+
+static long process_chdir(uintptr_t address)
+{
+    struct path path;
+    long result = user_path(address, false, &path);
+    if (result < 0)
+        return result;
+    if (path.slot == NO_SLOT)
+        return SOLIN_FILE_MISSING;
+    if (!store_directory(path.slot))
+        return SOLIN_FILE_NOT_DIRECTORY;
+    current->cwd = path.slot;
+    return 0;
+}
+
+static long process_getcwd(uintptr_t address, size_t capacity)
+{
+    const struct file *files = store_files();
+    size_t length = 0;
+    for (unsigned slot = current->cwd; slot != ROOT_SLOT; slot = store_parent(slot))
+        length += 1 + strlen(files[slot].name);
+    if (!length)
+        length = 1;
+    if (capacity <= length)
+        return SOLIN_FILE_BUFFER_SMALL;
+    if (!user_range(address, length + 1, true))
+        return SOLIN_FILE_INVALID;
+
+    char *buffer = (void *)address;
+    size_t cursor = length;
+    buffer[cursor] = 0;
+    for (unsigned slot = current->cwd; slot != ROOT_SLOT; slot = store_parent(slot)) {
+        size_t bytes = strlen(files[slot].name);
+        cursor -= bytes;
+        memcpy(buffer + cursor, files[slot].name, bytes);
+        buffer[--cursor] = '/';
+    }
+    if (current->cwd == ROOT_SLOT)
+        buffer[0] = '/';
+    return length;
 }
 
 static bool load_arguments(struct process *process, unsigned argc, const char *const argv[])
@@ -291,36 +476,32 @@ static void load_segment(struct process *process, uintptr_t start,
     }
 }
 
-uint64_t run_program(unsigned slot, bool background, unsigned argc,
-                     const char *const argv[], int *status)
+static long spawn_program(unsigned slot, unsigned argc, const char *const argv[],
+                          const struct solin_spawn_options *options)
 {
+    if (slot == NO_SLOT)
+        return SOLIN_FILE_MISSING;
+    if (store_directory(slot))
+        return SOLIN_FILE_IS_DIRECTORY;
     unsigned size = store_program_size(slot);
-    if (!size) {
-        console_print("This file is not executable.\n");
-        return 0;
-    }
+    if (!size)
+        return SOLIN_PROCESS_NOT_EXECUTABLE;
 
     struct process *process = NULL;
-    for (unsigned i = 0; i < PROCESS_COUNT; ++i) {
+    for (unsigned i = 0; i < SOLIN_PROCESS_MAX; ++i) {
         if (!processes[i].pid) {
             process = &processes[i];
             break;
         }
     }
-    if (!process) {
-        console_print("Process table is full.\n");
-        return 0;
-    }
+    if (!process)
+        return SOLIN_PROCESS_FULL;
 
-    if (!store_read_program(slot, image)) {
-        console_print("Cannot read program or checksum mismatch.\n");
-        return 0;
-    }
+    if (!store_read_program(slot, image))
+        return SOLIN_FILE_IO;
     struct program program;
-    if (!program_parse(image, size, &program)) {
-        console_print("Unsupported Solin executable.\n");
-        return 0;
-    }
+    if (!program_parse(image, size, &program))
+        return SOLIN_FILE_BAD_EXECUTABLE;
 
     memset(process->tables->app, 0, sizeof(process->tables->app));
     process->context = (struct user_context){.pc = program.entry, .pstate = 0x340};
@@ -329,41 +510,175 @@ uint64_t run_program(unsigned slot, bool background, unsigned argc,
     map_pages(process, SOLIN_USER_STACK, SOLIN_STACK_SIZE, false);
     if (program.legacy_stack)
         map_pages(process, LEGACY_STACK_BASE, LEGACY_STACK_SIZE, false);
-    if (!load_arguments(process, argc, argv)) {
-        console_print("Program arguments are too large.\n");
-        return 0;
+    if (!load_arguments(process, argc, argv))
+        return SOLIN_PROCESS_ARGUMENTS;
+
+    if (current) {
+        const int stdio[] = {options->input_fd, options->output_fd, options->error_fd};
+        if (!fd_inherit(&process->descriptors, &current->descriptors, stdio))
+            return SOLIN_PROCESS_DESCRIPTORS;
+    } else {
+        fd_init_stdio(&process->descriptors, true);
     }
 
     /* Ensure instructions are visible at the EL0 alias after copying. */
     __asm__ volatile ("dsb ish; ic iallu; dsb ish; isb" ::: "memory");
     process->heap_used = 0;
     process->heap_mapped = 0;
-    process->waiting_input = false;
+    process->legacy_written = 0;
+    process->blocked = false;
+    process->exited = false;
+    process->terminal_raw = false;
+    process->cwd = current ? current->cwd : ROOT_SLOT;
+    process->parent = current ? current->pid : 0;
+    process->pid = next_pid++;
+    process->group = options->group ? options->group : process->pid;
+    process->group_owner = process->parent;
+    if (options->flags & SOLIN_SPAWN_SAME_GROUP)
+        process->group_owner = current->group_owner;
     memcpy(process->name, store_files()[slot].name, sizeof(process->name));
-    uint64_t pid = next_pid++;
-    process->pid = pid;
+    return process->pid;
+}
 
-    if (background) {
-        console_putc('[');
-        console_uint(pid);
-        console_print("] ");
-        console_print(process->name);
-        console_putc('\n');
-    } else {
-        foreground = process;
-        while (process->pid) {
-            if (console_buffer_input()) {
-                console_print("^C\n");
-                finish(process, -1);
-            } else if (!process_step()) {
-                console_wait();
-            }
-        }
-        foreground = NULL;
-        if (status)
-            *status = process->status;
+static long process_spawn(uintptr_t name, unsigned long argc, uintptr_t addresses,
+                          uintptr_t settings)
+{
+    struct path path;
+    long result = user_path(name, false, &path);
+    if (result < 0)
+        return result;
+    if (argc > SOLIN_ARG_MAX || (argc && !user_range(addresses, argc * sizeof(uintptr_t), false)))
+        return SOLIN_PROCESS_ARGUMENTS;
+
+    struct solin_spawn_options options = {.input_fd = 0, .output_fd = 1, .error_fd = 2};
+    if (settings) {
+        if (!user_range(settings, sizeof(options), false))
+            return SOLIN_PROCESS_ARGUMENTS;
+        memcpy(&options, (const void *)settings, sizeof(options));
     }
-    return pid;
+    if (options.flags & ~(SOLIN_SPAWN_FOREGROUND | SOLIN_SPAWN_SAME_GROUP))
+        return SOLIN_PROCESS_GROUP;
+    if (options.flags & SOLIN_SPAWN_SAME_GROUP) {
+        if (options.group || (options.flags & SOLIN_SPAWN_FOREGROUND))
+            return SOLIN_PROCESS_GROUP;
+        options.group = current->group;
+    } else if (options.group && (options.group == current->group ||
+                                !child_group(current, options.group))) {
+        return SOLIN_PROCESS_GROUP;
+    }
+    if ((options.flags & SOLIN_SPAWN_FOREGROUND) && !can_select_foreground())
+        return SOLIN_PROCESS_GROUP;
+
+    uintptr_t sources[SOLIN_ARG_MAX];
+    const char *argv[SOLIN_ARG_MAX];
+    char arguments[SOLIN_PAGE_SIZE];
+    if (argc)
+        memcpy(sources, (const void *)addresses, argc * sizeof(sources[0]));
+    size_t cursor = 0;
+    for (unsigned i = 0; i < argc; ++i) {
+        uintptr_t source = sources[i];
+        argv[i] = arguments + cursor;
+        for (;;) {
+            if (cursor == sizeof(arguments) || !user_range(source, 1, false))
+                return SOLIN_PROCESS_ARGUMENTS;
+            char byte = *(const char *)source++;
+            arguments[cursor++] = byte;
+            if (!byte)
+                break;
+        }
+    }
+
+    result = spawn_program(path.slot, argc, argv, &options);
+    if (result > 0 && (options.flags & SOLIN_SPAWN_FOREGROUND))
+        select_foreground(options.group ? options.group : (uint64_t)result);
+    return result;
+}
+
+static long legacy_write(uintptr_t address, size_t count)
+{
+    if (!user_range(address, count, false))
+        return SOLIN_FILE_INVALID;
+    long result;
+    do {
+        size_t written = current->legacy_written;
+        result = fd_write(&current->descriptors, 1, (const void *)(address + written), count - written);
+        if (result > 0)
+            current->legacy_written += result;
+    } while (result > 0 && current->legacy_written < count);
+    if (result == SOLIN_FD_BLOCKED)
+        return result;
+    if (current->legacy_written)
+        result = current->legacy_written;
+    current->legacy_written = 0;
+    return result;
+}
+
+static long dispatch(const struct user_context *frame)
+{
+    unsigned long call = frame->x[8];
+    uintptr_t a0 = frame->x[0], a1 = frame->x[1], a2 = frame->x[2], a3 = frame->x[3];
+
+    switch (call) {
+    case SOLIN_SYS_EXIT:
+        finish(current, a0 & 255);
+        return 0;
+    case SOLIN_SYS_PS:
+        process_report();
+        return 0;
+    case SOLIN_SYS_WRITE:
+        return legacy_write(a0, a1);
+    case SOLIN_SYS_CONSOLE_READ:
+        return fd_syscall(&current->descriptors, SOLIN_SYS_FD_READ, 0, a0, a1,
+                          process_terminal_foreground());
+    case SOLIN_SYS_FD_OPEN:
+    case SOLIN_SYS_FD_READ:
+    case SOLIN_SYS_FD_WRITE:
+    case SOLIN_SYS_FD_CLOSE:
+    case SOLIN_SYS_FD_PIPE:
+    case SOLIN_SYS_FD_ISATTY:
+        return fd_syscall(&current->descriptors, call, a0, a1, a2, process_terminal_foreground());
+    case SOLIN_SYS_ALLOC:
+        return user_allocate(a0);
+    case SOLIN_SYS_FILE_READ:
+    case SOLIN_SYS_FILE_WRITE:
+    case SOLIN_SYS_DIR_ENTRY:
+    case SOLIN_SYS_FILE_STAT:
+    case SOLIN_SYS_MKDIR:
+    case SOLIN_SYS_REMOVE:
+    case SOLIN_SYS_TOUCH:
+        return file_syscall(call, a0, a1, a2, a3);
+    case SOLIN_SYS_SPAWN:
+        return process_spawn(a0, a1, a2, a3);
+    case SOLIN_SYS_WAIT:
+        return process_wait(a0, a1, a2);
+    case SOLIN_SYS_KILL:
+        return process_kill(a0);
+    case SOLIN_SYS_FOREGROUND:
+        return select_foreground(a0);
+    case SOLIN_SYS_CHDIR:
+        return process_chdir(a0);
+    case SOLIN_SYS_GETCWD:
+        return process_getcwd(a0, a1);
+    case SOLIN_SYS_UPTIME:
+        return uptime_seconds();
+    case SOLIN_SYS_MEMORY: {
+        struct solin_memory_info info;
+        if (!user_range(a0, sizeof(info), true))
+            return -1;
+        memory_info(&info);
+        memcpy((void *)a0, &info, sizeof(info));
+        return 0;
+    }
+    case SOLIN_SYS_POWEROFF:
+        poweroff();
+        return -1;
+    case SOLIN_SYS_REBOOT:
+        reboot();
+        return -1;
+    case SOLIN_SYS_PROCESS_INFO:
+        return process_info(a0, a1);
+    }
+    return -1;
 }
 
 /* Return true to resume the same frame directly. Returning false yields
@@ -384,46 +699,92 @@ bool user_trap(struct user_context *frame, bool irq)
         return false;
     }
 
-    uintptr_t arg = frame->x[0];
-    size_t length = frame->x[1];
-    long result = -1;
-    switch (frame->x[8]) {
-    case SOLIN_SYS_EXIT:
-        finish(current, arg & 255);
+    long result = dispatch(frame);
+    if (!current->pid || current->exited)
         return false;
-    case SOLIN_SYS_PS:
-        process_report();
-        result = 0;
-        break;
-    case SOLIN_SYS_WRITE:
-        if (user_range(arg, length, false)) {
-            for (size_t i = 0; i < length; ++i)
-                console_putc(((const char *)arg)[i]);
-            result = length;
-        }
-        break;
-    case SOLIN_SYS_CONSOLE_READ:
-        if (!length) {
-            result = 0;
-        } else if (current == foreground && user_range(arg, length, true)) {
-            if (!console_input_ready()) {
-                current->waiting_input = true;
-                current->context = *frame;
-                return false;
-            }
-            result = console_read_input((char *)arg, length);
-        }
-        break;
-    case SOLIN_SYS_ALLOC:
-        result = user_allocate(arg);
-        break;
-    case SOLIN_SYS_FILE_READ:
-    case SOLIN_SYS_FILE_WRITE:
-    case SOLIN_SYS_DIR_ENTRY:
-    case SOLIN_SYS_FILE_STAT:
-        result = file_syscall(frame->x[8], arg, length, frame->x[2], frame->x[3]);
-        break;
+    if (result == SOLIN_FD_BLOCKED || result == PROCESS_WAIT_BLOCKED) {
+        current->blocked = true;
+        current->context = *frame;
+        return false;
     }
     frame->x[0] = result;
     return true;
+}
+
+static bool blocked_ready(struct process *p)
+{
+    bool console_input = p->group == foreground_group;
+    switch (p->context.x[8]) {
+    case SOLIN_SYS_WAIT: {
+        bool has_child;
+        return wait_child(p, p->context.x[0], &has_child) || !has_child;
+    }
+    case SOLIN_SYS_WRITE:
+        return fd_ready(&p->descriptors, 1, true, console_input);
+    case SOLIN_SYS_CONSOLE_READ:
+        return fd_ready(&p->descriptors, 0, false, console_input);
+    case SOLIN_SYS_FD_READ:
+    case SOLIN_SYS_FD_WRITE:
+        return fd_ready(&p->descriptors, p->context.x[0],
+                        p->context.x[8] == SOLIN_SYS_FD_WRITE, console_input);
+    }
+    return false;
+}
+
+static bool process_step(void)
+{
+    for (unsigned i = 0; i < SOLIN_PROCESS_MAX; ++i) {
+        unsigned index = (scheduler_next + i) % SOLIN_PROCESS_MAX;
+        struct process *process = &processes[index];
+        if (!process->pid || process->exited || (process->blocked && !blocked_ready(process)))
+            continue;
+        current = process;
+        switch_tables(process->tables);
+        if (process->blocked) {
+            long result = dispatch(&process->context);
+            if (result == SOLIN_FD_BLOCKED || result == PROCESS_WAIT_BLOCKED) {
+                switch_tables(&kernel_tables);
+                current = NULL;
+                continue;
+            }
+            process->context.x[0] = result;
+            process->blocked = false;
+        }
+        scheduler_next = (index + 1) % SOLIN_PROCESS_MAX;
+        console_rx_irq(console_buffer_ready());
+        timer_arm();
+        user_resume(&process->context);
+        timer_stop();
+        switch_tables(&kernel_tables);
+        current = NULL;
+        return true;
+    }
+    return false;
+}
+
+void process_boot(void)
+{
+    static const char *const argv[] = {"/bin/init"};
+    struct solin_spawn_options options = {0};
+    struct path path;
+    const char *error = store_lookup(argv[0], false, &path);
+    if (error || spawn_program(path.slot, 1, argv, &options) != 1) {
+        console_print("Cannot start /bin/init.\n");
+        console_rx_irq(false);
+        for (;;)
+            console_wait();
+    }
+
+    foreground_group = 1;
+    for (;;) {
+        service_console();
+        if (!process_step()) {
+            bool rx = console_buffer_ready();
+            console_rx_irq(rx);
+            if (!rx)
+                timer_arm();
+            console_wait();
+            timer_stop();
+        }
+    }
 }

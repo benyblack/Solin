@@ -33,7 +33,7 @@ int main(int argc, char **argv)
         print("Expected a single path.\n");
         return 1;
     }
-    const char *path = argc > path_arg ? argv[path_arg] : "/";
+    const char *path = argc > path_arg ? argv[path_arg] : ".";
     struct solin_file_info info;
     long result = file_stat(path, &info, SOLIN_FILE_SELF);
     if (result > 0) {

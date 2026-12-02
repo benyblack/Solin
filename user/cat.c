@@ -1,46 +1,48 @@
-#include "api.h"
+#include "stream.h"
+
+static bool copy(int source, bool display)
+{
+    char buffer[4096];
+    char last = '\n';
+    for (;;) {
+        long bytes = fd_read(source, buffer, sizeof(buffer));
+        if (bytes < 0) {
+            print_file_error(bytes);
+            return false;
+        }
+        if (!bytes)
+            break;
+        if (!write_all(1, buffer, bytes))
+            return false;
+        last = buffer[bytes - 1];
+    }
+    /* Keep a terminal prompt on its own line when displaying a named file. */
+    return !display || last == '\n' || write_all(1, "\n", 1);
+}
 
 int main(int argc, char **argv)
 {
-    if (argc != 2) {
-        print(argc < 2 ? "A path is required.\n" : "Expected a single path.\n");
-        return 1;
-    }
+    if (argc == 1)
+        return copy(0, false) ? 0 : 1;
 
-    struct solin_file_info info;
-    long result = file_stat(argv[1], &info, SOLIN_FILE_SELF);
-    if (result < 0) {
-        print_file_error(result);
-        return 1;
+    bool terminal = fd_isatty(1) > 0;
+    int status = 0;
+    for (int i = 1; i < argc; ++i) {
+        const char *path = argv[i];
+        if (path[0] == '-' && !path[1]) {
+            if (!copy(0, false))
+                status = 1;
+            continue;
+        }
+        long file = fd_open(path, SOLIN_FD_RDONLY);
+        if (file < 0) {
+            print_file_error(file);
+            status = 1;
+            continue;
+        }
+        if (!copy(file, terminal))
+            status = 1;
+        fd_close(file);
     }
-    if (info.kind == SOLIN_FILE_DIRECTORY) {
-        print_file_error(SOLIN_FILE_IS_DIRECTORY);
-        return 1;
-    }
-    if (info.kind == SOLIN_FILE_EXECUTABLE) {
-        print("Executable file.\n");
-        return 1;
-    }
-    if (!info.size)
-        return 0;
-    char *data = user_alloc(info.size);
-    if (!data) {
-        print("Out of memory.\n");
-        return 1;
-    }
-    long bytes = file_read(argv[1], data, info.size);
-    if (bytes < 0) {
-        print_file_error(bytes);
-        return 1;
-    }
-    for (long offset = 0; offset < bytes;) {
-        long remaining = bytes - offset;
-        long chunk = remaining < 1024 ? remaining : 1024;
-        if (console_write(data + offset, chunk) != chunk)
-            return 1;
-        offset += chunk;
-    }
-    if (bytes && data[bytes - 1] != '\n')
-        print("\n");
-    return 0;
+    return status;
 }

@@ -53,33 +53,55 @@ int main(int argc, char **argv)
 {
     if (argc >= 2 && strcmp(argv[1], "create") == 0 && (argc == 3 || argc == 4))
         return create_disk(argv[2], argc == 4 ? argv[3] : NULL);
-    if (argc != 4 && argc != 5)
-        return error("Usage: disktool install|seed|source|mkdir DISK PATH [INPUT]");
-    bool directory = strcmp(argv[1], "mkdir") == 0;
-    bool regular = strcmp(argv[1], "source") == 0;
-    bool preserve = regular || directory || strcmp(argv[1], "seed") == 0;
-    if ((!preserve && strcmp(argv[1], "install") != 0) || argc != (directory ? 4 : 5))
-        return error("Unknown operation or missing argument.");
-    const char *name = argv[3];
-    for (const unsigned char *p = (const unsigned char *)name; *p; ++p)
-        if (*p < 33 || *p > 126)
-            return error("Use a printable path without spaces.");
+    if (argc < 3 || argc > 5)
+        return error("Usage: disktool OPERATION DISK [PATH [INPUT]]");
     disk = fopen(argv[2], "r+b");
     if (!disk || fseek(disk, 0, SEEK_END) != 0)
         return error("Cannot open disk.");
     disk_bytes = ftell(disk);
     if (disk_bytes != DISK_BYTES || !store_load())
         return error("Unrecognized or damaged disk.");
+    if (argc == 3 && strcmp(argv[1], "release") == 0) {
+        printf("%u\n", store_system_release());
+        return 0;
+    }
+    if (argc == 3 && strcmp(argv[1], "mark-release") == 0)
+        return store_set_system_release(1) && fclose(disk) == 0 ? 0 : error("Cannot mark system release.");
+    bool directory = strcmp(argv[1], "mkdir") == 0;
+    bool extract = strcmp(argv[1], "extract") == 0;
+    bool replace_source = strcmp(argv[1], "replace-source") == 0;
+    bool regular = strcmp(argv[1], "source") == 0 || replace_source;
+    bool boot_program = strcmp(argv[1], "seed-boot") == 0;
+    bool preserve = boot_program || (regular && !replace_source) || directory || strcmp(argv[1], "seed") == 0;
+    if ((!preserve && !replace_source && !extract && strcmp(argv[1], "install") != 0) ||
+        argc != (directory || extract ? 4 : 5))
+        return error("Unknown operation or missing argument.");
+    const char *name = argv[3];
+    for (const unsigned char *p = (const unsigned char *)name; *p; ++p)
+        if (*p < 33 || *p > 126)
+            return error("Use a printable path without spaces.");
     struct path path;
     const char *reason = store_lookup(name, directory, &path);
     if (reason)
         return error(reason);
+    if (extract) {
+        if (path.slot == NO_SLOT || store_directory(path.slot))
+            return 3;
+        int n = store_read_file(path.slot, input, sizeof(input));
+        if (n < 0 || fwrite(input, 1, n, stdout) != (size_t)n || fflush(stdout) != 0)
+            return error("Cannot read stored file.");
+        return 0;
+    }
     if (path.slot != NO_SLOT) {
         if (directory && !store_directory(path.slot))
             return error("A file occupies the required directory path.");
+        if (boot_program && !store_program_size(path.slot)) {
+            fprintf(stderr, "Cannot install the boot program %s, which already exists as data.\n", name);
+            return 1;
+        }
         if (preserve)
             return 0;
-        if (!store_program_size(path.slot))
+        if (store_directory(path.slot) || (!replace_source && !store_program_size(path.slot)))
             return error("An existing file or directory already has that name.");
     } else if (store_full()) {
         return error("Storage is full.");

@@ -9,6 +9,31 @@ long console_read(char *buf, unsigned long cap);
 long process_list(void);
 void *user_alloc(unsigned long bytes);
 
+/* Spawn copies argv and the three selected standard descriptors into the child.
+   A successful wait consumes the exit status of one child. */
+long process_spawn(const char *path, unsigned argc, const char *const argv[],
+                   const struct solin_spawn_options *options);
+long process_wait(unsigned long pid, int *status, unsigned flags);
+long process_kill(unsigned long pid);
+long process_foreground(unsigned long group);
+long process_info(unsigned index, struct solin_process_info *info);
+long chdir(const char *path);
+long getcwd(char *buf, unsigned long capacity);
+long file_mkdir(const char *path);
+long file_remove(const char *path);
+long file_touch(const char *path);
+long system_uptime(void);
+long system_memory(struct solin_memory_info *info);
+long system_poweroff(void);
+long system_reboot(void);
+
+long fd_open(const char *path, unsigned long flags);
+long fd_read(int fd, void *buffer, unsigned long size);
+long fd_write(int fd, const void *buffer, unsigned long size);
+long fd_close(int fd);
+long fd_pipe(int ends[2]);
+long fd_isatty(int fd);
+
 /* File calls return byte counts, or a negative solin_file_error. Reads return
    the entire file without a terminator. Writes take data (0) or an ELF (1). */
 long file_read(const char *path, void *buf, unsigned long cap);
@@ -24,23 +49,44 @@ static inline void print(const char *text)
     const char *end = text;
     while (*end)
         ++end;
-    console_write(text, end - text);
+    while (text < end) {
+        long n = console_write(text, end - text);
+        if (n <= 0)
+            return;
+        text += n;
+    }
+}
+
+static inline const char *file_error_text(long error)
+{
+    switch (error) {
+    case SOLIN_FILE_MISSING: return "File not found.\n";
+    case SOLIN_FILE_PARENT_MISSING: return "Directory not found.\n";
+    case SOLIN_FILE_NOT_DIRECTORY: return "Not a directory.\n";
+    case SOLIN_FILE_IS_DIRECTORY: return "Is a directory.\n";
+    case SOLIN_FILE_NAME_TOO_LONG: return "Path component exceeds 31 characters.\n";
+    case SOLIN_FILE_BUFFER_SMALL: return "File or directory entry exceeds the buffer size.\n";
+    case SOLIN_FILE_IO: return "I/O failed. Check the disk.\n";
+    case SOLIN_FILE_FULL: return "Storage is full.\n";
+    case SOLIN_FILE_BAD_EXECUTABLE: return "Unsupported Solin executable.\n";
+    case SOLIN_FILE_EXISTS: return "File exists.\n";
+    case SOLIN_FILE_NOT_EMPTY: return "Directory is not empty.\n";
+    case SOLIN_FILE_BUSY: return "Directory is in use.\n";
+    case SOLIN_FILE_DIRECTORY_ALIAS: return "Use the directory's own name to remove it.\n";
+    case SOLIN_FD_BAD_FD: return "Bad file descriptor.\n";
+    case SOLIN_FD_TABLE_FULL: return "Too many open files.\n";
+    case SOLIN_FD_BROKEN_PIPE: return "Broken pipe.\n";
+    default: return "Invalid path or buffer.\n";
+    }
 }
 
 static inline void print_file_error(long error)
 {
-    switch (error) {
-    case SOLIN_FILE_MISSING: print("File not found.\n"); break;
-    case SOLIN_FILE_PARENT_MISSING: print("Directory not found.\n"); break;
-    case SOLIN_FILE_NOT_DIRECTORY: print("Not a directory.\n"); break;
-    case SOLIN_FILE_IS_DIRECTORY: print("Is a directory.\n"); break;
-    case SOLIN_FILE_NAME_TOO_LONG: print("Path component exceeds 31 characters.\n"); break;
-    case SOLIN_FILE_BUFFER_SMALL: print("File or directory entry exceeds the buffer size.\n"); break;
-    case SOLIN_FILE_FULL: print("Storage is full.\n"); break;
-    case SOLIN_FILE_BAD_EXECUTABLE: print("Unsupported Solin executable.\n"); break;
-    case SOLIN_FILE_IO: print("File I/O failed. Check the disk.\n"); break;
-    default: print("Invalid path or buffer.\n"); break;
-    }
+    const char *message = file_error_text(error);
+    const char *end = message;
+    while (*end)
+        ++end;
+    fd_write(2, message, end - message);
 }
 
 #endif

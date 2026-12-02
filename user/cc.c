@@ -10,6 +10,7 @@ enum {
     VM_EQ, VM_NE, VM_LT, VM_LE, VM_GT, VM_GE, VM_JUMP, VM_JZ, VM_CALL,
     VM_ENTER, VM_RET, VM_BUILTIN, VM_GLOBAL, VM_STRING, VM_CHAR,
     VM_WRITE = 0, VM_READ_FILE, VM_WRITE_FILE, VM_ALLOC, VM_READ,
+    VM_FD_OPEN, VM_FD_READ, VM_FD_WRITE, VM_FD_CLOSE, VM_FD_ISATTY,
     VM_HEADER_BYTES = 16, VM_INSTRUCTION_BYTES = 8, VM_MAGIC = 1396916563,
     VM_CODE_LIMIT = 16384, VM_DATA_LIMIT = 32768, VM_GLOBAL_LIMIT = 4096,
     VM_MEMORY_BYTES = 786432
@@ -973,6 +974,11 @@ static long compile(void)
     builtin("file_write", TY_LONG, VM_WRITE_FILE, 4);
     builtin("user_alloc", TY_POINTER + TY_VOID, VM_ALLOC, 1);
     builtin("console_read", TY_LONG, VM_READ, 2);
+    builtin("fd_open", TY_LONG, VM_FD_OPEN, 2);
+    builtin("fd_read", TY_LONG, VM_FD_READ, 3);
+    builtin("fd_write", TY_LONG, VM_FD_WRITE, 3);
+    builtin("fd_close", TY_LONG, VM_FD_CLOSE, 1);
+    builtin("fd_isatty", TY_LONG, VM_FD_ISATTY, 1);
     next();
     while (token && !failed)
         top_level();

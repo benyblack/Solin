@@ -44,7 +44,7 @@ void console_print(const char *text)
 
 static bool skip_lf;
 static char input[4096];
-static size_t input_head, input_count;
+static size_t input_head, input_count, input_interrupts;
 static uint64_t input_full_since;
 static bool input_overflow;
 
@@ -71,18 +71,45 @@ bool console_buffer_ready(void)
     return now - input_full_since >= timer_frequency() / 4;
 }
 
-bool console_buffer_input(void)
+static void finish_console_interrupt(size_t offset)
 {
+    /* Ctrl-C cancels the line being entered. Complete lines and input
+       typed after Ctrl-C still reach the next foreground reader. */
+    size_t cursor = offset;
+    while (cursor) {
+        char byte = input[(input_head + cursor - 1) % sizeof(input)];
+        if (byte == '\r' || byte == '\n')
+            break;
+        --cursor;
+    }
+    if (offset < input_count) {
+        for (size_t i = offset + 1; i < input_count; ++i)
+            input[(input_head + cursor++) % sizeof(input)] = input[(input_head + i) % sizeof(input)];
+        --input_interrupts;
+    }
+    input_count = cursor;
+    input_full_since = 0;
+    input_overflow = false;
+}
+
+bool console_buffer_input(bool interruptible)
+{
+    /* A line and its following Ctrl-C can arrive in the same UART burst.
+       The job may become foreground after that byte was first queued. */
+    if (interruptible && input_interrupts) {
+        size_t index = 0;
+        while (input[(input_head + index) % sizeof(input)] != 3)
+            ++index;
+        finish_console_interrupt(index);
+        return true;
+    }
+
     for (size_t i = 0; i < sizeof(input) && console_buffer_ready(); ++i) {
         int c = hardware_poll();
         if (c < 0)
             break;
-        if (c == 3) {
-            input_head = 0;
-            input_count = 0;
-            input_full_since = 0;
-            input_overflow = false;
-            skip_lf = false;
+        if (c == 3 && interruptible) {
+            finish_console_interrupt(input_count);
             return true;
         }
         if (input_count == sizeof(input)) {
@@ -93,6 +120,8 @@ bool console_buffer_input(void)
         }
         input[(input_head + input_count) % sizeof(input)] = c;
         ++input_count;
+        if (c == 3)
+            ++input_interrupts;
     }
     return false;
 }
@@ -102,6 +131,8 @@ static char pop_input(void)
     char c = input[input_head];
     input_head = (input_head + 1) % sizeof(input);
     --input_count;
+    if (c == 3)
+        --input_interrupts;
     input_full_since = 0;
     input_overflow = false;
     skip_lf = c == '\r';
@@ -127,24 +158,6 @@ void console_wait(void)
 {
     /* A pending receive IRQ wakes WFI even while the kernel masks IRQs. */
     __asm__ volatile ("dsb sy; wfi" ::: "memory");
-}
-
-char console_getc(void)
-{
-    for (;;) {
-        if (console_input_ready())
-            return pop_input();
-        int c = hardware_poll();
-        if (c >= 0) {
-            bool ignore = skip_lf && c == '\n';
-            skip_lf = c == '\r';
-            if (ignore)
-                continue;
-            return (char)c;
-        }
-        if (!process_step())
-            console_wait();
-    }
 }
 
 static uint64_t boot_ticks;
@@ -206,7 +219,7 @@ uint32_t wall_seconds(void)
     return REG32(0x09010000UL); /* PL031 RTC data register on QEMU virt. */
 }
 
-void memory_report(void)
+void memory_info(struct solin_memory_info *info)
 {
     extern char __kernel_code_end[], __kernel_data_base[], __stack_top[];
     const uint64_t total = SOLIN_RAM_MIB * 1024ul;
@@ -214,13 +227,7 @@ void memory_report(void)
                    & ~(SOLIN_PAGE_SIZE - 1ul);
     uint64_t high = (uintptr_t)__stack_top - (uintptr_t)__kernel_data_base;
     uint64_t reserved = (low + high + process_memory_reserved() + 1023) / 1024;
-    console_print("RAM (KiB)  total ");
-    console_uint(total);
-    console_print("  reserved ");
-    console_uint(reserved);
-    console_print("  free ");
-    console_uint(total - reserved);
-    console_putc('\n');
+    *info = (struct solin_memory_info){total, reserved, total - reserved};
 }
 
 static void psci(uint32_t function)
@@ -250,5 +257,5 @@ void kernel_main(void)
     console_print("Solin | ARM64\nType help for commands.\n");
     if (!store_load())
         console_print("Storage unavailable. File changes are disabled.\n");
-    shell_run();
+    process_boot();
 }

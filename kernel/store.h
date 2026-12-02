@@ -13,6 +13,8 @@ struct file { char name[NAME_SIZE], text[LINE_SIZE]; };
 bool store_load(void);
 const struct file *store_files(void);
 const char *store_lookup(const char *name, bool allow_directory_suffix, struct path *path);
+const char *store_lookup_at(unsigned directory, const char *name, bool allow_directory_suffix,
+                            struct path *path);
 unsigned store_parent(unsigned slot);
 bool store_directory(unsigned slot);
 uint32_t store_modified(unsigned slot);
@@ -29,7 +31,17 @@ int store_read_file(unsigned slot, void *buffer, unsigned capacity);
 bool store_write_file(const struct path *path, const void *buffer, unsigned size,
                       bool executable, uint32_t now);
 
+/* A held regular file keeps its slot reserved after unlink. */
+bool store_stream_hold(unsigned slot);
+void store_stream_drop(unsigned slot);
+unsigned store_stream_size(unsigned slot);
+int store_stream_read(unsigned slot, void *buffer, unsigned offset, unsigned count);
+bool store_stream_write(unsigned slot, const void *buffer, unsigned offset, unsigned count,
+                        uint32_t now);
+
 #ifdef SOLIN_IMAGE_TOOL
 bool store_import_legacy(const uint8_t *old_disk, unsigned size);
+unsigned store_system_release(void);
+bool store_set_system_release(unsigned release);
 #endif
 #endif

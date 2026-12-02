@@ -13,12 +13,12 @@ RUN gcc $CFLAGS -DSOLIN_RAM_MIB=$SOLIN_RAM_MIB $LDFLAGS -Wl,-T,link.ld *.S *.c -
 
 FROM build AS user
 COPY user/ ./
-RUN gcc -E -P -I/include -x c link.ld.S -o link.ld && \
+RUN gcc -E -P -I/include -x assembler-with-cpp link.ld.S -o link.ld && \
     mkdir /programs && \
-    for name in hello cat ls spin ed cc; do \
+    for name in hello cat ls spin ed cc init sh grep wc core; do \
         gcc $CFLAGS $LDFLAGS -Wl,-T,link.ld start.S "$name.c" -o "/programs/$name.elf" || exit 1; \
     done && \
-    gcc -E -P -I/include -x c cc_vm.ld.S -o vm.ld && \
+    gcc -E -P -I/include -x assembler-with-cpp cc_vm.ld.S -o vm.ld && \
     gcc $CFLAGS -ffunction-sections -fdata-sections $LDFLAGS -Wl,--gc-sections,-T,vm.ld start.S cc_vm.c -o /programs/ccvm.elf && \
     cp cc.c /programs/
 

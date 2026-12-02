@@ -21,6 +21,8 @@ edit_disk() (
             ;;
         *)
             cp --sparse=always "$disk" "$pending" || exit 1
+            release=$(disktool release "$pending") || exit 1
+            if [ "$release" = 0 ]; then solin-seed "$pending" existing-userland || exit 1; fi
             ;;
     esac
     if [ "$1" = install ]; then
@@ -35,6 +37,10 @@ if [ "${1:-}" = install ]; then
 fi
 case $(stat -c %s "$disk") in
     8192|532480) edit_disk upgrade ;;
+    *)
+        release=$(disktool release "$disk")
+        if [ "$release" = 0 ]; then edit_disk upgrade; fi
+        ;;
 esac
 exec qemu-system-aarch64 -machine virt,gic-version=2 -cpu cortex-a53 -smp 1 -m "$(cat /usr/share/solin/ram-mib)M" \
     -nodefaults -display none -serial stdio -monitor none -nic none \

@@ -26,3 +26,11 @@ int strcmp(const char *a, const char *b)
     }
     return (unsigned char)*a - (unsigned char)*b;
 }
+
+size_t strlen(const char *text)
+{
+    const char *end = text;
+    while (*end)
+        ++end;
+    return end - text;
+}

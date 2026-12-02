@@ -9,6 +9,11 @@
 #include <stdint.h>
 
 long console_read(char *buffer, unsigned long bytes);
+long fd_open(const char *path, unsigned long flags);
+long fd_read(int fd, void *buffer, unsigned long bytes);
+long fd_write(int fd, const void *buffer, unsigned long bytes);
+long fd_close(int fd);
+long fd_isatty(int fd);
 
 enum { EVAL_SLOTS = 4096, CALL_SLOTS = 256 };
 
@@ -88,10 +93,15 @@ static unsigned vm_arg_count(unsigned opcode)
 {
     switch (opcode) {
     case VM_ALLOC:
+    case VM_FD_CLOSE:
+    case VM_FD_ISATTY:
         return 1;
+    case VM_FD_OPEN:
     case VM_WRITE:
     case VM_READ:
         return 2;
+    case VM_FD_READ:
+    case VM_FD_WRITE:
     case VM_READ_FILE:
         return 3;
     case VM_WRITE_FILE:
@@ -113,7 +123,21 @@ static long vm_syscall(struct vm *vm, unsigned opcode, const long *args)
         return console_read(buffer, args[1]);
     }
 
+    if (opcode == VM_FD_CLOSE)
+        return fd_close(args[0]);
+    if (opcode == VM_FD_ISATTY)
+        return fd_isatty(args[0]);
+    if (opcode == VM_FD_READ || opcode == VM_FD_WRITE) {
+        void *bytes = vm_range(vm, args[1], args[2]);
+        if (!bytes && args[2])
+            return -1;
+        if (opcode == VM_FD_READ)
+            return fd_read(args[0], bytes, args[2]);
+        return fd_write(args[0], bytes, args[2]);
+    }
     char *path = vm_path(vm, args[0]);
+    if (opcode == VM_FD_OPEN)
+        return path ? fd_open(path, args[1]) : -1;
     void *buffer = vm_range(vm, args[1], args[2]);
     if (!path || !buffer)
         return -1;
