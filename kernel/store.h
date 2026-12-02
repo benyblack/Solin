@@ -11,6 +11,7 @@ enum { ROOT_SLOT = FILE_COUNT, NO_SLOT };
 struct path { unsigned parent, slot; char name[NAME_SIZE]; bool directory_alias; };
 struct file { char name[NAME_SIZE], text[LINE_SIZE]; };
 struct solin_pkg_info;
+struct solin_pkg_install;
 
 bool store_load(void);
 const struct file *store_files(void);
@@ -37,17 +38,20 @@ bool store_read_program(unsigned slot, uint8_t buffer[PROGRAM_MAX]);
 
 unsigned store_file_size(unsigned slot);
 int store_read_file(unsigned slot, void *buffer, unsigned capacity);
+int store_read_file_range(unsigned slot, void *buffer, unsigned offset, unsigned count);
+bool store_file_sha256(unsigned slot, unsigned char digest[32]);
 bool store_write_file(const struct path *path, const void *buffer, unsigned size,
                       bool executable, uint32_t now);
 /* Publish a regular file in one checkpoint and return its FNV-1a checksum. */
 bool store_copy_file(unsigned source, const struct path *destination, uint32_t now,
                      bool executable, uint32_t *checksum);
 
-/* Installed package commands and their records share one checkpoint. */
+/* Installed package files and their records share one checkpoint. */
 bool store_package_protected(const struct path *path);
-long store_package_install(const struct solin_pkg_info *info, const void *elf, unsigned size,
-                           uint32_t now);
-long store_package_remove(const char *name);
+unsigned store_package_directory(const char *name);
+long store_package_install(const struct solin_pkg_install *plans, const unsigned sources[],
+                           unsigned count, uint32_t now, struct solin_pkg_info *blocked);
+long store_package_remove(const char *name, struct solin_pkg_info *blocked);
 long store_package_list(struct solin_pkg_info *records, unsigned capacity);
 
 /* A held regular file keeps its slot reserved after unlink. */

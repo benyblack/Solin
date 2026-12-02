@@ -1,0 +1,3 @@
+package greet 2.0
+exec /bin/greet /greet.elf
+data /share/greet/message.txt /message.txt

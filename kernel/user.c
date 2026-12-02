@@ -705,6 +705,7 @@ static long dispatch(const struct user_context *frame)
     case SOLIN_SYS_FILE_WRITE:
     case SOLIN_SYS_DIR_ENTRY:
     case SOLIN_SYS_RENAME:
+    case SOLIN_SYS_RENAME_IF:
     case SOLIN_SYS_FS_CHECK:
     case SOLIN_SYS_FILE_STAT:
     case SOLIN_SYS_MKDIR:
@@ -713,7 +714,9 @@ static long dispatch(const struct user_context *frame)
     case SOLIN_SYS_PKG_INSTALL:
     case SOLIN_SYS_PKG_REMOVE:
     case SOLIN_SYS_PKG_LIST:
-        return file_syscall(call, a0, a1, a2, a3);
+    case SOLIN_SYS_PKG_INSTALL_BATCH:
+    case SOLIN_SYS_PKG_REMOVE_CHECKED:
+        return file_syscall(call, a0, a1, a2, a3, image);
     case SOLIN_SYS_SPAWN:
         return process_spawn(a0, a1, a2, a3);
     case SOLIN_SYS_WAIT:

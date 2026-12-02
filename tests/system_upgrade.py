@@ -1,4 +1,4 @@
-"""Upgrade a milestone-12, milestone-15, milestone-18, milestone-21 or milestone-24 disk using the new image. Pass the previous Docker image as argv[1]."""
+"""Upgrade a milestone-12, milestone-15, milestone-18, milestone-21, milestone-24 or milestone-27 disk using the new image. Pass the previous Docker image as argv[1]."""
 import argparse
 import subprocess
 
@@ -17,6 +17,11 @@ def upgrade(old_image):
             if "etc/" not in sh("ls /").splitlines():
                 assert sh("mkdir /etc") == ""
             assert sh("write /etc/network.conf static 10.0.0.81 255.255.255.0") == ""
+            had_pkg = "pkg" in sh("ls /bin").splitlines()
+            if had_pkg:
+                assert sh("cc --user /user/greet.c -o /old.elf") == ""
+                assert sh("pkg build greet 1.0 /old.elf /old.spkg") == ""
+                assert sh("pkg install /old.spkg") == "Installed greet 1.0.\n"
             had_ping = "ping" in sh("ls /bin").splitlines()
             if had_ping:
                 assert sh("rm /bin/ping") == ""
@@ -30,6 +35,13 @@ def upgrade(old_image):
             assert sh("/cc2 --user /user/ls.c -o /ls") == ""
             assert sh("/ls -l /upgrade-note") == sh("ls -l /upgrade-note")
             assert {"pkg", "fetch"} <= set(sh("ls /bin").splitlines())
+            if had_pkg:
+                assert sh("pkg list") == "greet 1.0\n" and sh("greet") == "greet 1.0\n"
+                assert sh("cc --user /user/greet-file.c -o /greet.elf") == ""
+                assert sh("echo upgraded > /message.txt") == ""
+                assert sh("pkg build /user/greet.manifest /new.spkg") == ""
+                assert sh("pkg install /new.spkg") == "Installed greet 2.0.\n"
+                assert sh("greet") == "upgraded\n"
             if had_ping:
                 assert "ping" not in sh("ls /bin").splitlines()
             assert sh("cat /etc/network.conf") == "static 10.0.0.81 255.255.255.0\n"

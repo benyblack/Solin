@@ -28,7 +28,8 @@ cc fetch /user/fetch.c /user/api.h /user/http-tools.h /user/socket-tools.h /user
 cc netup /user/netup.c /user/api.h /include/user_abi.h /include/process_abi.h /include/fd_abi.h /user/net-config.h /user/ipv4_text.h /user/stream.h /include/stdbool.h /include/net_abi.h /include/netdev_abi.h /include/ipv4_abi.h /include/stdint.h
 cc dhcp /user/dhcp.c /user/api.h /include/user_abi.h /include/process_abi.h /include/fd_abi.h /user/net-config.h /user/ipv4_text.h /user/stream.h /include/stdbool.h /include/net_abi.h /include/netdev_abi.h /include/ipv4_abi.h /include/stdint.h
 cc lookup /user/lookup.c /user/api.h /include/user_abi.h /include/process_abi.h /include/fd_abi.h /user/dns.h /user/ipv4_text.h /user/stream.h /include/stdbool.h /include/net_abi.h /include/netdev_abi.h /include/ipv4_abi.h /include/stdint.h
-cc pkg /user/pkg.c /user/pkg-format.h /user/pkg-sha256.h /user/pkg-local.h /user/pkg-repo.h /user/stream.h /user/api.h /include/program_format.h /include/elf.h /include/string.h /include/stddef.h /include/stdbool.h /include/stdint.h /include/user_abi.h /include/process_abi.h /include/fd_abi.h /include/net_abi.h /include/netdev_abi.h /include/ipv4_abi.h
+cc pkg-sign /user/pkg-sign.c /user/pkg-stage.h /user/pkg-index.h /user/pkg-ed25519.h /user/stream.h /user/api.h /include/user_abi.h /include/fd_abi.h /include/net_abi.h /include/netdev_abi.h /include/ipv4_abi.h /include/process_abi.h /include/stdint.h /include/stdbool.h /include/string.h /include/stddef.h
+cc pkg /user/pkg.c /user/pkg-stage.h /user/pkg-index.h /include/package_sha256.h /user/pkg-signed.h /user/pkg-ed25519.h /include/package_paths.h /user/pkg-bundle.h /user/pkg-format.h /user/pkg-sha256.h /user/pkg-local.h /user/pkg-repo.h /user/stream.h /user/api.h /include/program_format.h /include/elf.h /include/string.h /include/stddef.h /include/stdbool.h /include/stdint.h /include/user_abi.h /include/process_abi.h /include/fd_abi.h /include/net_abi.h /include/netdev_abi.h /include/ipv4_abi.h
 
 # Link targets from named objects, then install aliases of linked targets.
 ld init start memory init
@@ -54,6 +55,7 @@ ld fetch start memory fetch
 ld netup start memory netup
 ld dhcp start memory dhcp
 ld lookup start memory lookup
+ld pkg-sign start memory pkg-sign
 ld pkg start memory pkg
 alias echo core
 alias mkdir core

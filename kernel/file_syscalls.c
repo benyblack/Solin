@@ -1,5 +1,6 @@
 #include "file_syscalls.h"
 #include "kernel_boot.h"
+#include "package_paths.h"
 #include "program.h"
 #include "slots.h"
 #include "solin.h"
@@ -9,6 +10,7 @@
 
 _Static_assert(FILE_COUNT * NAME_SIZE < SOLIN_CWD_MAX, "absolute cwd buffer size");
 _Static_assert(NAME_SIZE == SOLIN_NAME_MAX, "directory entry name size");
+_Static_assert(SOLIN_FILE_COMPARE_LIMIT <= PROGRAM_MAX, "atomic rename comparison buffer size");
 
 long user_path(uintptr_t address, bool directory_suffix, struct path *path)
 {
@@ -128,7 +130,28 @@ static long file_stat_call(unsigned slot, uintptr_t buffer, unsigned index)
     return 1;
 }
 
-static long rename_call(const struct path *source, uintptr_t destination)
+static long rename_compare(unsigned slot, uintptr_t expected, size_t size, uint8_t *scratch)
+{
+    if (!expected) {
+        if (size)
+            return SOLIN_FILE_INVALID;
+        return slot == NO_SLOT ? 0 : SOLIN_FILE_CHANGED;
+    }
+    if (size > SOLIN_FILE_COMPARE_LIMIT || (size && !user_range(expected, size, false)))
+        return SOLIN_FILE_INVALID;
+    if (slot == NO_SLOT || store_directory(slot) || store_file_size(slot) != size)
+        return SOLIN_FILE_CHANGED;
+    if (store_read_file(slot, scratch, size) != (int)size)
+        return SOLIN_FILE_IO;
+    const uint8_t *bytes = (const uint8_t *)expected;
+    for (size_t i = 0; i < size; ++i)
+        if (scratch[i] != bytes[i])
+            return SOLIN_FILE_CHANGED;
+    return 0;
+}
+
+static long rename_call(const struct path *source, uintptr_t destination, uint8_t *scratch,
+                        uintptr_t expected, size_t size)
 {
     struct path target;
     long result = user_path(destination, false, &target);
@@ -140,6 +163,11 @@ static long rename_call(const struct path *source, uintptr_t destination)
         return SOLIN_FILE_ROOT;
     if (source->directory_alias || target.directory_alias)
         return SOLIN_FILE_DIRECTORY_ALIAS;
+    if (scratch) {
+        result = rename_compare(target.slot, expected, size, scratch);
+        if (result < 0)
+            return result;
+    }
     if (source->slot == target.slot)
         return 0;
     bool directory = store_directory(source->slot);
@@ -177,7 +205,7 @@ static bool package_field(const char *text, unsigned capacity, bool version)
 static bool reserved_package_command(const char *name)
 {
     /* Shell syntax and builtins take precedence over a command in /bin. */
-    static const char *const reserved[] = {"cd", "pwd", "help", "kill", "exit", "run", "pkg"};
+    static const char *const reserved[] = {"cd", "pwd", "help", "kill", "exit", "run", "pkg", "pkg-sign"};
     for (unsigned i = 0; i < sizeof(reserved) / sizeof(*reserved); ++i)
         if (!strcmp(name, reserved[i]))
             return true;
@@ -187,7 +215,109 @@ static bool reserved_package_command(const char *name)
     return false;
 }
 
-static long package_mutation(unsigned long call, uintptr_t address, uintptr_t elf, size_t size)
+static struct solin_pkg_install package_plans[SOLIN_PKG_BATCH_LIMIT];
+
+static long package_check_plan(const struct solin_pkg_install *plan, uint8_t scratch[PROGRAM_MAX],
+                               unsigned *source)
+{
+    if (!package_field(plan->info.name, sizeof(plan->info.name), false) ||
+        !package_field(plan->info.version, sizeof(plan->info.version), true) ||
+        !plan->file_count || plan->file_count > SOLIN_PKG_FILE_LIMIT ||
+        plan->dep_count > SOLIN_PKG_DEP_LIMIT)
+        return SOLIN_FILE_INVALID;
+
+    for (unsigned i = 0; i < plan->dep_count; ++i) {
+        const struct solin_pkg_info *dep = &plan->deps[i];
+        if (!package_field(dep->name, sizeof(dep->name), false) ||
+            !package_field(dep->version, sizeof(dep->version), true))
+            return SOLIN_FILE_INVALID;
+        for (unsigned j = 0; j < i; ++j)
+            if (!strcmp(dep->name, plan->deps[j].name))
+                return SOLIN_FILE_INVALID;
+    }
+
+    *source = NO_SLOT;
+    if (plan->source[0]) {
+        struct path path;
+        if (plan->source[0] != '/' || plan->source[SOLIN_PATH_MAX - 1] ||
+            store_lookup(plan->source, false, &path))
+            return SOLIN_FILE_INVALID;
+        if (path.slot == NO_SLOT || store_directory(path.slot))
+            return SOLIN_FILE_CHANGED;
+        unsigned char digest[SOLIN_PKG_DIGEST_SIZE];
+        if (!store_file_sha256(path.slot, digest))
+            return SOLIN_FILE_IO;
+        for (unsigned i = 0; i < sizeof(digest); ++i)
+            if (digest[i] != plan->source_digest[i])
+                return SOLIN_FILE_CHANGED;
+        *source = path.slot;
+    }
+
+    unsigned source_size = store_file_size(*source);
+    for (unsigned i = 0; i < plan->file_count; ++i) {
+        const struct solin_pkg_file *file = &plan->files[i];
+        bool executable = file->kind == SOLIN_FILE_EXECUTABLE;
+        if ((!executable && file->kind != SOLIN_FILE_DATA) ||
+            !solin_pkg_path_valid(file->path, executable) ||
+            file->size > (executable ? PROGRAM_MAX : FILE_MAX) ||
+            (executable && !file->size))
+            return SOLIN_FILE_INVALID;
+        if (executable && reserved_package_command(file->path + sizeof("/bin/") - 1))
+            return SOLIN_FILE_EXISTS;
+
+        const void *payload = file->data;
+        if (*source == NO_SLOT) {
+            if (file->size && !user_range((uintptr_t)payload, file->size, false))
+                return SOLIN_FILE_INVALID;
+        } else {
+            if (file->offset > source_size || file->size > source_size - file->offset)
+                return SOLIN_FILE_INVALID;
+            if (executable) {
+                if (store_read_file_range(*source, scratch, file->offset, file->size) != (int)file->size)
+                    return SOLIN_FILE_IO;
+                payload = scratch;
+            }
+        }
+        struct program program;
+        if (executable && !program_parse(payload, file->size, &program))
+            return SOLIN_FILE_BAD_EXECUTABLE;
+    }
+    return 0;
+}
+
+static long package_activate(unsigned count, uintptr_t output, uint8_t scratch[PROGRAM_MAX])
+{
+    unsigned sources[SOLIN_PKG_BATCH_LIMIT];
+    struct solin_pkg_info blocked = {0};
+    for (unsigned i = 0; i < count; ++i) {
+        long result = package_check_plan(&package_plans[i], scratch, &sources[i]);
+        if (result < 0)
+            return result;
+        for (unsigned j = 0; j < i; ++j)
+            if (!strcmp(package_plans[i].info.name, package_plans[j].info.name))
+                return SOLIN_FILE_INVALID;
+        if (process_uses_directory(store_package_directory(package_plans[i].info.name)))
+            return SOLIN_FILE_BUSY;
+    }
+    long result = store_package_install(package_plans, sources, count, wall_seconds(), &blocked);
+    if (result == SOLIN_FILE_DEPENDENCY && output)
+        memcpy((void *)output, &blocked, sizeof(blocked));
+    return result;
+}
+
+static long package_batch(uintptr_t address, unsigned long count, uintptr_t blocked,
+                          uint8_t scratch[PROGRAM_MAX])
+{
+    if (!count || count > SOLIN_PKG_BATCH_LIMIT ||
+        !user_range(address, count * sizeof(*package_plans), false) ||
+        (blocked && !user_range(blocked, sizeof(struct solin_pkg_info), true)))
+        return SOLIN_FILE_INVALID;
+    memcpy(package_plans, (const void *)address, count * sizeof(*package_plans));
+    return package_activate(count, blocked, scratch);
+}
+
+static long package_mutation(unsigned long call, uintptr_t address, uintptr_t payload, size_t size,
+                             uint8_t scratch[PROGRAM_MAX])
 {
     struct solin_pkg_info info;
     if (!user_range(address, sizeof(info), false))
@@ -195,21 +325,36 @@ static long package_mutation(unsigned long call, uintptr_t address, uintptr_t el
     memcpy(&info, (const void *)address, sizeof(info));
     if (!package_field(info.name, sizeof(info.name), false))
         return SOLIN_FILE_INVALID;
-    if (call == SOLIN_SYS_PKG_REMOVE)
-        return store_package_remove(info.name);
-    if (reserved_package_command(info.name))
-        return SOLIN_FILE_EXISTS;
+    if (call != SOLIN_SYS_PKG_INSTALL) {
+        struct solin_pkg_info blocked = {0};
+        uintptr_t output = call == SOLIN_SYS_PKG_REMOVE_CHECKED ? payload : 0;
+        if (output && !user_range(output, sizeof(blocked), true))
+            return SOLIN_FILE_INVALID;
+        if (process_uses_directory(store_package_directory(info.name)))
+            return SOLIN_FILE_BUSY;
+        long result = store_package_remove(info.name, &blocked);
+        if (result == SOLIN_FILE_DEPENDENCY && output)
+            memcpy((void *)output, &blocked, sizeof(blocked));
+        return result;
+    }
 
-    if (!package_field(info.version, sizeof(info.version), true) ||
-        !size || size > PROGRAM_MAX || !user_range(elf, size, false))
+    if (size > PROGRAM_MAX)
         return SOLIN_FILE_INVALID;
-    struct program program;
-    if (!program_parse((const void *)elf, size, &program))
-        return SOLIN_FILE_BAD_EXECUTABLE;
-    return store_package_install(&info, (const void *)elf, size, wall_seconds());
+    struct solin_pkg_install *plan = &package_plans[0];
+    memset(plan, 0, sizeof(*plan));
+    plan->info = info;
+    plan->file_count = 1;
+    struct solin_pkg_file *file = &plan->files[0];
+    memcpy(file->path, "/bin/", sizeof("/bin/") - 1);
+    memcpy(file->path + sizeof("/bin/") - 1, info.name, strlen(info.name) + 1);
+    file->kind = SOLIN_FILE_EXECUTABLE;
+    file->data = (const void *)payload;
+    file->size = size;
+    return package_activate(1, 0, scratch);
 }
 
-long file_syscall(unsigned long call, uintptr_t a0, uintptr_t a1, uintptr_t a2, uintptr_t a3)
+long file_syscall(unsigned long call, uintptr_t a0, uintptr_t a1, uintptr_t a2, uintptr_t a3,
+                  uint8_t scratch[PROGRAM_MAX])
 {
     if (call == SOLIN_SYS_FS_CHECK)
         return store_check() ? (long)store_allocated_blocks() : SOLIN_FILE_IO;
@@ -218,14 +363,17 @@ long file_syscall(unsigned long call, uintptr_t a0, uintptr_t a1, uintptr_t a2, 
             return SOLIN_FILE_INVALID;
         return store_package_list((struct solin_pkg_info *)a0, a1);
     }
-    if (call == SOLIN_SYS_PKG_INSTALL || call == SOLIN_SYS_PKG_REMOVE)
-        return package_mutation(call, a0, a1, a2);
+    if (call == SOLIN_SYS_PKG_INSTALL_BATCH)
+        return package_batch(a0, a1, a2, scratch);
+    if (call == SOLIN_SYS_PKG_INSTALL || call == SOLIN_SYS_PKG_REMOVE ||
+        call == SOLIN_SYS_PKG_REMOVE_CHECKED)
+        return package_mutation(call, a0, a1, a2, scratch);
     struct path path;
     long result = user_path(a0, call == SOLIN_SYS_MKDIR, &path);
     if (result < 0)
         return result;
     if ((call == SOLIN_SYS_FILE_WRITE || call == SOLIN_SYS_MKDIR || call == SOLIN_SYS_TOUCH ||
-         call == SOLIN_SYS_REMOVE || call == SOLIN_SYS_RENAME) &&
+         call == SOLIN_SYS_REMOVE || call == SOLIN_SYS_RENAME || call == SOLIN_SYS_RENAME_IF) &&
         (kernel_boot_protected(&path) || store_package_protected(&path)))
         return SOLIN_FILE_BUSY;
     if (call == SOLIN_SYS_FILE_WRITE)
@@ -241,7 +389,9 @@ long file_syscall(unsigned long call, uintptr_t a0, uintptr_t a1, uintptr_t a2, 
         return SOLIN_FILE_MISSING;
     switch (call) {
     case SOLIN_SYS_RENAME:
-        return rename_call(&path, a1);
+        return rename_call(&path, a1, NULL, 0, 0);
+    case SOLIN_SYS_RENAME_IF:
+        return rename_call(&path, a1, scratch, a2, a3);
     case SOLIN_SYS_FILE_READ:
         return file_read_call(path.slot, a1, a2);
     case SOLIN_SYS_DIR_ENTRY:

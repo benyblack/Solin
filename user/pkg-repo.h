@@ -4,24 +4,41 @@
 #include <string.h>
 
 #include "pkg-format.h"
+#include "pkg-index.h"
 #include "pkg-local.h"
 #include "stream.h"
 
 #define PKG_REPO_CONFIG "/etc/pkg.repo"
-#define PKG_INDEX_HEADER "SOLIN-PKG-INDEX 1\n"
+
+#include "pkg-stage.h"
 
 enum {
-    PKG_INDEX_LIMIT = 16384,
     PKG_INDEX_RECORDS = 128,
     PKG_INDEX_URL_LIMIT = 384,
     PKG_REPO_CONFIG_LIMIT = PKG_INDEX_URL_LIMIT + 1 + PKG_DIGEST_HEX_SIZE,
     PKG_PACKAGE_URL_SIZE = PKG_INDEX_URL_LIMIT + PKG_NAME_MAX + PKG_VERSION_MAX +
                            sizeof("//package.spkg"),
+    PKG_REPO_UNVISITED = 0,
+    PKG_REPO_VISITING,
+    PKG_REPO_VERIFIED,
 };
 
 struct pkg_repo_record {
-    char *version;
-    const char *digest;
+    char name[PKG_NAME_MAX + 1];
+    char version[PKG_VERSION_MAX + 1];
+    char digest[PKG_DIGEST_HEX_SIZE];
+    unsigned state;
+};
+
+struct pkg_repo_install {
+    const char *url;
+    unsigned prefix_size;
+    const char *stage;
+    struct pkg_repo_record *records;
+    unsigned count;
+    unsigned char *image;
+    struct solin_pkg_install *plans;
+    unsigned plan_count;
 };
 
 static int pkg_repo_error(const char *message)
@@ -47,87 +64,98 @@ static void pkg_repo_hash(const void *image, unsigned long size, char hex[PKG_DI
     pkg_digest_hex(digest, hex);
 }
 
-/* Return the beginning of the last URL component, to be replaced for package requests. */
+/* The last URL component is replaced to construct package requests. */
+static char *pkg_repo_url_component(char *url)
+{
+    unsigned long size = strlen(url);
+    unsigned scheme = sizeof("http://") - 1;
+    if (size <= scheme || size > PKG_INDEX_URL_LIMIT ||
+        !pkg_bytes_equal(url, "http://", scheme) || url[scheme] == '/')
+        return NULL;
+
+    char *component = NULL;
+    for (unsigned i = scheme; i < size; ++i) {
+        unsigned char c = url[i];
+        if (c <= ' ' || c >= 127 || c == '#' || c == '?')
+            return NULL;
+        if (c == '/')
+            component = url + i + 1;
+    }
+    return component == url + size ? NULL : component;
+}
+
 static char *pkg_read_repo_config(char config[PKG_REPO_CONFIG_LIMIT + 1], const char **pin)
 {
-    long size = file_read(PKG_REPO_CONFIG, config, PKG_REPO_CONFIG_LIMIT);
-    if (size <= PKG_DIGEST_HEX_SIZE)
+    long size = file_read(PKG_REPO_CONFIG, config, PKG_REPO_CONFIG_LIMIT + 1);
+    if (size <= PKG_DIGEST_HEX_SIZE || size > PKG_REPO_CONFIG_LIMIT)
         return NULL;
     if (config[size - 1] == '\n')
         --size;
 
     unsigned url_size = size - PKG_DIGEST_HEX_SIZE;
-    if (url_size <= sizeof("http://") - 1 || url_size > PKG_INDEX_URL_LIMIT ||
-        config[url_size] != ' ' || !pkg_bytes_equal(config, "http://", sizeof("http://") - 1))
+    if (url_size > PKG_INDEX_URL_LIMIT || config[url_size] != ' ')
         return NULL;
-
-    char *component = NULL;
-    for (unsigned i = sizeof("http://") - 1; i < url_size; ++i) {
-        unsigned char c = config[i];
-        if (c <= ' ' || c >= 127 || c == '#' || c == '?')
-            return NULL;
-        if (c == '/')
-            component = config + i + 1;
-    }
-    if (config[sizeof("http://") - 1] == '/' || !component || component == config + url_size)
-        return NULL;
-
     config[url_size] = '\0';
     config[size] = '\0';
     *pin = config + url_size + 1;
-    return pkg_repo_hex_valid(*pin) ? component : NULL;
+    if (strlen(config) != url_size || !pkg_repo_hex_valid(*pin))
+        return NULL;
+    return pkg_repo_url_component(config);
 }
 
-static char *pkg_repo_next_field(char *field)
+static const char *pkg_repo_field(const char *field, const char *end, char *out,
+                                  unsigned capacity, char separator)
 {
-    while (*field && *field != ' ')
-        ++field;
-    if (!*field)
+    unsigned size = 0;
+    while (field < end && *field != separator) {
+        if (!*field || size == capacity - 1)
+            return NULL;
+        out[size++] = *field++;
+    }
+    if (field == end || !size)
         return NULL;
-    *field = '\0';
+    out[size] = '\0';
     return field + 1;
 }
 
-static const char *pkg_parse_repo_index(char *index, unsigned long size, const char *name,
-                                        struct pkg_repo_record *record)
+static const char *pkg_parse_repo_index(const char *index, unsigned long size,
+                                        struct pkg_repo_record *records, unsigned *count)
 {
-    if (size < sizeof(PKG_INDEX_HEADER) - 1 ||
+    if (size < sizeof(PKG_INDEX_HEADER) - 1 || size > PKG_INDEX_LIMIT ||
         !pkg_bytes_equal(index, PKG_INDEX_HEADER, sizeof(PKG_INDEX_HEADER) - 1))
         return "pkg: Invalid repository index header.\n";
 
-    char *names[PKG_INDEX_RECORDS];
-    unsigned count = 0;
-    char *end = index + size;
-    char *line = index + sizeof(PKG_INDEX_HEADER) - 1;
+    const char *names[PKG_INDEX_RECORDS];
+    const char *end = index + size;
+    const char *line = index + sizeof(PKG_INDEX_HEADER) - 1;
+    *count = 0;
     while (line < end) {
-        char *newline = line;
-        while (newline < end && *newline && *newline != '\n')
-            ++newline;
-        if (newline == end || *newline != '\n' || count == PKG_INDEX_RECORDS)
-            return "pkg: Invalid repository index entry.\n";
-        *newline = '\0';
-
-        char *version = pkg_repo_next_field(line);
-        if (!version)
-            return "pkg: Invalid repository index entry.\n";
-        char *digest = pkg_repo_next_field(version);
-        if (!digest)
-            return "pkg: Invalid repository index entry.\n";
-        if (!pkg_name_valid(line) || !pkg_version_valid(version) ||
-            newline - digest != PKG_DIGEST_HEX_SIZE - 1 || !pkg_repo_hex_valid(digest))
+        struct pkg_repo_record record = {0};
+        const char *version = pkg_repo_field(line, end, record.name, sizeof(record.name), ' ');
+        const char *digest = version ? pkg_repo_field(version, end, record.version, sizeof(record.version), ' ') : NULL;
+        const char *next = digest ? pkg_repo_field(digest, end, record.digest, sizeof(record.digest), '\n') : NULL;
+        if (!next || *count == PKG_INDEX_RECORDS || !pkg_name_valid(record.name) ||
+            !pkg_version_valid(record.version) || next - digest != PKG_DIGEST_HEX_SIZE ||
+            !pkg_repo_hex_valid(record.digest))
             return "pkg: Invalid repository index entry.\n";
 
-        for (unsigned i = 0; i < count; ++i)
-            if (!strcmp(names[i], line))
+        unsigned name_size = version - line;
+        for (unsigned i = 0; i < *count; ++i)
+            if (pkg_bytes_equal(names[i], line, name_size))
                 return "pkg: Duplicate repository package name.\n";
-        names[count++] = line;
-        if (!strcmp(name, line)) {
-            record->version = version;
-            record->digest = digest;
-        }
-        line = newline + 1;
+        names[*count] = line;
+        if (records)
+            memcpy(&records[*count], &record, sizeof(record));
+        ++*count;
+        line = next;
     }
-    return record->version ? NULL : "pkg: Package not found in repository.\n";
+    return NULL;
+}
+
+static const char *pkg_validate_repo_index(char *index, unsigned long size)
+{
+    unsigned count;
+    return pkg_parse_repo_index(index, size, NULL, &count);
 }
 
 static bool pkg_repo_fetch(const char *url, const char *output, unsigned long limit)
@@ -142,51 +170,135 @@ static bool pkg_repo_fetch(const char *url, const char *output, unsigned long li
     return pid > 0 && process_wait(pid, &status, 0) == pid && status == 0;
 }
 
-static int pkg_install_from_repo(const char *name, const char *index_url, unsigned prefix_size,
-                                 const char *pin, const char *staging_file)
+#include "pkg-signed.h"
+
+static struct pkg_repo_record *pkg_repo_find(struct pkg_repo_install *install, const char *name)
 {
-    if (!pkg_repo_fetch(index_url, staging_file, PKG_INDEX_LIMIT))
+    for (unsigned i = 0; i < install->count; ++i)
+        if (!strcmp(install->records[i].name, name))
+            return &install->records[i];
+    return NULL;
+}
+
+static void pkg_repo_package_path(char path[PKG_REPO_STAGE_SIZE], const char *stage, unsigned slot)
+{
+    memcpy(path, stage, PKG_REPO_STAGE_SIZE);
+    path[sizeof("/.pkg-repo-00/") - 1] = pkg_repo_digits[slot / 16];
+    path[sizeof("/.pkg-repo-00/0") - 1] = pkg_repo_digits[slot % 16];
+    path[sizeof("/.pkg-repo-00/00") - 1] = '\0';
+}
+
+static int pkg_repo_prepare(struct pkg_repo_install *install, const struct pkg_repo_record *record,
+                            struct solin_pkg_install *plan, const char *path)
+{
+    char url[PKG_PACKAGE_URL_SIZE];
+    unsigned long name_size = strlen(record->name), version_size = strlen(record->version);
+    memcpy(url, install->url, install->prefix_size);
+    memcpy(url + install->prefix_size, record->name, name_size);
+    url[install->prefix_size + name_size] = '/';
+    char *version = url + install->prefix_size + name_size + 1;
+    memcpy(version, record->version, version_size);
+    memcpy(version + version_size, "/package.spkg", sizeof("/package.spkg"));
+    if (!pkg_repo_fetch(url, path, PKG_FILE_LIMIT))
+        return pkg_repo_error("pkg: Could not fetch the repository package.\n");
+
+    long size = file_read(path, install->image, PKG_FILE_LIMIT + 1);
+    if (size < 0)
+        return pkg_local_error(size);
+    if (size > PKG_FILE_LIMIT)
+        return pkg_repo_error("pkg: Repository package exceeds the size limit.\n");
+    char digest[PKG_DIGEST_HEX_SIZE];
+    pkg_repo_hash(install->image, size, digest);
+    if (strcmp(digest, record->digest))
+        return pkg_repo_error("pkg: Repository package SHA-256 mismatch.\n");
+
+    struct pkg_package package;
+    const char *error = pkg_parse(install->image, size, &package);
+    if (error)
+        return pkg_repo_error(error);
+    if (strcmp(package.name, record->name) || strcmp(package.version, record->version))
+        return pkg_repo_error("pkg: Repository package name or version mismatch.\n");
+    pkg_prepare_install(plan, &package, path, install->image, size);
+    return 0;
+}
+
+static int pkg_repo_resolve(struct pkg_repo_install *install, struct pkg_repo_record *record)
+{
+    if (record->state == PKG_REPO_VISITING)
+        return pkg_repo_error("pkg: Repository dependency cycle.\n");
+    if (record->state == PKG_REPO_VERIFIED)
+        return 0;
+    if (install->plan_count == SOLIN_PKG_BATCH_LIMIT)
+        return pkg_repo_error("pkg: Repository dependency closure exceeds the package limit.\n");
+
+    unsigned slot = install->plan_count++;
+    char path[PKG_REPO_STAGE_SIZE];
+    pkg_repo_package_path(path, install->stage, slot);
+    struct solin_pkg_install *plan = &install->plans[slot];
+    if (pkg_repo_prepare(install, record, plan, path))
+        return 1;
+
+    record->state = PKG_REPO_VISITING;
+    for (unsigned i = 0; i < plan->dep_count; ++i) {
+        struct pkg_repo_record *dependency = pkg_repo_find(install, plan->deps[i].name);
+        if (!dependency)
+            return pkg_repo_error("pkg: Required package not found in repository.\n");
+        if (strcmp(dependency->version, plan->deps[i].version))
+            return pkg_repo_error("pkg: Required package version mismatch.\n");
+        if (pkg_repo_resolve(install, dependency))
+            return 1;
+    }
+    record->state = PKG_REPO_VERIFIED;
+    return 0;
+}
+
+static int pkg_install_from_index(const char *name, const char *url, unsigned prefix_size,
+                                  const char *index, unsigned long size, const char *stage)
+{
+    struct pkg_repo_install install = {0};
+    install.url = url;
+    install.prefix_size = prefix_size;
+    install.stage = stage;
+    install.records = user_alloc(PKG_INDEX_RECORDS * sizeof(*install.records));
+    if (!install.records)
+        return pkg_repo_error("pkg: Not enough memory to read the repository index.\n");
+    const char *error = pkg_parse_repo_index(index, size, install.records, &install.count);
+    if (error)
+        return pkg_repo_error(error);
+    struct pkg_repo_record *record = pkg_repo_find(&install, name);
+    if (!record)
+        return pkg_repo_error("pkg: Package not found in repository.\n");
+
+    install.plans = user_alloc(SOLIN_PKG_BATCH_LIMIT * sizeof(*install.plans));
+    install.image = user_alloc(PKG_FILE_LIMIT + 1);
+    if (!install.plans || !install.image)
+        return pkg_repo_error("pkg: Not enough memory to resolve repository packages.\n");
+    int result = pkg_repo_resolve(&install, record);
+    if (!result)
+        result = pkg_install_plan(install.plans, install.plan_count);
+    for (unsigned i = 0; i < install.plan_count; ++i) {
+        char path[PKG_REPO_STAGE_SIZE];
+        pkg_repo_package_path(path, stage, i);
+        file_remove(path);
+    }
+    return result;
+}
+
+static int pkg_install_from_repo(const char *name, const char *url, unsigned prefix_size,
+                                 const char *pin, const char *stage)
+{
+    if (!pkg_repo_fetch(url, stage, PKG_INDEX_LIMIT))
         return pkg_repo_error("pkg: Could not fetch the repository index.\n");
 
     unsigned long size;
-    char *index = (char *)pkg_read(staging_file, PKG_INDEX_LIMIT, &size);
+    char *index = (char *)pkg_read(stage, PKG_INDEX_LIMIT, &size);
     if (!index)
         return 1;
     char digest[PKG_DIGEST_HEX_SIZE];
     pkg_repo_hash(index, size, digest);
     if (strcmp(digest, pin))
         return pkg_repo_error("pkg: Repository index SHA-256 mismatch.\n");
-
-    struct pkg_repo_record record = {0};
-    const char *error = pkg_parse_repo_index(index, size, name, &record);
-    if (error)
-        return pkg_repo_error(error);
-
-    char url[PKG_PACKAGE_URL_SIZE];
-    unsigned long name_size = strlen(name), version_size = strlen(record.version);
-    memcpy(url, index_url, prefix_size);
-    memcpy(url + prefix_size, name, name_size);
-    url[prefix_size + name_size] = '/';
-    char *version = url + prefix_size + name_size + 1;
-    memcpy(version, record.version, version_size);
-    memcpy(version + version_size, "/package.spkg", sizeof("/package.spkg"));
-    if (!pkg_repo_fetch(url, staging_file, PKG_FILE_LIMIT))
-        return pkg_repo_error("pkg: Could not fetch the repository package.\n");
-
-    void *image = pkg_read(staging_file, PKG_FILE_LIMIT, &size);
-    if (!image)
-        return 1;
-    pkg_repo_hash(image, size, digest);
-    if (strcmp(digest, record.digest))
-        return pkg_repo_error("pkg: Repository package SHA-256 mismatch.\n");
-
-    struct pkg_package package;
-    error = pkg_parse(image, size, &package);
-    if (error)
-        return pkg_repo_error(error);
-    if (strcmp(package.name, name) || strcmp(package.version, record.version))
-        return pkg_repo_error("pkg: Repository package name or version mismatch.\n");
-    return pkg_install_package(&package);
+    return pkg_install_from_index(name, url, prefix_size, index, size, stage);
 }
 
 static int pkg_install_named(const char *name)
@@ -195,32 +307,23 @@ static int pkg_install_named(const char *name)
         return pkg_repo_error("pkg: Invalid package name.\n");
     char config[PKG_REPO_CONFIG_LIMIT + 1];
     const char *pin;
-    char *component = pkg_read_repo_config(config, &pin);
-    if (!component)
-        return pkg_repo_error("pkg: Expected a repository index URL and SHA-256 in " PKG_REPO_CONFIG ".\n");
-
-    static const char digits[] = "0123456789abcdef";
-    char stage[] = "/.pkg-repo-00/download";
-    char *tag = stage + sizeof("/.pkg-repo-") - 1;
-    char *slash = tag + 2;
-    /* Reserve the directory atomically so concurrent downloads use distinct files. */
-    *slash = '\0';
-    long reserved = SOLIN_FILE_EXISTS;
-    for (unsigned i = 0; i < 256 && reserved == SOLIN_FILE_EXISTS; ++i) {
-        tag[0] = digits[i / 16];
-        tag[1] = digits[i % 16];
-        reserved = file_mkdir(stage);
-    }
-    if (reserved < 0) {
-        print_file_error(reserved);
-        return pkg_repo_error("pkg: Could not reserve a repository staging directory.\n");
+    char *component, *index;
+    unsigned long size;
+    int signed_repo = pkg_signed_index(config, &component, &index, &size);
+    if (signed_repo < 0)
+        return 1;
+    if (!signed_repo) {
+        component = pkg_read_repo_config(config, &pin);
+        if (!component)
+            return pkg_repo_error("pkg: Expected a repository index URL and SHA-256 in " PKG_REPO_CONFIG ".\n");
     }
 
-    *slash = '/';
-    int result = pkg_install_from_repo(name, config, component - config, pin, stage);
-    file_remove(stage);
-    *slash = '\0';
-    file_remove(stage);
+    char stage[] = PKG_REPO_STAGE;
+    if (!pkg_repo_reserve(stage))
+        return 1;
+    int result = signed_repo ? pkg_install_from_index(name, config, component - config, index, size, stage) :
+                               pkg_install_from_repo(name, config, component - config, pin, stage);
+    pkg_repo_release(stage);
     return result;
 }
 

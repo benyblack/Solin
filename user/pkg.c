@@ -1,13 +1,13 @@
-#include "pkg-format.h"
+#include "pkg-bundle.h"
 #include "pkg-local.h"
 #include "pkg-repo.h"
 #include <string.h>
 
 static int usage(void)
 {
-    write_string(2, "Usage: pkg build NAME VERSION ELF OUTPUT | pkg inspect FILE\n"
+    write_string(2, "Usage: pkg build NAME VERSION ELF OUTPUT | pkg build MANIFEST OUTPUT | pkg inspect FILE\n"
                     "       pkg install FILE|NAME | pkg list | pkg remove NAME\n"
-                    "       pkg entry FILE | pkg digest FILE\n");
+                    "       pkg entry FILE | pkg digest FILE | pkg trust URL PUBLIC_KEY | pkg update\n");
     return 1;
 }
 
@@ -25,6 +25,12 @@ int main(int argc, char **argv)
 {
     if (argc < 2)
         return usage();
+    if (argc == 4 && !strcmp(argv[1], "trust"))
+        return pkg_signed_trust(argv[2], argv[3]);
+    if (argc == 2 && !strcmp(argv[1], "update"))
+        return pkg_signed_update();
+    if (argc == 4 && !strcmp(argv[1], "build"))
+        return pkg_build_manifest(argv[2], argv[3]);
     if (argc == 6 && !strcmp(argv[1], "build"))
         return pkg_build(argv[2], argv[3], argv[4], argv[5]);
     if (argc == 2 && !strcmp(argv[1], "list"))

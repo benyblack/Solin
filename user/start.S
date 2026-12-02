@@ -48,6 +48,7 @@ syscall system_poweroff, SOLIN_SYS_POWEROFF
 syscall system_reboot, SOLIN_SYS_REBOOT
 syscall process_info, SOLIN_SYS_PROCESS_INFO
 syscall file_rename, SOLIN_SYS_RENAME
+syscall file_rename_if, SOLIN_SYS_RENAME_IF
 syscall file_check, SOLIN_SYS_FS_CHECK
 syscall kernel_install, SOLIN_SYS_KERNEL_INSTALL
 syscall release_install, SOLIN_SYS_RELEASE_INSTALL
@@ -55,6 +56,8 @@ syscall shell_ready, SOLIN_SYS_SHELL_READY
 syscall package_install, SOLIN_SYS_PKG_INSTALL
 syscall package_remove, SOLIN_SYS_PKG_REMOVE
 syscall package_list, SOLIN_SYS_PKG_LIST
+syscall package_install_batch, SOLIN_SYS_PKG_INSTALL_BATCH
+syscall package_remove_checked, SOLIN_SYS_PKG_REMOVE_CHECKED
 syscall netdev_get_stats, SOLIN_SYS_NETDEV_STATS
 syscall ether_hello_send, SOLIN_SYS_ETHER_HELLO_SEND
 syscall ether_hello_receive, SOLIN_SYS_ETHER_HELLO_RECEIVE

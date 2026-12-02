@@ -24,6 +24,9 @@ long file_remove(const char *path);
 /* Rename replaces the exact destination atomically. Check returns the count
    of allocated filesystem blocks, or a negative error on inconsistency. */
 long file_rename(const char *from, const char *to);
+/* Rename if the target matches the expected file (up to SOLIN_FILE_COMPARE_LIMIT).
+   A null expected pointer requires an absent target. */
+long file_rename_if(const char *from, const char *to, const void *expected, unsigned long size);
 long file_check(void);
 long file_touch(const char *path);
 long system_uptime(void);
@@ -33,9 +36,13 @@ long system_reboot(void);
 long kernel_install(const char *path);
 long release_install(const char *kernel, const char *tools);
 long shell_ready(void);
-/* These calls publish the executable and installed record in one checkpoint. */
+/* Package mutations publish owned files and installed records in one checkpoint. */
 long package_install(const struct solin_pkg_info *info, const void *elf, unsigned long size);
 long package_remove(const struct solin_pkg_info *info);
+/* On SOLIN_FILE_DEPENDENCY, these calls fill the optional blocked record. */
+long package_install_batch(const struct solin_pkg_install *plans, unsigned long count,
+                           struct solin_pkg_info *blocked);
+long package_remove_checked(const struct solin_pkg_info *info, struct solin_pkg_info *blocked);
 /* Returns the number of records copied or a negative file error. */
 long package_list(struct solin_pkg_info *records, unsigned long capacity);
 
@@ -105,6 +112,7 @@ static inline const char *file_error_text(long error)
     case SOLIN_FILE_NOT_EMPTY: return "Directory is not empty.\n";
     case SOLIN_FILE_BUSY: return "Directory is in use.\n";
     case SOLIN_FILE_DIRECTORY_ALIAS: return "Use the directory's own name to remove it.\n";
+    case SOLIN_FILE_CHANGED: return "The destination changed.\n";
     case SOLIN_FD_BAD_FD: return "Bad file descriptor.\n";
     case SOLIN_FD_TABLE_FULL: return "Too many open files.\n";
     case SOLIN_FD_BROKEN_PIPE: return "Broken pipe.\n";

@@ -143,7 +143,7 @@ Type `help` at the `solin#` prompt for shell commands. For an external command s
 | `poweroff` | Shuts down the VM. |
 | `reboot` | Restarts the VM with the same disk. |
 | `cc --user INPUT.c -o PROGRAM` | Compiles a C program and links Solin's startup code, syscall wrappers, and memory routines. |
-| `pkg` | Builds and inspects single-command packages, installs a local archive or a repository package by name, and lists or removes installed commands. |
+| `pkg` | Builds and inspects packages, installs a local archive or resolves exact dependencies from a repository, refreshes signed indexes, and lists or removes installed packages. |
 | `build-userland` | Builds the shell and utilities into `/ubuild/bin` and reuses up-to-date objects and programs. |
 | `release-install KERNEL.elf BIN-DIRECTORY` | Stages a kernel and the required user programs for a matched trial boot. |
 | `as INPUT.S -o OUTPUT.o` | Assembles a source file into an AArch64 ELF relocatable object. |
@@ -267,9 +267,35 @@ solin# pkg list
 greet 1.0
 ```
 
-A `.spkg` holds one Solin ARM64 executable up to 512 KiB. Its 112-byte header carries the command name, version, executable length and a SHA-256 checksum over the metadata and executable. Identical inputs produce identical archives. `pkg inspect` checks the archive and ELF before displaying their details.
+This command builds a version 1 `.spkg` containing one Solin ARM64 executable up to 512 KiB. Its 112-byte header carries the command name, version, executable length and a SHA-256 checksum over the metadata and executable. Identical inputs produce identical archives. `pkg inspect` checks the archive and ELF before displaying their details.
 
 To upgrade, build another archive with the same command name and install it. Solin publishes the executable under `/bin` and its record under `/var/lib/pkg` in one filesystem checkpoint. After an interrupted install, upgrade or removal, the command and its record recover together. Open readers can finish reading the old executable. Installation refuses an existing unrelated command or a reserved name. Use `pkg remove greet` to remove the installed command and its record.
+
+### Install an executable and its data together
+
+The disk ships a second example, `/user/greet-file.c`, which reads `/share/greet/message.txt` each time it runs. Its manifest, `/user/greet.manifest`, gives the package name, version and destinations.
+
+```text
+package greet 2.0
+exec /bin/greet /greet.elf
+data /share/greet/message.txt /message.txt
+```
+
+Build and install it, then try the installed command after reboot.
+
+```text
+solin# cc --user /user/greet-file.c -o /greet.elf
+solin# echo 'Hello from greet 2.0' > /message.txt
+solin# pkg build /user/greet.manifest /greet.spkg
+solin# pkg inspect /greet.spkg
+solin# pkg install /greet.spkg
+Installed greet 2.0.
+solin# reboot
+solin# greet
+Hello from greet 2.0
+```
+
+Version 2 packages support up to eight files and eight exact dependencies. The 512 KiB package body includes the file table, paths, dependencies and contents. Each `exec` row installs a command under `/bin`. Each `data` row installs a file under `/share`. A package can consist entirely of data. Source paths are resolved from the build command’s working directory. Solin creates missing parent directories and tracks ownership of each installed file. Removing the package removes its files and leaves shared directories in place. Version 1 archives and installed records remain usable.
 
 ### Install by name from a second Solin VM
 
@@ -297,6 +323,62 @@ greet 1.0
 ```
 
 The client verifies the index against the saved digest, the downloaded archive against its index entry, and the name and version inside the archive before installation. Each index can list up to 128 distinct commands in 16 KiB, with one version per command. To publish an update, replace the index entry and copy the new index digest to the client through the same trusted channel. HTTP serves the files in cleartext. Interrupted downloads leave the installed command intact. If a VM loses power during a download, a hidden `/.pkg-repo-XX` staging directory can remain. Later downloads skip occupied names.
+
+### Publish an update with an exact dependency
+
+For version 3.0, move the message into a separate package so another program can also depend on it. On the publisher, create two manifests. Each line below starts a new row.
+
+**greet.manifest**
+```text
+package greet 3.0
+exec /bin/greet /greet.elf
+requires greet-data 3.0
+```
+
+**data.manifest**
+```text
+package greet-data 3.0
+data /share/greet/message.txt /message.txt
+```
+
+With the two manifests saved as `/greet.manifest` and `/data.manifest`, run the following in the publisher VM. Use the existing `/site` and `/site/greet` directories from the preceding example.
+
+```text
+solin# cc --user /user/greet-file.c -o /greet.elf
+solin# echo 'greet 3.0' > /message.txt
+solin# mkdir /site/greet/3.0
+solin# mkdir /site/greet-data
+solin# mkdir /site/greet-data/3.0
+solin# pkg build /greet.manifest /site/greet/3.0/package.spkg
+solin# pkg build /data.manifest /site/greet-data/3.0/package.spkg
+solin# echo 'SOLIN-PKG-INDEX 1' > /rows
+solin# pkg entry /site/greet/3.0/package.spkg >> /rows
+solin# pkg entry /site/greet-data/3.0/package.spkg >> /rows
+```
+
+A named install verifies the requested archive and all required versions, then activates up to eight packages together in one filesystem checkpoint. This lets `greet-data` take over the message file from `greet 2.0` during the upgrade. A missing version, a cycle, a changed archive or a file owned by an unrelated package stops the transaction. A local archive can use exact dependencies already installed. `pkg remove greet-data` identifies the package that still requires it.
+
+### Trust a publisher and refresh its signed index
+
+Give the publisher VM a private Ed25519 seed file, `/publisher.seed`, containing 64 lowercase hex digits. Generate a fresh seed on a trusted host with `openssl rand -hex 32`. Keep the seed outside the HTTP server’s directory. On the publisher, print the public key for the client and sign the index. The number is the repository generation.
+
+```text
+solin# pkg-sign public /publisher.seed
+solin# pkg-sign /publisher.seed 1 /rows /site/signed
+```
+
+Copy the **public key** from the publisher’s console through a trusted channel. On the client, replace `PUBLIC_KEY` with that value. These commands use the same HTTP server as the earlier example.
+
+```text
+solin# pkg trust http://10.0.0.2:8080/signed PUBLIC_KEY
+solin# pkg update
+Accepted signed repository generation 1.
+solin# pkg install greet
+solin# greet
+greet 3.0
+```
+
+For each new publication, sign the updated rows using a higher generation. Clients keep the publisher key and use `pkg update` to refresh their index, followed by `pkg install NAME` to install a package from it. The signature covers the format header, generation and full index. Solin saves the accepted signed index and generation together. With that state on disk, an older signed index, different contents at the same generation, or a signature from a different key is rejected even after a cold boot.
 
 ## Build a program from several C files
 
@@ -404,7 +486,7 @@ Updates write changed blocks before publishing a checksummed checkpoint. Two alt
 
 `make run` and `make install` use the Docker volume `solin-data`. Files survive reboot, shutdown, and image rebuilds. To use a separate disk, pass the same `SOLIN_VOLUME=solin-second` to both targets.
 
-The launcher converts earlier disk formats offline, including the previous 64-entry filesystem. It migrates into a temporary image and replaces the original after conversion and installation succeed. Upgrades refresh recognized stock tools and sources, preserve user replacements and deletions, and add the SDK and userland sources. On milestone-12, milestone-15, milestone-18, milestone-21, and milestone-24 disks with a sole, unmodified factory kernel, the launcher stages the new kernel for a trial boot. If your disk already has a custom kernel or a previous kernel slot, boot your updated kernel with `build-kernel`, `kernel-install /kbuild/solin.elf`, and `reboot` before using `release-install`.
+The launcher converts earlier disk formats offline, including the previous 64-entry filesystem. It migrates into a temporary image and replaces the original after conversion and installation succeed. Upgrades refresh recognized stock tools and sources, preserve user replacements and deletions, and add the SDK and userland sources. On milestone-12, milestone-15, milestone-18, milestone-21, milestone-24, and milestone-27 disks with a sole, unmodified factory kernel, the launcher stages the new kernel for a trial boot. If your disk already has a custom kernel or a previous kernel slot, boot your updated kernel with `build-kernel`, `kernel-install /kbuild/solin.elf`, and `reboot` before using `release-install`.
 
 ## How it boots
 
@@ -437,7 +519,13 @@ python3 tests/tcp.py
 python3 tests/network_config.py
 python3 tests/packages.py
 python3 tests/pkg_repo.py
+python3 tests/package_files.py
+python3 tests/package_dependencies.py
+python3 tests/signed_repo.py
+python3 tests/package_publisher.py
 ```
+
+The two signing tests use OpenSSL 3 as an independent implementation. If the default `openssl` is LibreSSL, set `OPENSSL` to the OpenSSL 3 executable before running them.
 
 The milestone test runs two CPU-bound background jobs, interrupts a foreground job, edits and compiles source inside Solin, compares two generations of its compiler byte for byte, and executes a saved program after a cold start. The stream tests copy a 100 KiB binary through a pipeline, verify it byte for byte after reboot, run scripts from disk and standard input, and boot a replacement shell.
 
@@ -445,7 +533,7 @@ The native toolchain tests compare two compiler generations, inspect the ELF obj
 
 The kernel build test edits the banner in Solin, compiles all units, boots a second VM with the resulting ELF, then stages a kernel that hangs before init. It verifies automatic rollback and reads a saved file afterward. With `--regressions`, it runs the earlier suites on fresh disks seeded with the guest-built kernel.
 
-The SDK and userland tests run the guest-built `ls`, check same-second edits and header dependencies, and exercise staged pipelines. The system release test cold-boots a guest-built kernel and shell, then tries a shell that exits before showing a prompt. It also interrupts the filesystem checkpoint that switches `/bin`, then checks the recovered commands and user files. To exercise a milestone-12, milestone-15, milestone-18, milestone-21, or milestone-24 disk upgrade, pass a Docker image built from that release to `python3 tests/system_upgrade.py IMAGE`.
+The SDK and userland tests run the guest-built `ls`, check same-second edits and header dependencies, and exercise staged pipelines. The system release test cold-boots a guest-built kernel and shell, then tries a shell that exits before showing a prompt. It also interrupts the filesystem checkpoint that switches `/bin`, then checks the recovered commands and user files. To exercise a milestone-12, milestone-15, milestone-18, milestone-21, milestone-24, or milestone-27 disk upgrade, pass a Docker image built from that release to `python3 tests/system_upgrade.py IMAGE`.
 
 The networking test connects two disposable VMs, sends Ethernet frames in both directions, rebuilds and boots both kernels inside Solin, and compiles the UDP tools in the guests. It checks full-size binary, odd-length, and empty datagrams, then verifies the packets and checksums from a capture of the private link.
 
@@ -454,3 +542,5 @@ The TCP and HTTP test runs two Solin guests with a private packet relay in a thi
 The network configuration test builds the guest kernel and tools, powers off both VMs, and checks saved static settings at cold boot. It uses a real two-minute DHCP lease and pauses the private DHCP/DNS service through expiry. It also checks DNS errors, hostname-based HTTP, rediscovery, and the renewal and rebinding packets on the wire.
 
 The package tests compile and run two versions of `greet` inside Solin, interrupt package updates at the filesystem checkpoint, and check the recovered versions after cold boots. The repository test serves the packages from a second Solin VM and checks successful installs, interrupted downloads, mismatched names and versions, and incorrect checksums.
+
+The multi-file and dependency tests also interrupt a package checkpoint, check ownership transfer and test a dependency graph whose archives together exceed the process heap. The signing tests compare Solin signatures with OpenSSL, check RFC 8032 verification vectors, and replay an older signed index after cold-booting both publisher and client.

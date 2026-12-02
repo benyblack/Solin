@@ -22,11 +22,15 @@
 #define SOLIN_SYS_PKG_INSTALL 50
 #define SOLIN_SYS_PKG_REMOVE 51
 #define SOLIN_SYS_PKG_LIST 52
+#define SOLIN_SYS_PKG_INSTALL_BATCH 53
+#define SOLIN_SYS_PKG_REMOVE_CHECKED 54
+#define SOLIN_SYS_RENAME_IF 55
 
 #define SOLIN_ARG_MAX 16
 #define SOLIN_PATH_MAX 192
 #define SOLIN_NAME_MAX 32
 #define SOLIN_CWD_MAX 65537
+#define SOLIN_FILE_COMPARE_LIMIT (512 * 1024)
 
 #ifndef __ASSEMBLER__
 #define SOLIN_FILE_SELF (~0u)
@@ -46,10 +50,30 @@ struct solin_file_info {
 
 #define SOLIN_PKG_VERSION_SIZE 32
 #define SOLIN_PKG_LIST_LIMIT 1024
+#define SOLIN_PKG_BATCH_LIMIT 8
+#define SOLIN_PKG_FILE_LIMIT 8
+#define SOLIN_PKG_DEP_LIMIT 8
+#define SOLIN_PKG_DIGEST_SIZE 32
 
 struct solin_pkg_info {
     char name[SOLIN_NAME_MAX];
     char version[SOLIN_PKG_VERSION_SIZE];
+};
+
+struct solin_pkg_file {
+    char path[SOLIN_PATH_MAX];
+    const void *data;
+    unsigned size, offset, kind;
+};
+
+struct solin_pkg_install {
+    struct solin_pkg_info info;
+    /* With a source path, each offset is relative to that SHA-256-verified file. */
+    char source[SOLIN_PATH_MAX];
+    unsigned char source_digest[SOLIN_PKG_DIGEST_SIZE];
+    unsigned file_count, dep_count;
+    struct solin_pkg_info deps[SOLIN_PKG_DEP_LIMIT];
+    struct solin_pkg_file files[SOLIN_PKG_FILE_LIMIT];
 };
 
 enum solin_file_error {
@@ -68,6 +92,8 @@ enum solin_file_error {
     SOLIN_FILE_BUSY = -13,
     SOLIN_FILE_DIRECTORY_ALIAS = -14,
     SOLIN_FILE_ROOT = -15,
+    SOLIN_FILE_DEPENDENCY = -16,
+    SOLIN_FILE_CHANGED = -17,
 };
 #endif
 
