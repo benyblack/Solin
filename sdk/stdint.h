@@ -13,6 +13,7 @@ typedef unsigned long uintptr_t;
 #define UINT64_C(x) x##UL
 #define UINT32_C(x) x##U
 #define UINT16_MAX 65535U
+#define INT32_MAX 2147483647
 #define UINT32_MAX 4294967295U
 #define UINT64_MAX 18446744073709551615UL
 #endif

@@ -307,12 +307,22 @@ signal_checks:
     ldr x0, [sp]
     cbnz x0, fail             // handler's added mask did not escape
 
+    mov x0, #SIGCHLD
+    adr x1, child_info_action
+    mov x2, #0
+    mov x3, #8
+    syscall SYS_RT_SIGACTION
+    cbnz x0, fail
     bl child_exit
     mov x24, x0
 await_signal:
     ldrb w0, [x27]
     cmp w0, #2
     b.ne await_signal         // delivered asynchronously while parent runs
+    adr x1, signaled_pid
+    ldr w0, [x1]
+    cmp w0, w24
+    b.ne fail
     mov x0, #SIGCHLD
     adr x1, ignore_action
     mov x2, #0
@@ -347,6 +357,20 @@ child_exit:
 1:
     ret
 
+signal_info_handler:
+    ldr w3, [x1]             // siginfo_t.si_signo
+    cmp w3, #SIGCHLD
+    b.ne fail
+    ldr w3, [x1, #8]         // siginfo_t.si_code
+    cmp w3, #1               // CLD_EXITED
+    b.ne fail
+    ldr w3, [x1, #24]        // siginfo_t.si_status
+    cbnz w3, fail
+    ldr x3, [x2, #440]       // ucontext_t.uc_mcontext.pc
+    cbz x3, fail
+    ldr w3, [x1, #16]        // siginfo_t.si_pid
+    adr x4, signaled_pid
+    str w3, [x4]
 signal_handler:
     cmp x0, #SIGCHLD
     b.ne fail
@@ -386,8 +410,11 @@ success: .ascii "Linux process checks passed.\n"
 .balign 8
 child_mask: .quad SIGCHLD_BIT
 child_action: .quad signal_handler, 0x14000000, signal_restorer, SIGUSR1_BIT
+child_info_action: .quad signal_info_handler, 0x14000004, signal_restorer, SIGUSR1_BIT
 ignore_action: .quad 1, 0, 0, 0
 
 .bss
 private_word: .space 1
 handled: .space 1
+.balign 4
+signaled_pid: .space 4

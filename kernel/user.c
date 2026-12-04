@@ -73,6 +73,7 @@ enum service_request_state {
     SERVICE_REQUEST_NONE, SERVICE_REQUEST_QUEUED, SERVICE_REQUEST_IN_FLIGHT, SERVICE_REQUEST_REPLIED
 };
 enum { LINUX_SIGINT = 2, LINUX_SIGCHLD = 17 };
+enum { LINUX_SA_SIGINFO = 4, LINUX_SA_RESTORER = 0x04000000, LINUX_SA_RESTART = 0x10000000 };
 #define SIGNAL_BIT(n) (1ul << ((n) - 1))
 #define UNBLOCKABLE (SIGNAL_BIT(9) | SIGNAL_BIT(19))
 
@@ -84,6 +85,9 @@ _Static_assert(sizeof(struct linux_pollfd) == 8, "Linux pollfd ABI");
 
 struct linux_wait {
     uint64_t deadline, signal_mask;
+    uintptr_t futex_address;
+    uint32_t futex_mask;
+    bool futex_woken;
     struct linux_pollfd fds[SOLIN_FD_MAX];
     uint64_t select_sets[3];
     bool active;
@@ -94,7 +98,9 @@ struct process {
     struct fd_table descriptors;
     uintptr_t backing, memory_base;
     struct address_space *tables;
-    struct process *vfork_parent, *vfork_child;
+    struct process *vfork_parent, *vfork_child, *thread_leader;
+    unsigned worker_count;
+    bool leader_exited;
     enum program_abi abi;
     uint64_t pid, parent, group, group_owner, session;
     uint64_t started_ms, user_ticks, system_ticks;
@@ -111,6 +117,7 @@ struct process {
     uintptr_t clear_tid;
     struct user_context signal_return;
     uint64_t signal_return_mask;
+    int32_t signal_child_pid, signal_child_code, signal_child_status;
     bool in_signal_handler;
     unsigned cwd, executable, umask;
     bool blocked, exited, terminal_raw, boot_shell;
@@ -176,22 +183,36 @@ size_t process_memory_reserved(void)
     return BLOCK_SIZE + SOLIN_PROCESS_MAX * LINUX_WINDOW_SIZE + IMAGE_STAGING_SIZE;
 }
 
+static struct process *linux_process(struct process *task)
+{
+    return task->thread_leader ? task->thread_leader : task;
+}
+
+static struct process *linux_memory_process(struct process *task)
+{
+    return linux_process(task->vfork_parent ? task->vfork_parent : task);
+}
+
+static void release_borrowed_memory(struct process *task)
+{
+    size_t slot = task - processes;
+    task->tables = &process_tables[slot];
+    task->backing = POOL_BASE + slot * LINUX_WINDOW_SIZE;
+}
+
 static void release_vfork_memory(struct process *child)
 {
     struct process *parent = child->vfork_parent;
     if (!parent)
         return;
 
-    parent->linux_brk = child->linux_brk;
     parent->vfork_child = NULL;
     if (!parent->exited) {
         parent->context.x[0] = child->pid;
         parent->blocked = false;
     }
 
-    size_t slot = child - processes;
-    child->tables = &process_tables[slot];
-    child->backing = POOL_BASE + slot * LINUX_WINDOW_SIZE;
+    release_borrowed_memory(child);
     child->vfork_parent = NULL;
 }
 
@@ -278,26 +299,30 @@ static void copy_process_memory(struct process *child, const struct process *par
     arch_sync_instructions();
 }
 
-bool user_range(uintptr_t address, size_t bytes, bool writable)
+static bool process_user_range(const struct process *task, uintptr_t address, size_t bytes,
+                               bool writable)
 {
-    if (!current)
-        return false;
     if (!bytes)
         return true;
-    uintptr_t base = current->memory_base;
-    size_t limit = current->abi == PROGRAM_LINUX ? LINUX_WINDOW_SIZE : BLOCK_SIZE;
+    uintptr_t base = task->memory_base;
+    size_t limit = task->abi == PROGRAM_LINUX ? LINUX_WINDOW_SIZE : BLOCK_SIZE;
     if (address < base || address - base >= limit || bytes > limit - (address - base))
         return false;
 
     size_t first = (address - base) / SOLIN_PAGE_SIZE;
     size_t last = (address - base + bytes - 1) / SOLIN_PAGE_SIZE;
     for (size_t page = first; page <= last; ++page) {
-        uint64_t descriptor = current->tables->app[page];
+        uint64_t descriptor = task->tables->app[page];
         if ((descriptor & (TABLE_OR_PAGE | USER)) != (TABLE_OR_PAGE | USER) ||
             (writable && (descriptor & READ_ONLY)))
             return false;
     }
     return true;
+}
+
+bool user_range(uintptr_t address, size_t bytes, bool writable)
+{
+    return current && process_user_range(current, address, bytes, writable);
 }
 
 static uintptr_t user_allocate(size_t bytes)
@@ -414,7 +439,36 @@ static long select_foreground(uint64_t group)
 
 static void stop_service_tree(uint64_t root);
 
-static void finish(struct process *process, int status)
+/* One CPU handles syscall entry, value comparison and wait registration
+   without another user task running in between. MAP_SHARED is unsupported. */
+static unsigned linux_futex_wake(const struct process *owner, uintptr_t address,
+                                 unsigned limit, uint32_t mask)
+{
+    unsigned count = 0;
+    for (unsigned i = 0; i < SOLIN_PROCESS_MAX && count < limit; ++i) {
+        struct process *p = &processes[i];
+        struct linux_wait *wait = &p->linux_wait;
+        if (p->pid && !p->exited && p->blocked && p->tables == owner->tables &&
+            p->context.x[8] == LINUX_SYS_FUTEX && wait->active && !wait->futex_woken &&
+            wait->futex_address == address && (wait->futex_mask & mask)) {
+            wait->futex_woken = true;
+            ++count;
+        }
+    }
+    return count;
+}
+
+static void clear_linux_tid(struct process *task)
+{
+    uintptr_t address = task->clear_tid;
+    if (address && process_user_range(task, address, sizeof(uint32_t), true)) {
+        memset(backing_address(task, address), 0, sizeof(uint32_t));
+        linux_futex_wake(task, address, 1, UINT32_MAX);
+    }
+    task->clear_tid = 0;
+}
+
+static void finish_process(struct process *process, int status)
 {
     if (process->pid == 1 || process->boot_shell)
         kernel_boot_shell_lost();
@@ -423,11 +477,15 @@ static void finish(struct process *process, int status)
     if (parent && parent->abi == PROGRAM_LINUX) {
         uint64_t handler = parent->linux_sigactions[LINUX_SIGCHLD - 1][0];
         auto_reap = handler == 1; /* Explicit SIG_IGN. */
-        if (handler > 1)
+        if (handler > 1) {
             parent->linux_pending_signals |= SIGNAL_BIT(LINUX_SIGCHLD);
+            parent->signal_child_pid = process->pid;
+            parent->signal_child_code = process->termination_signal ? 2 : 1; /* CLD_KILLED/EXITED. */
+            parent->signal_child_status = process->termination_signal ? process->termination_signal :
+                                          status & 255;
+        }
     }
-    if (process == current && process->clear_tid && user_range(process->clear_tid, 4, true))
-        memset((void *)process->clear_tid, 0, 4);
+    clear_linux_tid(process);
     release_vfork_memory(process);
     process->status = status;
     process->exited = true;
@@ -462,6 +520,48 @@ static void finish(struct process *process, int status)
     release_foreground(process->group);
     if (auto_reap || !process->parent || !find_process(process->parent))
         process->pid = 0;
+}
+
+static void finish_linux_worker(struct process *worker)
+{
+    struct process *leader = worker->thread_leader;
+    clear_linux_tid(worker);
+    --leader->worker_count;
+    release_borrowed_memory(worker);
+    worker->thread_leader = NULL;
+    worker->pid = 0;
+}
+
+static void finish(struct process *task, int status)
+{
+    struct process *leader = linux_process(task);
+    if (task->termination_signal)
+        leader->termination_signal = task->termination_signal;
+    if (leader->worker_count) {
+        for (unsigned i = 0; i < SOLIN_PROCESS_MAX; ++i) {
+            struct process *worker = &processes[i];
+            if (worker->pid && worker->thread_leader == leader)
+                finish_linux_worker(worker);
+        }
+    }
+    finish_process(leader, status);
+}
+
+static void linux_exit_thread(struct process *task, int status)
+{
+    struct process *leader = linux_process(task);
+    if (task != leader) {
+        finish_linux_worker(task);
+        if (leader->leader_exited && !leader->worker_count)
+            finish_process(leader, leader->status);
+    } else if (leader->worker_count) {
+        clear_linux_tid(leader);
+        leader->status = status;
+        leader->leader_exited = true;
+        leader->blocked = true;
+    } else {
+        finish_process(leader, status);
+    }
 }
 
 static void stop_service_tree(uint64_t root)
@@ -499,11 +599,27 @@ static void service_console(void)
         console_print("^C\n");
     for (unsigned i = 0; i < SOLIN_PROCESS_MAX; ++i) {
         struct process *p = &processes[i];
-        if (!p->pid || p->group != group || p->exited)
+        if (!p->pid || p->group != group || p->exited || p->thread_leader)
             continue;
         if (p->abi == PROGRAM_LINUX) {
-            if (p->linux_sigactions[LINUX_SIGINT - 1][0] != 1)
-                p->linux_pending_signals |= SIGNAL_BIT(LINUX_SIGINT);
+            if (p->linux_sigactions[LINUX_SIGINT - 1][0] == 1)
+                continue;
+            uint64_t interrupt = SIGNAL_BIT(LINUX_SIGINT);
+            struct process *recipient = p;
+            if (p->worker_count && (p->leader_exited || (p->linux_signal_mask & interrupt))) {
+                for (unsigned j = 0; j < SOLIN_PROCESS_MAX; ++j) {
+                    struct process *worker = &processes[j];
+                    if (!worker->pid || worker->thread_leader != p)
+                        continue;
+                    if (!(worker->linux_signal_mask & interrupt)) {
+                        recipient = worker;
+                        break;
+                    }
+                    if (p->leader_exited)
+                        recipient = worker;
+                }
+            }
+            recipient->linux_pending_signals |= interrupt;
         } else {
             finish(p, SOLIN_PROCESS_INTERRUPTED);
         }
@@ -528,7 +644,7 @@ static struct process *wait_child(const struct process *parent, uint64_t pid, ui
     *has_child = false;
     for (unsigned i = 0; i < SOLIN_PROCESS_MAX; ++i) {
         struct process *p = &processes[i];
-        if (p->pid && p->parent == parent->pid && (!pid || p->pid == pid) &&
+        if (p->pid && !p->thread_leader && p->parent == parent->pid && (!pid || p->pid == pid) &&
             (!group || p->group == group)) {
             *has_child = true;
             if (p->exited)
@@ -829,7 +945,7 @@ void procfs_system_get(struct procfs_system_info *info)
 
 uint64_t procfs_process_pid(unsigned slot)
 {
-    return slot < SOLIN_PROCESS_MAX ? processes[slot].pid : 0;
+    return slot < SOLIN_PROCESS_MAX && !processes[slot].thread_leader ? processes[slot].pid : 0;
 }
 
 static unsigned process_page_count(const struct process *p)
@@ -842,7 +958,7 @@ size_t procfs_unused_process_kib(void)
     size_t unused = SOLIN_PROCESS_MAX * LINUX_WINDOW_SIZE / SOLIN_PAGE_SIZE;
     for (unsigned i = 0; i < SOLIN_PROCESS_MAX; ++i) {
         const struct process *p = &processes[i];
-        if (!p->pid || p->exited)
+        if (!p->pid || p->exited || p->thread_leader || p->vfork_parent)
             continue;
         unsigned pages = process_page_count(p);
         for (unsigned j = 0; j < pages; ++j)
@@ -951,19 +1067,21 @@ static void process_report(void)
 
 const char *process_lookup(const char *name, bool directory_suffix, struct path *path)
 {
-    return store_lookup_at(current ? current->cwd : ROOT_SLOT, name, directory_suffix, path);
+    return store_lookup_at(current ? linux_process(current)->cwd : ROOT_SLOT,
+                           name, directory_suffix, path);
 }
 
 const char *process_follow(const char *name, bool directory_suffix, struct path *path)
 {
-    return store_follow_at(current ? current->cwd : ROOT_SLOT, name, directory_suffix, path);
+    return store_follow_at(current ? linux_process(current)->cwd : ROOT_SLOT,
+                           name, directory_suffix, path);
 }
 
 bool process_uses_directory(unsigned slot)
 {
     for (unsigned i = 0; i < SOLIN_PROCESS_MAX; ++i) {
         const struct process *p = &processes[i];
-        if (p->pid && !p->exited && p->cwd == slot)
+        if (p->pid && !p->thread_leader && !p->exited && p->cwd == slot)
             return true;
     }
     return false;
@@ -975,7 +1093,7 @@ bool process_uses_directory_tree(unsigned slot)
         return false;
     for (unsigned i = 0; i < SOLIN_PROCESS_MAX; ++i) {
         const struct process *p = &processes[i];
-        if (p->pid && !p->exited)
+        if (p->pid && !p->thread_leader && !p->exited)
             for (unsigned dir = p->cwd; dir < FILE_COUNT; dir = store_parent(dir))
                 if (dir == slot)
                     return true;
@@ -995,7 +1113,7 @@ bool process_uses_executable(unsigned slot)
 
 uint64_t process_current_pid(void)
 {
-    return current ? current->pid : 0;
+    return current ? linux_process(current)->pid : 0;
 }
 
 static long process_chdir(uintptr_t address)
@@ -1338,6 +1456,9 @@ static long spawn_program(unsigned slot, unsigned argc, const char *const argv[]
     process->alarm_deadline = 0;
     process->ping = (struct ipv4_ping_state){0};
     process->legacy_written = 0;
+    process->thread_leader = NULL;
+    process->worker_count = 0;
+    process->leader_exited = false;
     process->blocked = false;
     process->exited = false;
     process->termination_signal = 0;
@@ -1454,68 +1575,105 @@ static long legacy_write(uintptr_t address, size_t count)
 
 static long linux_clone(const struct user_context *frame)
 {
-    enum { CLONE_VM = 0x100, CLONE_VFORK = 0x4000 };
-    bool vfork = frame->x[0] == (CLONE_VM | CLONE_VFORK | LINUX_SIGCHLD);
-    /* AArch64 musl uses fork for a private copy and this vfork form for posix_spawn. */
-    if (current->vfork_parent ||
-        (!vfork && (frame->x[0] != LINUX_SIGCHLD || frame->x[1])))
-        return -LINUX_EINVAL;
+    enum {
+        CLONE_VM = 0x00000100, CLONE_FS = 0x00000200, CLONE_FILES = 0x00000400,
+        CLONE_SIGHAND = 0x00000800, CLONE_VFORK = 0x00004000, CLONE_THREAD = 0x00010000,
+        CLONE_SYSVSEM = 0x00040000, CLONE_SETTLS = 0x00080000, CLONE_PARENT_SETTID = 0x00100000,
+        CLONE_CHILD_CLEARTID = 0x00200000, CLONE_DETACHED = 0x00400000,
+        CLONE_CHILD_SETTID = 0x01000000,
+    };
+    const uint64_t sharing = CLONE_VM | CLONE_FS | CLONE_FILES | CLONE_SIGHAND | CLONE_THREAD;
+    const uint64_t thread_flags = sharing | CLONE_SYSVSEM | CLONE_SETTLS | CLONE_PARENT_SETTID |
+                                  CLONE_CHILD_CLEARTID | CLONE_DETACHED | CLONE_CHILD_SETTID;
+    uint64_t flags = frame->x[0];
+    bool thread = (flags & sharing) == sharing && !(flags & ~thread_flags);
+    bool vfork = flags == (CLONE_VM | CLONE_VFORK | LINUX_SIGCHLD);
+    struct process *leader = linux_process(current);
 
-    struct process *child = available_process(current->service_root != 0);
+    /* Support the fully shared pthread form and the existing process-creation forms. */
+    if (current->vfork_parent || (vfork && current != leader) ||
+        (!thread && !vfork && (flags != LINUX_SIGCHLD || frame->x[1])))
+        return -LINUX_EINVAL;
+    if (thread) {
+        if (!frame->x[1] || frame->x[1] % 16)
+            return -LINUX_EINVAL;
+        if (!user_range(frame->x[1] - 16, 16, true) ||
+            ((flags & CLONE_PARENT_SETTID) && !user_range(frame->x[2], sizeof(uint32_t), true)) ||
+            ((flags & CLONE_CHILD_SETTID) && !user_range(frame->x[4], sizeof(uint32_t), true)))
+            return -LINUX_EFAULT;
+    }
+
+    struct process *child = available_process(leader->service_root != 0);
     if (!child)
         return -LINUX_EAGAIN;
     *child = (struct process){
         .context = *frame,
         .backing = child->backing,
         .tables = child->tables,
-        .parent = current->pid,
-        .group = current->group,
-        .group_owner = current->group_owner,
-        .session = current->session,
-        .service_root = current->service_root,
+        .parent = thread ? leader->parent : leader->pid,
+        .group = leader->group,
+        .group_owner = leader->group_owner,
+        .session = leader->session,
+        .service_root = leader->service_root,
         .linux_signal_mask = current->linux_signal_mask,
         .signal_return = current->signal_return,
         .signal_return_mask = current->signal_return_mask,
         .in_signal_handler = current->in_signal_handler,
-        .cwd = current->cwd,
-        .umask = current->umask,
-        .executable = current->executable,
-        .terminal_raw = current->terminal_raw,
-        .argv_start = current->argv_start,
-        .argv_size = current->argv_size,
+        .cwd = leader->cwd,
+        .umask = leader->umask,
+        .executable = leader->executable,
+        .terminal_raw = leader->terminal_raw,
+        .argv_start = leader->argv_start,
+        .argv_size = leader->argv_size,
     };
     child->context.x[0] = 0;
-    memcpy(child->name, current->name, sizeof(child->name));
-    memcpy(child->linux_sigactions, current->linux_sigactions, sizeof(child->linux_sigactions));
-    if (vfork) {
-        child->vfork_parent = current;
-        current->vfork_child = child;
-        child->abi = current->abi;
-        child->tables = current->tables;
-        child->backing = current->backing;
-        child->memory_base = current->memory_base;
-        child->linux_brk_start = current->linux_brk_start;
-        child->linux_brk = current->linux_brk;
-        child->linux_mmap_start = current->linux_mmap_start;
+    memcpy(child->name, leader->name, sizeof(child->name));
+    if (thread || vfork) {
+        child->abi = leader->abi;
+        child->tables = leader->tables;
+        child->backing = leader->backing;
+        child->memory_base = leader->memory_base;
         if (frame->x[1])
             child->context.sp = frame->x[1];
     } else {
-        copy_process_memory(child, current);
+        copy_process_memory(child, leader);
     }
-    fd_clone(&child->descriptors, &current->descriptors);
+
     child->pid = next_pid++;
     child->started_ms = uptime_millis();
-    return vfork ? PROCESS_WAIT_BLOCKED : (long)child->pid;
+    if (thread) {
+        uint32_t tid = child->pid;
+        child->thread_leader = leader;
+        if (flags & CLONE_SETTLS)
+            child->context.tpidr = frame->x[3];
+        if (flags & CLONE_CHILD_CLEARTID)
+            child->clear_tid = frame->x[4];
+        if (flags & CLONE_PARENT_SETTID)
+            memcpy((void *)frame->x[2], &tid, sizeof(tid));
+        if (flags & CLONE_CHILD_SETTID)
+            memcpy((void *)frame->x[4], &tid, sizeof(tid));
+        ++leader->worker_count;
+        return child->pid;
+    }
+
+    memcpy(child->linux_sigactions, leader->linux_sigactions, sizeof(child->linux_sigactions));
+    fd_clone(&child->descriptors, &leader->descriptors);
+    if (vfork) {
+        child->vfork_parent = current;
+        current->vfork_child = child;
+        return PROCESS_WAIT_BLOCKED;
+    }
+    return child->pid;
 }
 
-static struct process *linux_wait_child(const struct process *parent, int32_t selector,
+static struct process *linux_wait_child(struct process *parent, int32_t selector,
                                        bool *has_child)
 {
     uint64_t pid = selector > 0 ? (uint64_t)selector : 0;
     uint64_t group = selector < -1 ? (uint64_t)-(int64_t)selector : 0;
     if (!selector)
         group = parent->group;
-    return wait_child(parent, pid, group, has_child);
+    return wait_child(linux_process(parent), pid, group, has_child);
 }
 
 static long linux_wait4(int32_t selector, uintptr_t status, unsigned int options, uintptr_t rusage)
@@ -1601,6 +1759,8 @@ static long linux_exec_vector(uintptr_t vector, const char *args[SOLIN_ARG_MAX],
 
 static long linux_execve(struct user_context *frame)
 {
+    if (current->thread_leader || current->worker_count)
+        return -LINUX_EBUSY;
     uintptr_t name = frame->x[0];
     struct path path;
     long result = linux_executable_path(&current->descriptors, current->cwd, name, &path);
@@ -1679,7 +1839,7 @@ static void linux_protect_pages(uintptr_t start, size_t bytes, unsigned prot)
 
 static uintptr_t linux_available_mapping(uintptr_t hint, size_t bytes, uintptr_t limit)
 {
-    uintptr_t begin = current->linux_mmap_start;
+    uintptr_t begin = linux_memory_process(current)->linux_mmap_start;
     hint = program_page_start(hint);
     if (hint >= begin && linux_memory_range(hint, bytes, limit) &&
         linux_pages_all(hint, bytes, false))
@@ -1729,7 +1889,7 @@ static long linux_mmap(uintptr_t address, size_t length, unsigned prot, unsigned
     long file_bytes = 0;
     if (!(flags & LINUX_MAP_ANONYMOUS)) {
         size_t capacity = bytes < FILE_MAX ? bytes : FILE_MAX;
-        file_bytes = fd_file_pread(&current->descriptors, fd, staging, capacity, offset);
+        file_bytes = fd_file_pread(&linux_process(current)->descriptors, fd, staging, capacity, offset);
         if (file_bytes < 0)
             return linux_file_result(file_bytes);
     }
@@ -1767,28 +1927,89 @@ static long linux_munmap(uintptr_t address, size_t length)
 
 static uintptr_t linux_brk(uintptr_t end)
 {
-    const uintptr_t limit = (current->linux_brk_start + BLOCK_SIZE - 1) & ~(BLOCK_SIZE - 1);
-    if (end < current->linux_brk_start || end > limit)
-        return current->linux_brk;
+    struct process *owner = linux_memory_process(current);
+    const uintptr_t limit = (owner->linux_brk_start + BLOCK_SIZE - 1) & ~(BLOCK_SIZE - 1);
+    if (end < owner->linux_brk_start || end > limit)
+        return owner->linux_brk;
 
-    uintptr_t old_page_end = program_page_end(current->linux_brk);
+    uintptr_t old_page_end = program_page_end(owner->linux_brk);
     uintptr_t new_page_end = program_page_end(end);
     if (new_page_end > old_page_end) {
         size_t bytes = new_page_end - old_page_end;
         if (!linux_pages_all(old_page_end, bytes, false))
-            return current->linux_brk;
+            return owner->linux_brk;
         map_pages(current, old_page_end, bytes, true, false);
         arch_invalidate_translations();
     } else if (new_page_end < old_page_end) {
         linux_clear_pages(new_page_end, old_page_end - new_page_end);
     }
-    current->linux_brk = end;
+    owner->linux_brk = end;
     return end;
 }
 
 static uint64_t linux_pending(const struct process *p, uint64_t mask)
 {
     return p->in_signal_handler ? 0 : p->linux_pending_signals & ~mask;
+}
+
+struct linux_signal_frame {
+    struct {
+        int32_t number, error, code, padding;
+        int32_t pid, uid, status;
+        unsigned char reserved[100];
+    } info;
+    struct {
+        uint64_t flags, link, stack_pointer;
+        int32_t stack_flags, stack_padding;
+        uint64_t stack_size, signal_mask;
+        unsigned char signal_mask_padding[120];
+        struct {
+            uint64_t fault_address, x[31], sp, pc, pstate;
+            _Alignas(16) union {
+                unsigned char reserved[4096];
+                struct {
+                    uint32_t magic, size, fpsr, fpcr;
+                    uint64_t registers[64];
+                } simd;
+            };
+        } context;
+    } ucontext;
+};
+_Static_assert(offsetof(struct linux_signal_frame, ucontext) == 128 &&
+               offsetof(struct linux_signal_frame, ucontext.context) == 304 &&
+               offsetof(struct linux_signal_frame, ucontext.context.reserved) == 592,
+               "ARM64 Linux siginfo and ucontext layout");
+
+static bool linux_signal_arguments(struct user_context *frame, unsigned number)
+{
+    uintptr_t sp = (frame->sp - sizeof(struct linux_signal_frame)) & ~(uintptr_t)15;
+    if (!user_range(sp, sizeof(struct linux_signal_frame), true))
+        return false;
+    struct linux_signal_frame *signal = (void *)sp;
+    memset(signal, 0, sizeof(*signal));
+    signal->info.number = number;
+    if (number == LINUX_SIGCHLD) {
+        signal->info.code = current->signal_child_code;
+        signal->info.pid = current->signal_child_pid;
+        signal->info.status = current->signal_child_status;
+    } else {
+        signal->info.code = 128; /* SI_KERNEL for a terminal-generated SIGINT. */
+    }
+    signal->ucontext.stack_flags = 2; /* SS_DISABLE: no alternate stack is installed. */
+    signal->ucontext.signal_mask = current->linux_signal_mask;
+    memcpy(signal->ucontext.context.x, frame->x, sizeof(frame->x));
+    signal->ucontext.context.sp = frame->sp;
+    signal->ucontext.context.pc = frame->pc;
+    signal->ucontext.context.pstate = frame->pstate;
+    signal->ucontext.context.simd.magic = 0x46508001;
+    signal->ucontext.context.simd.size = sizeof(signal->ucontext.context.simd);
+    signal->ucontext.context.simd.fpcr = frame->fpcr;
+    signal->ucontext.context.simd.fpsr = frame->fpsr;
+    memcpy(signal->ucontext.context.simd.registers, frame->simd, sizeof(frame->simd));
+    frame->sp = sp;
+    frame->x[1] = (uintptr_t)&signal->info;
+    frame->x[2] = (uintptr_t)&signal->ucontext;
+    return true;
 }
 
 /* Musl uses a SA_RESTORER trampoline to return through rt_sigreturn. */
@@ -1805,7 +2026,7 @@ static bool deliver_linux_signal(struct user_context *frame)
     unsigned number = pending & SIGNAL_BIT(LINUX_SIGINT) ? LINUX_SIGINT : LINUX_SIGCHLD;
     uint64_t bit = SIGNAL_BIT(number);
     current->linux_pending_signals &= ~bit;
-    const uint64_t *action = current->linux_sigactions[number - 1];
+    const uint64_t *action = linux_process(current)->linux_sigactions[number - 1];
     if (action[0] == 0 && number == LINUX_SIGINT) {
         current->termination_signal = number;
         finish(current, SOLIN_PROCESS_INTERRUPTED);
@@ -1815,6 +2036,11 @@ static bool deliver_linux_signal(struct user_context *frame)
         return true;
     current->signal_return = *frame;
     current->signal_return_mask = current->linux_signal_mask;
+    if ((action[1] & LINUX_SA_SIGINFO) && !linux_signal_arguments(frame, number)) {
+        current->termination_signal = 11; /* SIGSEGV */
+        finish(current, SOLIN_PROCESS_INTERRUPTED);
+        return false;
+    }
     current->in_signal_handler = true;
     current->linux_signal_mask = (mask & ~UNBLOCKABLE) | action[3] | bit;
     frame->pc = action[0];
@@ -1833,13 +2059,13 @@ static long linux_sigaction(uint64_t number, uintptr_t set, uintptr_t old, size_
         return -LINUX_EFAULT;
     if (set) {
         memcpy(replacement, (void *)set, sizeof(replacement));
-        /* One-argument handlers, restorer and restart semantics. */
-        if (replacement[0] > 1 && (!(replacement[1] & 0x04000000) ||
-            (replacement[1] & ~0x14000000ul) || !replacement[2]))
+        const uint64_t supported = LINUX_SA_SIGINFO | LINUX_SA_RESTORER | LINUX_SA_RESTART;
+        if (replacement[0] > 1 && (!(replacement[1] & LINUX_SA_RESTORER) ||
+            (replacement[1] & ~supported) || !replacement[2]))
             return -LINUX_EINVAL;
         replacement[3] &= ~UNBLOCKABLE;
     }
-    uint64_t *action = current->linux_sigactions[number - 1];
+    uint64_t *action = linux_process(current)->linux_sigactions[number - 1];
     if (old)
         memcpy((void *)old, action, sizeof(replacement));
     if (set) {
@@ -1877,11 +2103,22 @@ static long linux_terminal_ioctl(int fd, unsigned command, uintptr_t address)
 {
     enum {
         TCGETS = 0x5401, TCSETS = 0x5402, TCSETSW = 0x5403, TCSETSF = 0x5404,
-        TCFLSH = 0x540b, TIOCGWINSZ = 0x5413,
+        TCFLSH = 0x540b, TIOCGWINSZ = 0x5413, FIONBIO = 0x5421,
     };
+    struct fd_table *descriptors = &linux_process(current)->descriptors;
     struct fd_info info;
-    if (fd_get_info(&current->descriptors, fd, &info) < 0)
+    if (fd_get_info(descriptors, fd, &info) < 0)
         return -LINUX_EBADF;
+    if (command == FIONBIO) {
+        int enabled;
+        if (!user_range(address, sizeof(enabled), false))
+            return -LINUX_EFAULT;
+        memcpy(&enabled, (const void *)address, sizeof(enabled));
+        unsigned flags = fd_get_flags(descriptors, fd);
+        fd_set_flags(descriptors, fd,
+                     enabled ? flags | FD_NONBLOCK : flags & ~FD_NONBLOCK);
+        return 0;
+    }
     if (info.type != FD_TERMINAL)
         return -LINUX_ENOTTY;
 
@@ -1944,8 +2181,87 @@ static long linux_wait_deadline(uintptr_t timeout, uint64_t *deadline)
     return 0;
 }
 
-static void linux_wait_remaining(uintptr_t result, uint64_t deadline, uint64_t now)
+static long linux_futex_deadline(uintptr_t timeout, bool absolute, bool realtime, uint64_t *deadline)
 {
+    if (!absolute)
+        return linux_wait_deadline(timeout, deadline);
+    struct linux_timespec ts;
+    if (!user_range(timeout, sizeof(ts), false))
+        return -LINUX_EFAULT;
+    memcpy(&ts, (const void *)timeout, sizeof(ts));
+    if (ts.seconds < 0 || ts.nanoseconds < 0 || ts.nanoseconds >= 1000000000)
+        return -LINUX_EINVAL;
+    uint64_t origin = 0;
+    if (realtime) {
+        ts.seconds -= wall_seconds();
+        if (ts.seconds < 0)
+            return -LINUX_ETIMEDOUT;
+        origin = timer_ticks();
+    }
+    uint64_t hz = timer_frequency();
+    uint64_t fraction = ((uint64_t)ts.nanoseconds * hz + 999999999) / 1000000000;
+    *deadline = (uint64_t)ts.seconds > (UINT64_MAX - origin - fraction) / hz ? UINT64_MAX :
+                origin + (uint64_t)ts.seconds * hz + fraction;
+    return *deadline <= timer_ticks() ? -LINUX_ETIMEDOUT : 0;
+}
+
+static long linux_futex(const uint64_t a[6])
+{
+    enum { WAIT = 0, WAKE = 1, WAIT_BITSET = 9, WAKE_BITSET = 10,
+           PRIVATE = 128, CLOCK_REALTIME = 256 };
+    unsigned op = (unsigned)a[1] & ~(PRIVATE | CLOCK_REALTIME);
+    if ((op != WAIT && op != WAKE && op != WAIT_BITSET && op != WAKE_BITSET) ||
+        ((a[1] & CLOCK_REALTIME) && op != WAIT_BITSET))
+        return -LINUX_ENOSYS;
+    uint32_t mask = op == WAIT_BITSET || op == WAKE_BITSET ? (uint32_t)a[5] : UINT32_MAX;
+    struct linux_wait *wait = &current->linux_wait;
+    if (!wait->active) {
+        if ((a[0] & 3) || !mask)
+            return -LINUX_EINVAL;
+        if (!user_range(a[0], sizeof(uint32_t), false))
+            return -LINUX_EFAULT;
+        if (op == WAKE || op == WAKE_BITSET)
+            return linux_futex_wake(current, a[0], (uint32_t)a[2], mask);
+        uint32_t value;
+        memcpy(&value, (const void *)a[0], sizeof(value));
+        if (value != (uint32_t)a[2])
+            return -LINUX_EAGAIN;
+        uint64_t deadline = 0;
+        if (a[3]) {
+            long result = linux_futex_deadline(a[3], op == WAIT_BITSET,
+                                               (a[1] & CLOCK_REALTIME) != 0, &deadline);
+            if (result < 0)
+                return result;
+        }
+        wait->futex_address = a[0];
+        wait->futex_mask = mask;
+        wait->futex_woken = false;
+        wait->signal_mask = current->linux_signal_mask;
+        wait->deadline = deadline;
+        wait->active = true;
+    }
+    long result = 0;
+    if (!wait->futex_woken) {
+        uint64_t pending = linux_pending(current, wait->signal_mask);
+        if (pending) {
+            current->linux_wait_signal = pending;
+            result = -LINUX_EINTR;
+        } else if (wait->deadline && timer_ticks() >= wait->deadline) {
+            result = -LINUX_ETIMEDOUT;
+        } else {
+            return SOLIN_FD_BLOCKED;
+        }
+    }
+    wait->active = false;
+    return result;
+}
+
+static bool linux_wait_remaining(uintptr_t result, uint64_t deadline, uint64_t now)
+{
+    if (!result)
+        return true;
+    if (!user_range(result, sizeof(struct linux_timespec), true))
+        return false;
     uint64_t ticks = deadline > now ? deadline - now : 0;
     uint64_t frequency = timer_frequency();
     const struct linux_timespec remaining = {
@@ -1953,6 +2269,7 @@ static void linux_wait_remaining(uintptr_t result, uint64_t deadline, uint64_t n
         (ticks % frequency) * 1000000000 / frequency,
     };
     memcpy((void *)result, &remaining, sizeof(remaining));
+    return true;
 }
 
 static bool linux_wait_expired(const struct process *p)
@@ -1963,10 +2280,11 @@ static bool linux_wait_expired(const struct process *p)
 static unsigned linux_poll_events(struct process *p, size_t count)
 {
     bool console_input = p->group == foreground_group;
+    struct fd_table *descriptors = &linux_process(p)->descriptors;
     struct linux_pollfd *entries = p->linux_wait.fds;
     unsigned ready = 0;
     for (size_t i = 0; i < count; ++i) {
-        entries[i].revents = fd_linux_poll(&p->descriptors, entries[i].fd, entries[i].events,
+        entries[i].revents = fd_linux_poll(descriptors, entries[i].fd, entries[i].events,
                                           console_input);
         ready += entries[i].revents != 0;
     }
@@ -1981,6 +2299,7 @@ static unsigned linux_select_events(struct process *p, uint64_t ready_sets[3])
         LINUX_POLLOUT | LINUX_POLLERR,
         LINUX_POLLPRI,
     };
+    struct fd_table *descriptors = &linux_process(p)->descriptors;
     unsigned ready = 0;
     for (unsigned fd = 0; fd < SOLIN_FD_MAX; ++fd) {
         uint64_t bit = 1ul << fd;
@@ -1991,7 +2310,7 @@ static unsigned linux_select_events(struct process *p, uint64_t ready_sets[3])
         }
         if (!events)
             continue;
-        unsigned available = fd_linux_poll(&p->descriptors, fd, events, p->group == foreground_group);
+        unsigned available = fd_linux_poll(descriptors, fd, events, p->group == foreground_group);
         for (unsigned i = 0; i < 3; ++i) {
             if (!(events & interest[i]) || !(available & report[i]))
                 continue;
@@ -2051,7 +2370,8 @@ static long linux_pselect(const uint64_t args[6])
         if (requested >> SOLIN_FD_MAX)
             return -LINUX_EBADF;
         for (unsigned fd = 0; fd < SOLIN_FD_MAX; ++fd) {
-            if ((requested & (1ul << fd)) && fd_get_flags(&current->descriptors, fd) < 0)
+            if ((requested & (1ul << fd)) &&
+                fd_get_flags(&linux_process(current)->descriptors, fd) < 0)
                 return -LINUX_EBADF;
         }
         wait->active = true;
@@ -2066,16 +2386,20 @@ static long linux_pselect(const uint64_t args[6])
         if (!pending)
             return SOLIN_FD_BLOCKED;
     }
+    /* A sibling can change these mappings while this thread is blocked. */
+    wait->active = false;
     if (!pending) {
         for (unsigned i = 0; i < 3; ++i) {
-            if (count && args[i + 1])
+            if (count && args[i + 1]) {
+                if (!user_range(args[i + 1], sizeof(uint64_t), true))
+                    return -LINUX_EFAULT;
                 memcpy((void *)args[i + 1], &ready_sets[i], sizeof(uint64_t));
+            }
         }
     }
-    if (timeout)
-        linux_wait_remaining(timeout, wait->deadline, now);
+    if (!linux_wait_remaining(timeout, wait->deadline, now))
+        return -LINUX_EFAULT;
     current->linux_wait_signal = pending;
-    wait->active = false;
     return pending ? -LINUX_EINTR : (long)ready;
 }
 
@@ -2113,13 +2437,52 @@ static long linux_ppoll(const uint64_t args[6])
         if (!pending)
             return SOLIN_FD_BLOCKED;
     }
-    if (count)
-        memcpy((void *)entries, wait->fds, count * sizeof(*wait->fds));
-    if (timeout)
-        linux_wait_remaining(timeout, wait->deadline, now);
-    current->linux_wait_signal = pending;
     wait->active = false;
+    if (count) {
+        if (!user_range(entries, count * sizeof(*wait->fds), true))
+            return -LINUX_EFAULT;
+        memcpy((void *)entries, wait->fds, count * sizeof(*wait->fds));
+    }
+    if (!linux_wait_remaining(timeout, wait->deadline, now))
+        return -LINUX_EFAULT;
+    current->linux_wait_signal = pending;
     return pending ? -LINUX_EINTR : (long)ready;
+}
+
+static long linux_epoll_pwait(const uint64_t args[6])
+{
+    int32_t timeout = args[3];
+    uintptr_t signal_mask = args[4];
+    struct linux_wait *wait = &current->linux_wait;
+    if (!wait->active) {
+        wait->signal_mask = current->linux_signal_mask;
+        if (signal_mask) {
+            if (args[5] != sizeof(wait->signal_mask))
+                return -LINUX_EINVAL;
+            if (!user_range(signal_mask, sizeof(wait->signal_mask), false))
+                return -LINUX_EFAULT;
+            memcpy(&wait->signal_mask, (const void *)signal_mask, sizeof(wait->signal_mask));
+            wait->signal_mask &= ~UNBLOCKABLE;
+        }
+        wait->deadline = 0;
+        if (timeout > 0) {
+            uint64_t frequency = timer_frequency();
+            wait->deadline = timer_ticks() + ((uint64_t)timeout * frequency + 999) / 1000;
+        }
+        wait->active = true;
+    }
+
+    long ready = fd_linux_epoll_collect(&linux_process(current)->descriptors,
+                                        args[0], args[1], args[2]);
+    uint64_t pending = 0;
+    if (!ready && timeout != 0 && !linux_wait_expired(current)) {
+        pending = linux_pending(current, wait->signal_mask);
+        if (!pending)
+            return SOLIN_FD_BLOCKED;
+    }
+    wait->active = false;
+    current->linux_wait_signal = pending;
+    return pending ? -LINUX_EINTR : ready;
 }
 
 static long linux_nanosleep(uintptr_t duration, uintptr_t remaining)
@@ -2142,9 +2505,9 @@ static long linux_nanosleep(uintptr_t duration, uintptr_t remaining)
     if (!linux_pending(current, wait->signal_mask))
         return SOLIN_FD_BLOCKED;
 
-    if (remaining)
-        linux_wait_remaining(remaining, wait->deadline, now);
     wait->active = false;
+    if (!linux_wait_remaining(remaining, wait->deadline, now))
+        return -LINUX_EFAULT;
     return -LINUX_EINTR;
 }
 
@@ -2171,32 +2534,90 @@ static long linux_getrandom(uintptr_t buffer, size_t count, unsigned flags)
     return transferred;
 }
 
+/* AArch64 Linux uses six fixed-width utsname fields and 64-bit resource limits. */
+static long linux_uname(uintptr_t out)
+{
+    static const char identity[6][65] = {
+        "Linux", "solin", "0.17.0-solin", "Solin Linux ABI", "aarch64", "(none)"
+    };
+    if (!user_range(out, sizeof(identity), true))
+        return -LINUX_EFAULT;
+    memcpy((void *)out, identity, sizeof(identity));
+    return 0;
+}
+
+static long linux_prlimit(int pid, unsigned resource, uintptr_t replacement, uintptr_t out)
+{
+    enum { RLIMIT_FSIZE = 1, RLIMIT_STACK = 3, RLIMIT_CORE = 4,
+           RLIMIT_NOFILE = 7, RLIMIT_AS = 9 };
+    if (pid < 0 || (pid && !find_process(pid)))
+        return -LINUX_ESRCH;
+    uint64_t limit;
+    switch (resource) {
+    case RLIMIT_FSIZE: limit = FILE_MAX; break;
+    case RLIMIT_STACK: limit = LINUX_STACK_SIZE; break;
+    case RLIMIT_CORE: limit = 0; break;
+    case RLIMIT_NOFILE: limit = SOLIN_FD_MAX; break;
+    case RLIMIT_AS: limit = LINUX_WINDOW_SIZE; break;
+    default: return -LINUX_EINVAL;
+    }
+    const uint64_t limits[2] = {limit, limit};
+    if (replacement) {
+        uint64_t requested[2];
+        if (!user_range(replacement, sizeof(requested), false))
+            return -LINUX_EFAULT;
+        memcpy(requested, (const void *)replacement, sizeof(requested));
+        if (requested[0] > requested[1])
+            return -LINUX_EINVAL;
+        if (requested[0] != limit || requested[1] != limit)
+            return -LINUX_EPERM;
+    }
+    if (out) {
+        if (!user_range(out, sizeof(limits), true))
+            return -LINUX_EFAULT;
+        memcpy((void *)out, limits, sizeof(limits));
+    }
+    return 0;
+}
+
 static long linux_runtime_call(struct user_context *frame)
 {
     const uint64_t *a = frame->x;
+    struct process *leader = linux_process(current);
     switch (a[8]) {
     case LINUX_SYS_SET_TID_ADDRESS:
         current->clear_tid = a[0];
         return current->pid;
+    case LINUX_SYS_FUTEX: return linux_futex(a);
+    case LINUX_SYS_UNAME: return linux_uname(a[0]);
+    case LINUX_SYS_GETRLIMIT:
+        return a[1] ? linux_prlimit(0, a[0], 0, a[1]) : -LINUX_EFAULT;
+    case LINUX_SYS_PRLIMIT64: return linux_prlimit(a[0], a[1], a[2], a[3]);
     case LINUX_SYS_GETPID:
+        return leader->pid;
     case LINUX_SYS_GETTID:
         return current->pid;
     case LINUX_SYS_GETPPID:
-        return current->parent;
+        return leader->parent;
     case LINUX_SYS_GETSID: {
         int32_t pid = a[0];
-        const struct process *process = pid > 0 ? find_process(pid) : pid ? NULL : current;
+        const struct process *process = pid > 0 ? find_process(pid) : pid ? NULL : leader;
         return process ? (long)process->session : -LINUX_ESRCH;
     }
     case LINUX_SYS_SETSID: {
-        if (group_active(current->pid))
+        if (group_active(leader->pid))
             return -LINUX_EPERM;
-        uint64_t group = current->group;
-        current->group = current->session = current->pid;
-        current->group_owner = 0;
-        current->terminal_raw = false;
+        uint64_t group = leader->group;
+        for (unsigned i = 0; i < SOLIN_PROCESS_MAX; ++i) {
+            struct process *task = &processes[i];
+            if (!task->pid || linux_process(task) != leader)
+                continue;
+            task->group = task->session = leader->pid;
+            task->group_owner = 0;
+            task->terminal_raw = false;
+        }
         release_foreground(group);
-        return current->session;
+        return leader->session;
     }
     case LINUX_SYS_GETUID:
     case LINUX_SYS_GETEUID:
@@ -2218,6 +2639,9 @@ static long linux_runtime_call(struct user_context *frame)
         return linux_terminal_ioctl((int)a[0], a[1], a[2]);
     case LINUX_SYS_SOCKET:
     case LINUX_SYS_BIND:
+    case LINUX_SYS_LISTEN:
+    case LINUX_SYS_ACCEPT:
+    case LINUX_SYS_ACCEPT4:
     case LINUX_SYS_CONNECT:
     case LINUX_SYS_GETSOCKNAME:
     case LINUX_SYS_GETPEERNAME:
@@ -2225,7 +2649,15 @@ static long linux_runtime_call(struct user_context *frame)
     case LINUX_SYS_RECVFROM:
     case LINUX_SYS_SETSOCKOPT:
     case LINUX_SYS_GETSOCKOPT:
-        return fd_linux_socket_syscall(&current->descriptors, a[8], a);
+        return fd_linux_socket_syscall(&leader->descriptors, a[8], a);
+    case LINUX_SYS_EPOLL_CREATE1:
+        return fd_linux_epoll_create(&leader->descriptors, a[0]);
+    case LINUX_SYS_EVENTFD2:
+        return fd_linux_eventfd(&leader->descriptors, a[0], a[1]);
+    case LINUX_SYS_EPOLL_CTL:
+        return fd_linux_epoll_ctl(&leader->descriptors, a[0], a[1], a[2], a[3]);
+    case LINUX_SYS_EPOLL_PWAIT:
+        return linux_epoll_pwait(a);
     case LINUX_SYS_PPOLL:
         return linux_ppoll(a);
     case LINUX_SYS_PSELECT6:
@@ -2257,6 +2689,7 @@ static long linux_runtime_call(struct user_context *frame)
 
 static long linux_dispatch(struct user_context *frame)
 {
+    struct process *leader = linux_process(current);
     switch (frame->x[8]) {
     case LINUX_SYS_BRK:
         return linux_brk(frame->x[0]);
@@ -2268,17 +2701,17 @@ static long linux_dispatch(struct user_context *frame)
         return linux_munmap(frame->x[0], frame->x[1]);
     case LINUX_SYS_RENAMEAT: {
         struct path source, destination;
-        long error = linux_disk_path(&current->descriptors, current->cwd, (int)frame->x[0],
+        long error = linux_disk_path(&leader->descriptors, leader->cwd, (int)frame->x[0],
                                      frame->x[1], &source, false);
         if (error < 0)
             return error;
-        error = linux_disk_path(&current->descriptors, current->cwd, (int)frame->x[2],
+        error = linux_disk_path(&leader->descriptors, leader->cwd, (int)frame->x[2],
                                 frame->x[3], &destination, false);
         return error < 0 ? error : linux_file_result(file_rename_paths(&source, &destination));
     }
     case LINUX_SYS_UMASK: {
-        unsigned previous = current->umask;
-        current->umask = frame->x[0] & 0777;
+        unsigned previous = leader->umask;
+        leader->umask = frame->x[0] & 0777;
         return previous;
     }
     case LINUX_SYS_CLONE:
@@ -2288,12 +2721,13 @@ static long linux_dispatch(struct user_context *frame)
     case LINUX_SYS_WAIT4:
         return linux_wait4(frame->x[0], frame->x[1], frame->x[2], frame->x[3]);
     case LINUX_SYS_EXIT:
+        linux_exit_thread(current, frame->x[0] & 255);
+        return 0;
     case LINUX_SYS_EXIT_GROUP:
-        /* A Solin process has one thread, independent of shell job groups. */
         finish(current, frame->x[0] & 255);
         return 0;
     default: {
-        long result = linux_files_syscall(&current->descriptors, &current->cwd, current->umask,
+        long result = linux_files_syscall(&leader->descriptors, &leader->cwd, leader->umask,
                                           frame->x[8],
                                           frame->x, process_terminal_foreground());
         return result == -LINUX_ENOSYS ? linux_runtime_call(frame) : result;
@@ -2510,7 +2944,7 @@ static bool handle_user_trap(struct user_context *frame, bool irq)
     if ((syndrome >> 26) != 0x15 || (syndrome & 0xffff) != 0) {
         static const char message[] = "Program stopped on a user exception.\n";
         if (current->service_root)
-            fd_write(&current->descriptors, 2, message, sizeof(message) - 1);
+            fd_write(&linux_process(current)->descriptors, 2, message, sizeof(message) - 1);
         else
             console_print(message);
         if (current->abi == PROGRAM_LINUX)
@@ -2520,7 +2954,8 @@ static bool handle_user_trap(struct user_context *frame, bool irq)
     }
 
     long result = dispatch(frame);
-    if (!current->pid || current->exited)
+    fd_linux_epoll_refresh();
+    if (!current->pid || current->exited || current->leader_exited)
         return false;
     /* A foreground shell started by init has reached its terminal read loop.
        This also works with shells installed by earlier Solin releases. */
@@ -2567,12 +3002,17 @@ static bool blocked_ready(struct process *p)
 {
     bool console_input = p->group == foreground_group;
     if (p->abi == PROGRAM_LINUX) {
+        struct fd_table *descriptors = &linux_process(p)->descriptors;
         if (p->vfork_child)
             return false;
         if (linux_waiting_for_signal(p))
             return true;
+        if (p->context.x[8] == LINUX_SYS_FUTEX)
+            return p->linux_wait.futex_woken || linux_wait_expired(p);
         if (p->context.x[8] == LINUX_SYS_PPOLL)
             return linux_wait_expired(p) || linux_poll_events(p, p->context.x[1]);
+        if (p->context.x[8] == LINUX_SYS_EPOLL_PWAIT)
+            return linux_wait_expired(p) || fd_linux_epoll_ready(descriptors, p->context.x[0]);
         if (p->context.x[8] == LINUX_SYS_PSELECT6)
             return linux_wait_expired(p) || linux_select_events(p, NULL);
         if (p->context.x[8] == LINUX_SYS_NANOSLEEP)
@@ -2581,8 +3021,8 @@ static bool blocked_ready(struct process *p)
             bool has_child;
             return linux_wait_child(p, p->context.x[0], &has_child) || !has_child;
         }
-        return fd_linux_socket_ready(&p->descriptors, p->context.x[8], (int)p->context.x[0]) ||
-               linux_files_ready(&p->descriptors, p->context.x[8], (int)p->context.x[0],
+        return fd_linux_socket_ready(descriptors, p->context.x[8], (int)p->context.x[0]) ||
+               linux_files_ready(descriptors, p->context.x[8], (int)p->context.x[0],
                                  console_input);
     }
 
@@ -2632,7 +3072,8 @@ static bool process_step(void)
         if (process->pid && !process->exited && process->alarm_deadline &&
             timer_ticks() >= process->alarm_deadline)
             finish(process, SOLIN_PROCESS_TIMED_OUT);
-        if (!process->pid || process->exited || (process->blocked && !blocked_ready(process)))
+        if (!process->pid || process->exited || process->leader_exited ||
+            (process->blocked && !blocked_ready(process)))
             continue;
         current = process;
         arch_switch_tables(process->tables->root);
@@ -2640,6 +3081,7 @@ static bool process_step(void)
             uint64_t entered_at = timer_ticks();
             long result = process->abi == PROGRAM_LINUX && !process->linux_wait.active &&
                           linux_waiting_for_signal(process) ? -LINUX_EINTR : dispatch(&process->context);
+            fd_linux_epoll_refresh();
             process->system_ticks += timer_ticks() - entered_at;
             if (result == SOLIN_FD_BLOCKED || result == PROCESS_WAIT_BLOCKED) {
                 arch_switch_tables(kernel_tables.root);
@@ -2709,6 +3151,7 @@ void process_boot(void)
         ipv4_poll_local();
         udp_poll();
         tcp_poll();
+        fd_linux_epoll_refresh();
         service_console();
         if (!process_step()) {
             bool rx = console_buffer_ready();

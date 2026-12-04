@@ -11,6 +11,8 @@ struct tcp_socket;
 struct tcp_socket *tcp_open(void);
 void tcp_close(struct tcp_socket *socket);
 long tcp_bind(struct tcp_socket *socket, const struct solin_sockaddr_in *local);
+void tcp_set_reuse_address(struct tcp_socket *socket, bool enabled);
+bool tcp_reuse_address(const struct tcp_socket *socket);
 long tcp_listen(struct tcp_socket *socket, unsigned backlog);
 long tcp_connect(struct tcp_socket *socket, const struct solin_sockaddr_in *peer);
 long tcp_accept(struct tcp_socket *socket, struct tcp_socket **accepted,

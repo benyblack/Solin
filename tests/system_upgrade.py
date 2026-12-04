@@ -32,6 +32,10 @@ def upgrade(old_image):
             had_ping = "ping" in sh("ls /bin").splitlines()
             if had_ping:
                 assert sh("rm /bin/ping") == ""
+        old_release = int(subprocess.check_output([
+            "docker", "run", "--rm", "-v", volume + ":/data:ro", "--entrypoint",
+            "disktool", IMAGE, "release", "/data/solin.img",
+        ], text=True))
         original = image_digest(volume, "solin.img")
         shell_tools.IMAGE = IMAGE
         with boot(volume) as sh:
@@ -58,13 +62,15 @@ def upgrade(old_image):
             assert sh("netstat") == "eth0 unavailable\n"
             assert "No network interface" in sh("ifconfig")
             assert "Userland staged" in sh("build-userland", timeout=180)
-            assert "ld /kbuild/solin.elf" in sh("build-kernel", timeout=180)
+            report = sh("build-kernel", timeout=180)
+            assert "ld /kbuild/solin.elf" in report, report
             report = sh("release-install /kbuild/solin.elf /ubuild/bin", timeout=60)
             assert "staged" in report, report
             report = sh("reboot", timeout=45)
             assert "Saved banner" in report and "Booting trial release." in report, report
             assert sh("cat /upgrade-note") == "original\n" and "consistent" in sh("fsck")
-        assert image_digest(volume, "solin-before-v16.img") == original
+        if old_release < 16:
+            assert image_digest(volume, "solin-before-v16.img") == original
     finally:
         shell_tools.IMAGE = IMAGE
         subprocess.run(["docker", "volume", "rm", volume], check=True, stdout=subprocess.DEVNULL)

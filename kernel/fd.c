@@ -16,7 +16,7 @@
 enum { DESCRIPTION_COUNT = SOLIN_PROCESS_MAX * SOLIN_FD_MAX, PIPE_COUNT = 16, PIPE_BYTES = 4096 };
 enum fd_kind {
     REGULAR, DIRECTORY, CONSOLE_IN, CONSOLE_OUT, PIPE_IN, PIPE_OUT, UDP_SOCKET, TCP_SOCKET,
-    SERVICE_LOG, PROC_FILE, PROC_DIRECTORY
+    SERVICE_LOG, PROC_FILE, PROC_DIRECTORY, EPOLL, EVENTFD
 };
 
 struct pipe {
@@ -29,6 +29,20 @@ struct service_log {
     unsigned head, length;
     char data[SOLIN_SERVICE_LOG_MAX];
 };
+
+struct epoll_watch {
+    struct fd_description *target;
+    struct linux_epoll_event event;
+    unsigned fd, previous, pending; /* The descriptor number and open description form the key. */
+    bool disabled;
+};
+
+struct epoll {
+    bool used;
+    unsigned next;
+    struct epoll_watch watches[SOLIN_FD_MAX];
+};
+static struct epoll epolls[SOLIN_PROCESS_MAX];
 
 /* Inherited descriptors retain the open description, sharing its offset or
    pipe endpoint with the parent and any other process that inherited it. */
@@ -47,6 +61,8 @@ struct fd_description {
         struct udp_socket *udp;
         struct tcp_socket *tcp;
         struct service_log *log;
+        struct epoll *epoll;
+        struct { uint64_t count; bool semaphore; } event;
     };
 };
 
@@ -148,6 +164,14 @@ long fd_close(struct fd_table *table, int fd)
     table->close_on_exec[fd] = false;
     if (is_console(description) || --description->refs)
         return 0;
+    /* A watch survives a close while another fd refers to the same description. */
+    for (unsigned i = 0; i < SOLIN_PROCESS_MAX; ++i) {
+        if (!epolls[i].used)
+            continue;
+        for (unsigned j = 0; j < SOLIN_FD_MAX; ++j)
+            if (epolls[i].watches[j].target == description)
+                epolls[i].watches[j] = (struct epoll_watch){0};
+    }
     switch (description->kind) {
     case REGULAR:
     case DIRECTORY: store_stream_drop(description->file.slot); break;
@@ -155,6 +179,7 @@ long fd_close(struct fd_table *table, int fd)
     case PIPE_OUT: description->pipe->writer = false; break;
     case UDP_SOCKET: udp_close(description->udp); break;
     case TCP_SOCKET: tcp_close(description->tcp); break;
+    case EPOLL: description->epoll->used = false; break;
     default: break;
     }
     return 0;
@@ -296,6 +321,8 @@ long fd_get_info(const struct fd_table *table, int fd, struct fd_info *info)
     case UDP_SOCKET:
     case TCP_SOCKET: info->type = FD_SOCKET; break;
     case SERVICE_LOG: info->type = FD_LOG; break;
+    case EPOLL:
+    case EVENTFD: info->type = FD_ANONYMOUS; break;
     case PROC_FILE:
     case PROC_DIRECTORY:
         info->type = description->kind == PROC_FILE ? FD_PROC_FILE : FD_PROC_DIRECTORY;
@@ -597,6 +624,18 @@ long fd_read(struct fd_table *table, int fd, void *buffer, size_t count, bool co
         return SOLIN_FD_BAD_FD;
     if (description->kind == DIRECTORY || description->kind == PROC_DIRECTORY)
         return SOLIN_FILE_IS_DIRECTORY;
+    if (description->kind == EPOLL)
+        return SOLIN_FILE_INVALID;
+    if (description->kind == EVENTFD) {
+        if (count < sizeof(uint64_t))
+            return SOLIN_FILE_INVALID;
+        if (!description->event.count)
+            return SOLIN_FD_BLOCKED;
+        uint64_t value = description->event.semaphore ? 1 : description->event.count;
+        description->event.count -= value;
+        memcpy(buffer, &value, sizeof(value));
+        return sizeof(value);
+    }
     if (!count)
         return 0;
     if (description->kind == CONSOLE_IN) {
@@ -652,6 +691,8 @@ long fd_pread(struct fd_table *table, int fd, void *buffer, size_t count, uint64
 static struct fd_description *writable_description(const struct fd_table *table, int fd)
 {
     struct fd_description *description = lookup(table, fd);
+    if (description && description->kind == EPOLL)
+        return NULL;
     if (!description || description->kind == CONSOLE_IN || description->kind == PIPE_IN ||
         (description->kind == UDP_SOCKET && !(description->flags & SOLIN_FD_RDWR)) ||
         description->kind == DIRECTORY ||
@@ -729,6 +770,18 @@ long fd_write(struct fd_table *table, int fd, const void *buffer, size_t count)
     struct fd_description *description = writable_description(table, fd);
     if (!description)
         return SOLIN_FD_BAD_FD;
+    if (description->kind == EVENTFD) {
+        uint64_t value;
+        if (count < sizeof(value))
+            return SOLIN_FILE_INVALID;
+        memcpy(&value, buffer, sizeof(value));
+        if (value == UINT64_MAX)
+            return SOLIN_FILE_INVALID;
+        if (value > UINT64_MAX - 1 - description->event.count)
+            return SOLIN_FD_BLOCKED;
+        description->event.count += value;
+        return sizeof(value);
+    }
     if (character_device(description))
         return count;
     if (!count)
@@ -773,15 +826,14 @@ bool fd_ready(struct fd_table *table, int fd, bool writing, bool console_input)
         return tcp_ready(description->tcp, writing);
     if (description->kind == UDP_SOCKET && (description->flags & SOLIN_FD_RDWR))
         return writing ? udp_write_ready(description->udp) : udp_ready(description->udp);
+    if (description->kind == EVENTFD)
+        return writing ? description->event.count < UINT64_MAX - 1 : description->event.count != 0;
     return true;
 }
 
-unsigned fd_linux_poll(struct fd_table *table, int fd, unsigned events, bool console_input)
+static unsigned poll_description(const struct fd_description *description, unsigned events,
+                                 bool console_input)
 {
-    struct fd_description *description = lookup(table, fd);
-    if (!description)
-        return fd < 0 ? 0 : LINUX_POLLNVAL;
-
     unsigned available = LINUX_POLLIN | LINUX_POLLRDNORM | LINUX_POLLOUT | LINUX_POLLWRNORM;
     switch (description->kind) {
     case CONSOLE_IN:
@@ -820,10 +872,195 @@ unsigned fd_linux_poll(struct fd_table *table, int fd, unsigned events, bool con
         if (udp_ready(description->udp))
             available |= LINUX_POLLIN | LINUX_POLLRDNORM;
         break;
+    case EPOLL:
+        available = 0;
+        for (unsigned i = 0; i < SOLIN_FD_MAX; ++i) {
+            if (description->epoll->watches[i].pending) {
+                available = LINUX_POLLIN | LINUX_POLLRDNORM;
+                break;
+            }
+        }
+        break;
+    case EVENTFD:
+        available = 0;
+        if (description->event.count)
+            available |= LINUX_POLLIN | LINUX_POLLRDNORM;
+        if (description->event.count < UINT64_MAX - 1)
+            available |= LINUX_POLLOUT | LINUX_POLLWRNORM;
+        break;
     default:
         break;
     }
     return available & (events | LINUX_POLLERR | LINUX_POLLHUP);
+}
+
+unsigned fd_linux_poll(struct fd_table *table, int fd, unsigned events, bool console_input)
+{
+    const struct fd_description *description = lookup(table, fd);
+    if (!description)
+        return fd < 0 ? 0 : LINUX_POLLNVAL;
+    return poll_description(description, events, console_input);
+}
+
+enum {
+    EPOLL_CTL_ADD = 1, EPOLL_CTL_DEL = 2, EPOLL_CTL_MOD = 3,
+    EPOLL_CLOEXEC = 02000000, EPOLLONESHOT = 1u << 30, EPOLLET = 1u << 31,
+    EFD_SEMAPHORE = 1, EFD_NONBLOCK = 04000, EFD_CLOEXEC = 02000000,
+};
+
+long fd_linux_eventfd(struct fd_table *table, uint32_t initial, unsigned flags)
+{
+    if (flags & ~(EFD_SEMAPHORE | EFD_NONBLOCK | EFD_CLOEXEC))
+        return -LINUX_EINVAL;
+    int fd = find_fd(table, 0);
+    struct fd_description *description = find_description(0);
+    if (fd < 0 || !description)
+        return -LINUX_EMFILE;
+    *description = (struct fd_description){
+        .kind = EVENTFD, .refs = 1,
+        .flags = SOLIN_FD_RDWR | (flags & EFD_NONBLOCK ? FD_NONBLOCK : 0),
+        .event = {.count = initial, .semaphore = (flags & EFD_SEMAPHORE) != 0},
+    };
+    table->entries[fd] = description;
+    table->close_on_exec[fd] = (flags & EFD_CLOEXEC) != 0;
+    return fd;
+}
+
+static void epoll_update_watch(struct epoll_watch *watch)
+{
+    if (!watch->target || watch->disabled)
+        return;
+    unsigned events = poll_description(watch->target, watch->event.events, false);
+    if (watch->event.events & EPOLLET)
+        /* Discard stale readiness and retain undelivered transitions. */
+        watch->pending = ((events & ~watch->previous) | watch->pending) & events;
+    else
+        watch->pending = events;
+    watch->previous = events;
+}
+
+void fd_linux_epoll_refresh(void)
+{
+    for (unsigned i = 0; i < SOLIN_PROCESS_MAX; ++i) {
+        if (!epolls[i].used)
+            continue;
+        for (unsigned j = 0; j < SOLIN_FD_MAX; ++j)
+            epoll_update_watch(&epolls[i].watches[j]);
+    }
+}
+
+long fd_linux_epoll_create(struct fd_table *table, unsigned flags)
+{
+    if (flags & ~EPOLL_CLOEXEC)
+        return -LINUX_EINVAL;
+    int fd = find_fd(table, 0);
+    struct fd_description *description = find_description(0);
+    if (fd < 0 || !description)
+        return -LINUX_EMFILE;
+    for (unsigned i = 0; i < SOLIN_PROCESS_MAX; ++i) {
+        struct epoll *epoll = &epolls[i];
+        if (epoll->used)
+            continue;
+        *epoll = (struct epoll){.used = true};
+        *description = (struct fd_description){.kind = EPOLL, .refs = 1, .epoll = epoll};
+        table->entries[fd] = description;
+        table->close_on_exec[fd] = (flags & EPOLL_CLOEXEC) != 0;
+        return fd;
+    }
+    return -LINUX_ENFILE;
+}
+
+long fd_linux_epoll_ctl(struct fd_table *table, int epfd, int operation, int fd, uintptr_t event)
+{
+    const struct fd_description *description = lookup(table, epfd), *target = lookup(table, fd);
+    if (!description || !target)
+        return -LINUX_EBADF;
+    if (description->kind != EPOLL || epfd == fd)
+        return -LINUX_EINVAL;
+    if (target->kind != TCP_SOCKET && target->kind != UDP_SOCKET && target->kind != PIPE_IN &&
+        target->kind != PIPE_OUT && target->kind != EVENTFD)
+        return -LINUX_EPERM;
+    if (operation != EPOLL_CTL_ADD && operation != EPOLL_CTL_DEL && operation != EPOLL_CTL_MOD)
+        return -LINUX_EINVAL;
+    struct linux_epoll_event requested = {0};
+    if (operation != EPOLL_CTL_DEL) {
+        if (!user_range(event, sizeof(requested), false))
+            return -LINUX_EFAULT;
+        memcpy(&requested, (const void *)event, sizeof(requested));
+        unsigned supported = LINUX_POLLIN | LINUX_POLLOUT | LINUX_POLLPRI | LINUX_POLLRDNORM |
+                             LINUX_POLLWRNORM | LINUX_POLLRDHUP | LINUX_POLLERR | LINUX_POLLHUP |
+                             EPOLLET | EPOLLONESHOT;
+        if (requested.events & ~supported)
+            return -LINUX_EINVAL;
+    }
+
+    struct epoll_watch *free_watch = NULL, *watch = NULL;
+    for (unsigned i = 0; i < SOLIN_FD_MAX; ++i) {
+        struct epoll_watch *slot = &description->epoll->watches[i];
+        if (slot->target == target && slot->fd == (unsigned)fd)
+            watch = slot;
+        if (!slot->target && !free_watch)
+            free_watch = slot;
+    }
+    if (operation == EPOLL_CTL_ADD) {
+        if (watch)
+            return -LINUX_EEXIST;
+        if (!free_watch)
+            return -LINUX_ENOSPC;
+        watch = free_watch;
+    } else if (!watch) {
+        return -LINUX_ENOENT;
+    }
+    *watch = (struct epoll_watch){0};
+    if (operation != EPOLL_CTL_DEL) {
+        watch->target = table->entries[fd];
+        watch->fd = fd;
+        watch->event = requested;
+        epoll_update_watch(watch);
+    }
+    return 0;
+}
+
+bool fd_linux_epoll_ready(const struct fd_table *table, int epfd)
+{
+    const struct fd_description *description = lookup(table, epfd);
+    if (!description || description->kind != EPOLL)
+        return true;
+    for (unsigned i = 0; i < SOLIN_FD_MAX; ++i)
+        if (description->epoll->watches[i].pending)
+            return true;
+    return false;
+}
+
+long fd_linux_epoll_collect(struct fd_table *table, int epfd, uintptr_t output, int maximum)
+{
+    struct fd_description *description = lookup(table, epfd);
+    if (!description)
+        return -LINUX_EBADF;
+    if (description->kind != EPOLL || maximum <= 0 ||
+        maximum > INT32_MAX / (int)sizeof(struct linux_epoll_event))
+        return -LINUX_EINVAL;
+    unsigned capacity = maximum < SOLIN_FD_MAX ? maximum : SOLIN_FD_MAX;
+    if (!user_range(output, capacity * sizeof(struct linux_epoll_event), true))
+        return -LINUX_EFAULT;
+
+    struct epoll *epoll = description->epoll;
+    unsigned count = 0, index = epoll->next;
+    for (unsigned i = 0; i < SOLIN_FD_MAX && count < capacity; ++i) {
+        struct epoll_watch *watch = &epoll->watches[index];
+        index = (index + 1) % SOLIN_FD_MAX;
+        if (!watch->pending)
+            continue;
+        struct linux_epoll_event event = {.events = watch->pending, .data = watch->event.data};
+        memcpy((void *)(output + count * sizeof(event)), &event, sizeof(event));
+        ++count;
+        if (watch->event.events & EPOLLONESHOT)
+            watch->disabled = true;
+        if (watch->disabled || (watch->event.events & EPOLLET))
+            watch->pending = 0;
+    }
+    epoll->next = index;
+    return count;
 }
 
 long fd_syscall(struct fd_table *table, unsigned long call, uintptr_t a0, uintptr_t a1,
@@ -933,24 +1170,20 @@ static long socket_send(struct udp_socket *socket, uintptr_t address, uintptr_t 
     return result;
 }
 
-static long socket_accept(struct fd_table *table, struct tcp_socket *listener, uintptr_t address)
+static long socket_accept(struct fd_table *table, struct tcp_socket *listener,
+                          struct solin_sockaddr_in *peer)
 {
-    struct solin_sockaddr_in peer;
-    if (address && !user_range(address, sizeof(peer), true))
-        return SOLIN_NET_INVALID;
     int fd = find_fd(table, 0);
     struct fd_description *description = find_description(0);
     if (fd < 0 || !description)
         return SOLIN_FD_TABLE_FULL;
 
     struct tcp_socket *accepted;
-    long result = tcp_accept(listener, &accepted, &peer);
+    long result = tcp_accept(listener, &accepted, peer);
     if (result < 0)
         return result;
     *description = (struct fd_description){.kind = TCP_SOCKET, .refs = 1, .tcp = accepted};
     table->entries[fd] = description;
-    if (address)
-        memcpy((void *)address, &peer, sizeof(peer));
     return fd;
 }
 
@@ -995,10 +1228,14 @@ long fd_socket_syscall(struct fd_table *table, unsigned long call, uintptr_t a0,
         if (description->kind != TCP_SOCKET || a1 > 0x7fffffffu)
             return SOLIN_NET_INVALID;
         return tcp_listen(description->tcp, a1);
-    case SOLIN_SYS_ACCEPT:
-        if (description->kind != TCP_SOCKET)
+    case SOLIN_SYS_ACCEPT: {
+        if (description->kind != TCP_SOCKET || (a1 && !user_range(a1, sizeof(peer), true)))
             return SOLIN_NET_INVALID;
-        return socket_accept(table, description->tcp, a1);
+        long result = socket_accept(table, description->tcp, &peer);
+        if (result >= 0 && a1)
+            memcpy((void *)a1, &peer, sizeof(peer));
+        return result;
+    }
     case SOLIN_SYS_CONNECT:
         if (description->kind != TCP_SOCKET || !user_range(a1, sizeof(peer), false))
             return SOLIN_NET_INVALID;
@@ -1038,7 +1275,7 @@ long fd_linux_socket_result(long result, bool nonblocking)
 
 enum {
     LINUX_SOCK_NONBLOCK = 04000, LINUX_SOCK_CLOEXEC = 02000000,
-    LINUX_SOL_SOCKET = 1, LINUX_SO_TYPE = 3, LINUX_SO_ERROR = 4,
+    LINUX_SOL_SOCKET = 1, LINUX_SO_REUSEADDR = 2, LINUX_SO_TYPE = 3, LINUX_SO_ERROR = 4,
     LINUX_SO_PROTOCOL = 38, LINUX_SO_DOMAIN = 39,
     LINUX_TCP_NODELAY = 1,
     LINUX_MSG_PEEK = 2, LINUX_MSG_DONTWAIT = 0x40, LINUX_MSG_NOSIGNAL = 0x4000,
@@ -1118,8 +1355,9 @@ static long linux_socket_option(struct fd_description *description, bool get, in
 {
     bool stream = description->kind == TCP_SOCKET;
     bool no_delay = stream && level == SOLIN_IPPROTO_TCP && name == LINUX_TCP_NODELAY;
+    bool reuse_address = stream && level == LINUX_SOL_SOCKET && name == LINUX_SO_REUSEADDR;
     if (!get) {
-        if (!no_delay)
+        if (!no_delay && !reuse_address)
             return -LINUX_ENOPROTOOPT;
         if (length < sizeof(int))
             return -LINUX_EINVAL;
@@ -1127,10 +1365,14 @@ static long linux_socket_option(struct fd_description *description, bool get, in
             return -LINUX_EFAULT;
         int enabled;
         memcpy(&enabled, (const void *)pointer, sizeof(enabled));
+        if (reuse_address) {
+            tcp_set_reuse_address(description->tcp, enabled != 0);
+            return 0;
+        }
         /* This stack sends writes immediately without Nagle's algorithm. */
         return enabled ? 0 : -LINUX_EOPNOTSUPP;
     }
-    if (!no_delay && (level != LINUX_SOL_SOCKET ||
+    if (!no_delay && !reuse_address && (level != LINUX_SOL_SOCKET ||
         (name != LINUX_SO_TYPE && name != LINUX_SO_ERROR &&
          name != LINUX_SO_PROTOCOL && name != LINUX_SO_DOMAIN)))
         return -LINUX_ENOPROTOOPT;
@@ -1141,6 +1383,8 @@ static long linux_socket_option(struct fd_description *description, bool get, in
     int value;
     if (no_delay)
         value = 1;
+    else if (reuse_address)
+        value = tcp_reuse_address(description->tcp);
     else if (name == LINUX_SO_ERROR)
         value = stream ? -fd_linux_socket_result(tcp_take_error(description->tcp), false) : 0;
     else if (name == LINUX_SO_TYPE)
@@ -1154,6 +1398,26 @@ static long linux_socket_option(struct fd_description *description, bool get, in
     size = count;
     memcpy((void *)length, &size, sizeof(size));
     return 0;
+}
+
+static long linux_socket_accept(struct fd_table *table, struct fd_description *listener,
+                                uintptr_t address, uintptr_t length, unsigned flags)
+{
+    if (flags & ~(LINUX_SOCK_NONBLOCK | LINUX_SOCK_CLOEXEC))
+        return -LINUX_EINVAL;
+    long size = address ? linux_socket_output_size(address, length, sizeof(struct linux_sockaddr_in)) : 0;
+    if (size < 0)
+        return size;
+
+    struct solin_sockaddr_in peer;
+    long fd = socket_accept(table, listener->tcp, &peer);
+    if (fd < 0)
+        return fd_linux_socket_result(fd, (listener->flags & FD_NONBLOCK) != 0);
+    table->entries[fd]->flags = SOLIN_FD_RDWR | (flags & LINUX_SOCK_NONBLOCK ? FD_NONBLOCK : 0);
+    table->close_on_exec[fd] = (flags & LINUX_SOCK_CLOEXEC) != 0;
+    if (address)
+        linux_socket_address_out(address, length, size, &peer);
+    return fd;
 }
 
 static long linux_socket_transfer(struct fd_description *description, bool sending,
@@ -1223,6 +1487,14 @@ long fd_linux_socket_syscall(struct fd_table *table, unsigned long call, const u
 
     struct solin_sockaddr_in address;
     switch (call) {
+    case LINUX_SYS_LISTEN:
+        return stream ? fd_linux_socket_result(tcp_listen(description->tcp, (uint32_t)args[1]), false) :
+                        -LINUX_EOPNOTSUPP;
+    case LINUX_SYS_ACCEPT:
+    case LINUX_SYS_ACCEPT4:
+        return stream ? linux_socket_accept(table, description, args[1], args[2],
+                                            call == LINUX_SYS_ACCEPT4 ? args[3] : 0) :
+                        -LINUX_EOPNOTSUPP;
     case LINUX_SYS_BIND:
     case LINUX_SYS_CONNECT: {
         long result = linux_socket_address_in(args[1], args[2], &address);
@@ -1269,13 +1541,16 @@ long fd_linux_socket_syscall(struct fd_table *table, unsigned long call, const u
 
 bool fd_linux_socket_ready(const struct fd_table *table, unsigned long call, int fd)
 {
-    if (call != LINUX_SYS_CONNECT && call != LINUX_SYS_SENDTO && call != LINUX_SYS_RECVFROM)
+    if (call != LINUX_SYS_CONNECT && call != LINUX_SYS_SENDTO && call != LINUX_SYS_RECVFROM &&
+        call != LINUX_SYS_ACCEPT && call != LINUX_SYS_ACCEPT4)
         return false;
     const struct fd_description *description = lookup(table, fd);
     if (!description)
         return true;
     if (call == LINUX_SYS_CONNECT)
         return description->kind != TCP_SOCKET || tcp_connect_ready(description->tcp);
+    if (call == LINUX_SYS_ACCEPT || call == LINUX_SYS_ACCEPT4)
+        return description->kind != TCP_SOCKET || tcp_accept_ready(description->tcp);
     bool sending = call == LINUX_SYS_SENDTO;
     if (description->kind == TCP_SOCKET)
         return tcp_ready(description->tcp, sending);

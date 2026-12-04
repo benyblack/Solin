@@ -73,3 +73,10 @@ install-linux-dev-apps install-dash install-make install-git: build
 		docker build --platform linux/arm64 --target dev-apps -f tools/linux-apps.Dockerfile --output "type=local,dest=$$files" tools; \
 		docker run --rm --platform linux/arm64 --network none -v "$(SOLIN_VOLUME):/data" \
 			--mount "type=bind,source=$$files,target=/linux-dev-apps,readonly" solin-vm $@
+
+.PHONY: install-runtime-apps install-nginx install-runtime-curl install-git-https install-python3
+install-runtime-apps install-nginx install-runtime-curl install-git-https install-python3: build
+	@set -eu; files=$$(mktemp -d); trap 'rm -rf "$$files"' EXIT; \
+		docker build --platform linux/arm64 --target runtime-apps -f tools/linux-apps.Dockerfile --output "type=local,dest=$$files" tools; \
+		docker run --rm --platform linux/arm64 --network none -v "$(SOLIN_VOLUME):/data" \
+			--mount "type=bind,source=$$files,target=/linux-runtime-apps,readonly" solin-vm $@

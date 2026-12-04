@@ -40,7 +40,7 @@ struct tcp_endpoint {
 struct tcp_socket {
     enum tcp_state state;
     int error;
-    bool owns_port, connecting, detached;
+    bool owns_port, connecting, detached, reuse_address;
     uint32_t bound_address;
     struct tcp_endpoint local, remote;
     struct tcp_socket *listener;
@@ -320,6 +320,28 @@ static bool port_reserved(unsigned port)
     return false;
 }
 
+void tcp_set_reuse_address(struct tcp_socket *socket, bool enabled)
+{
+    socket->reuse_address = enabled;
+}
+
+bool tcp_reuse_address(const struct tcp_socket *socket)
+{
+    return socket->reuse_address;
+}
+
+static bool bind_conflict(const struct tcp_socket *candidate, unsigned port)
+{
+    for (unsigned i = 0; i < SOCKET_COUNT; ++i) {
+        const struct tcp_socket *socket = &sockets[i];
+        if (socket->state == TCP_FREE || !socket->owns_port || socket->local.port != port)
+            continue;
+        if (!candidate->reuse_address || !socket->reuse_address || !socket->detached)
+            return true;
+    }
+    return false;
+}
+
 static unsigned ephemeral_port(void)
 {
     for (;;) {
@@ -366,7 +388,7 @@ long tcp_bind(struct tcp_socket *socket, const struct solin_sockaddr_in *local)
         return SOLIN_NET_INVALID;
     if (local->address != SOLIN_INADDR_ANY && local->address != ipv4_address())
         return SOLIN_NET_ADDRESS_NOT_AVAILABLE;
-    if (local->port && port_reserved(local->port))
+    if (local->port && bind_conflict(socket, local->port))
         return SOLIN_NET_ADDRESS_IN_USE;
     socket->local.port = local->port ? local->port : ephemeral_port();
     socket->bound_address = local->address;

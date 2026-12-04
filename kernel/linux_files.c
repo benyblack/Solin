@@ -556,6 +556,7 @@ static long linux_stat_info(const struct fd_info *info, uintptr_t address)
         [FD_FILE] = MODE_REG | 0644, [FD_DIRECTORY] = MODE_DIR | 0755,
         [FD_TERMINAL] = MODE_CHAR | 0666, [FD_PIPE] = MODE_FIFO | 0600,
         [FD_SOCKET] = MODE_SOCKET | 0600, [FD_LOG] = MODE_REG | 0600,
+        [FD_ANONYMOUS] = 0600,
     };
     bool disk_file = info->type == FD_FILE || info->type == FD_DIRECTORY;
     struct linux_stat stat = {

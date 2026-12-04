@@ -11,6 +11,15 @@ RUN apk add --no-cache dash=0.5.12-r3 make=4.4.1-r3 git=2.49.1-r0 && \
 FROM scratch AS dev-apps
 COPY --from=dev-packages /export/ /
 
+FROM alpine AS runtime-packages
+RUN apk add --no-cache nginx=1.28.3-r11 python3=3.12.16-r0 git=2.49.1-r0 curl=8.14.1-r4 \
+    sqlite=3.49.2-r1 dash=0.5.12-r3
+COPY export-linux-runtime.sh stdlib-archive.py /tmp/
+RUN sh /tmp/export-linux-runtime.sh
+
+FROM scratch AS runtime-apps
+COPY --from=runtime-packages /export/ /
+
 FROM alpine AS packages
 RUN apk add --no-cache tar=1.35-r3 sqlite=3.49.2-r1 curl=8.14.1-r4 && \
     sh /usr/local/bin/export-linux-apps tar sqlite3 curl && \

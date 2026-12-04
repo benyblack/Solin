@@ -207,7 +207,8 @@ static inline bool program_parse_linux(const uint8_t *image, size_t size, const 
             has_dynamic = true;
             break;
         case TYPE_GNU_STACK:
-            if (has_stack || (segment.p_flags & ~(PF_R | PF_W)) || segment.p_filesz || segment.p_memsz)
+            /* Linkers can use p_memsz to suggest a stack size. */
+            if (has_stack || (segment.p_flags & ~(PF_R | PF_W)) || segment.p_filesz)
                 return false;
             has_stack = true;
             break;

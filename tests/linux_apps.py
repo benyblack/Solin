@@ -10,7 +10,8 @@ import uuid
 
 from kernel_build import disk_status
 from linux_compat import DOCKER, extract
-from linux_dev_apps import ASSET_ENV, export_assets
+import linux_dev_apps
+import linux_runtime_apps
 from shell_tools import IMAGE, boot
 from system_release import install
 
@@ -55,23 +56,35 @@ def guest_image(stack, directory):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--development", action="store_true", help="test Dash, GNU Make and Git")
-    development = parser.parse_args().development
-    suites = ("linux_dash.py", "linux_make.py", "linux_git.py") if development else SUITES
-    asset_env = ASSET_ENV if development else "SOLIN_LINUX_APPS_FILES"
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument("--development", action="store_true", help="test Dash, GNU Make and Git")
+    group.add_argument("--runtime", action="store_true", help="test HTTPS, remote Git and CPython")
+    args = parser.parse_args()
+    packages = None
+    if args.runtime:
+        packages = linux_runtime_apps
+        suites = ("linux_nginx.py", "linux_git_https.py", "linux_python.py", "linux_threads.py")
+        apps = "Nginx HTTPS, Git clone/fetch and CPython"
+    elif args.development:
+        packages = linux_dev_apps
+        suites = ("linux_dash.py", "linux_make.py", "linux_git.py")
+        apps = "Dash, GNU Make and Git"
+    else:
+        suites = SUITES
+        apps = "GNU tar, sqlite3 and curl"
+    asset_env = packages.ASSET_ENV if packages else "SOLIN_LINUX_APPS_FILES"
     with ExitStack() as stack:
         directory = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="solin-apps-")))
         supplied = os.environ.get(asset_env)
         assets = Path(supplied).resolve() if supplied else directory / "assets"
-        if not supplied and development:
-            export_assets(assets)
+        if not supplied and packages:
+            packages.export_assets(assets)
         elif not supplied:
             subprocess.run(["docker", "build", "--platform", "linux/arm64", "-f",
                             ROOT / "tools/linux-apps.Dockerfile", "--output",
                             f"type=local,dest={assets}", ROOT / "tools"], check=True)
         run_suites(IMAGE, assets, suites, asset_env)
         run_suites(guest_image(stack, directory / "guest"), assets, suites, asset_env)
-    apps = "Dash, GNU Make and Git" if development else "GNU tar, sqlite3 and curl"
     print(f"{apps} passed on both factory and guest-built Solin.", flush=True)
 
 

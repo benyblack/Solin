@@ -311,7 +311,7 @@ solin# busybox sh -c '/bin/busybox cat /message | /bin/busybox wc -c'
 
 `busybox ls -1 --color=never /lib` lists the installed loader and library. Both the replacement and the executables survive a cold boot.
 
-**Compatibility limits.** The default VM has 384 MiB of RAM and gives each Linux process a 32 MiB address window. Smaller builds use an 8 MiB window and need at least 114 MiB of RAM. Use the default build for the distribution applications below. The kernel supports fixed-address executables at the GNU and LLD layouts, position-independent executables with an interpreter, private file and anonymous mappings, a 512 KiB guarded Linux stack, single-thread TLS, and ARM64 floating-point and vector registers. It translates file descriptors, directory reads, pipes, fork-style `clone`, the shared-memory vfork used by musl's `posix_spawn`, executable interpreter scripts, `pselect6`, `execve`, `wait4`, and the one-argument child-exit signal handler used by BusyBox's noninteractive shell. SolinFS path and file limits still apply. Unknown Linux system calls return `-ENOSYS`. Threads, shared mappings, general signal handling, IPv6 sockets, and general Linux device support remain outside this subset. Glibc programs and the full BusyBox applet collection are unverified.
+**Compatibility limits.** The default VM has 384 MiB of RAM and gives each Linux process a 32 MiB address window. Smaller builds use an 8 MiB window and need at least 114 MiB of RAM. Use the default build for the distribution applications below. The kernel supports fixed-address executables at the GNU and LLD layouts, position-independent executables with an interpreter, private file and anonymous mappings, a 512 KiB guarded Linux stack, thread-local storage for musl pthreads, and ARM64 floating-point and vector registers. It translates file descriptors, directory reads, pipes, fork-style `clone`, the shared-memory vfork used by musl's `posix_spawn`, executable interpreter scripts, `pselect6`, `execve`, `wait4`, and child-exit signal handlers, including the `SA_SIGINFO` form. Linux threads share memory and file descriptors and each uses one of the eleven task slots. Futex wait and wake support musl's thread synchronization. `/proc` lists process leaders and currently reports a thread count of one per process. SolinFS path and file limits still apply. Unknown Linux system calls return `-ENOSYS`. Process-shared memory mappings, general signal handling and IPv6 sockets remain outside this subset. Start a new executable from a single-threaded process. Glibc programs and the full BusyBox applet collection are unverified.
 
 ### Run interactive htop
 
@@ -359,7 +359,7 @@ On the test LAN, a second Solin VM serves a file over HTTP. The following comman
 solin# curl -q -4 --http1.1 -o /download http://files.solin.test:8080/payload
 ```
 
-The acceptance suite creates that LAN and both guests. It verifies the downloaded bytes by hostname and IPv4 address, connection refusal and timeout. HTTPS and public internet access are unverified. To run all three application checks on the factory release and again after Solin rebuilds and boots its own kernel and userland:
+The acceptance suite creates that LAN and both guests. It verifies the downloaded bytes by hostname and IPv4 address, connection refusal and timeout. A separate HTTPS suite below tests trusted and rejected certificates on the private LAN. Public internet routing is unverified. To run all three application checks on the factory release and again after Solin rebuilds and boots its own kernel and userland:
 
 ```sh
 make build
@@ -407,7 +407,7 @@ solin# git --no-pager log --oneline
 solin# git fsck --full
 ```
 
-The Linux filesystem view now includes `/dev/null` and `/dev/urandom`. The latter and `getrandom` draw bytes from a VirtIO entropy device backed by the host. The Git tests cover local SHA-1 repositories. Use `--no-pager` for interactive history and diffs on this installation.
+The Linux filesystem view now includes `/dev/null` and `/dev/urandom`. The latter and `getrandom` draw bytes from a VirtIO entropy device backed by the host. The local Git tests cover SHA-1 repositories. The remote Git suite below exercises the HTTPS helper. Use `--no-pager` for interactive history and diffs on this installation.
 
 To run the development-tool suite from the host:
 
@@ -417,6 +417,32 @@ python3 tests/linux_apps.py --development
 ```
 
 The suite runs on the factory release and again after Solin rebuilds and boots its own kernel and userland. It exercises direct script execution, argument and environment handling, overlapping Make recipes, selective rebuilds, failed dependencies, and Git branch history after power loss.
+
+### Serve HTTPS, clone a project and run it with Python
+
+With the VM stopped, run `make install-runtime-apps` and then `make run`. The package installs unchanged Alpine ARM64 Nginx 1.28.3, curl 8.14.1, Git 2.49.1 with its HTTPS helper, and CPython 3.12.16 with the SQLite CLI. For a smaller disk installation, choose `make install-nginx`, `make install-runtime-curl`, `make install-git-https` or `make install-python3`.
+
+In a standalone VM you can use Python immediately:
+
+```text
+solin# python3 -c 'import json, sqlite3; print(json.dumps({"sqlite": sqlite3.sqlite_version}))'
+{"sqlite": "3.49.2"}
+```
+
+The Python installer packages the distribution's standard-library Python sources in `/usr/lib/python312.zip`. It includes the native SQLite, JSON, datetime, struct, math and zlib extensions. Other native extensions and third-party packages are untested.
+
+Run the network examples through the acceptance suite. It creates the private LAN, DNS records, temporary certificate authority and disk volumes. The host needs Docker with ARM64 container support, Python 3 and the `openssl` command.
+
+```sh
+make build
+python3 tests/linux_apps.py --runtime
+```
+
+- **Nginx and curl.** One Solin VM runs Nginx in single-process mode using epoll. A second Solin VM fetches `https://web.solin.test:8443/hello.txt` with the test CA and receives `Hello from Solin`. Curl rejects an untrusted issuer and a wrong hostname. The suite repeats these checks after a cold boot.
+- **Git over HTTPS.** A Solin client clones from a Linux test server running Git's smart HTTP backend. The test verifies the remote commit ID, runs the checkout, publishes a second commit at the origin, fetches it and fast-forwards the branch. Both Git discovery and pack transfer travel over verified HTTPS.
+- **CPython and SQLite.** The checked-out Python script imports a sibling module, reads a JSON file and writes to SQLite. After a power cut and cold boot, Python and the SQLite CLI read both committed greetings, and `git fsck --full` checks the repository. Separate musl probes check pthread creation and join, shared file descriptors, futex wakeups, and epoll readiness for event descriptors.
+
+The suite runs on the factory release and on a matched kernel and userland built and booted inside Solin. Nginx uses an explicit configuration, certificate and key. The test generates fresh credentials for each run.
 
 ## Background jobs
 

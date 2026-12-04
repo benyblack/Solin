@@ -22,7 +22,8 @@ struct fd_table {
     bool close_on_exec[SOLIN_FD_MAX];
 };
 enum fd_type {
-    FD_FILE, FD_DIRECTORY, FD_TERMINAL, FD_PIPE, FD_SOCKET, FD_LOG, FD_PROC_FILE, FD_PROC_DIRECTORY
+    FD_FILE, FD_DIRECTORY, FD_TERMINAL, FD_PIPE, FD_SOCKET, FD_LOG, FD_PROC_FILE, FD_PROC_DIRECTORY,
+    FD_ANONYMOUS
 };
 struct fd_info {
     enum fd_type type;
@@ -70,6 +71,14 @@ size_t fd_service_log_read(unsigned index, char *buffer);
 void fd_service_log_clear(unsigned index);
 bool fd_ready(struct fd_table *table, int fd, bool writing, bool console_input);
 unsigned fd_linux_poll(struct fd_table *table, int fd, unsigned events, bool console_input);
+long fd_linux_eventfd(struct fd_table *table, uint32_t initial, unsigned flags);
+struct linux_epoll_event { uint32_t events, padding; uint64_t data; };
+_Static_assert(sizeof(struct linux_epoll_event) == 16, "ARM64 Linux epoll_event ABI");
+void fd_linux_epoll_refresh(void);
+long fd_linux_epoll_create(struct fd_table *table, unsigned flags);
+long fd_linux_epoll_ctl(struct fd_table *table, int epfd, int operation, int fd, uintptr_t event);
+bool fd_linux_epoll_ready(const struct fd_table *table, int epfd);
+long fd_linux_epoll_collect(struct fd_table *table, int epfd, uintptr_t output, int maximum);
 long fd_linux_socket_result(long result, bool nonblocking);
 long fd_linux_socket_syscall(struct fd_table *table, unsigned long call, const uint64_t args[6]);
 bool fd_linux_socket_ready(const struct fd_table *table, unsigned long call, int fd);
