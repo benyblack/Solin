@@ -159,6 +159,30 @@ Run `make gui SOLIN_GPU=metal` on an Apple silicon Mac or `make gui` for softwar
 
 ![Breakout after a paddle return with one brick cleared and three balls left](docs/desktop-breakout.png)
 
+Breakout advances collisions every 12 ms and interpolates the ball and paddle between those positions. During play it can publish up to 120 different poses per second. It repaints the pixels exposed by moving sprites and sleeps when the board is still. The GUI build of QEMU wakes its VNC encoder when the guest publishes damage.
+
+The browser keeps up to three complete guest frames and displays one per refresh. When the game runs faster than the monitor, the viewer discards the oldest queued frame. This smooths out short gaps in VNC delivery at the cost of some input latency. The queue drains when the desktop stops changing.
+
+To measure the game on your own display, run these commands with Playwright and Chromium or Google Chrome installed. Each opens the normal `make gui` viewer on a disposable disk. Keep the browser in front for the full minute. On a multi-monitor Mac, add `--window-position X,Y` to choose the display.
+
+```sh
+python3 tests/gui_breakout_fps.py --headed --build factory
+python3 tests/gui_breakout_fps.py --headed --build guest-built
+```
+
+The test steers the paddle through noVNC and reads the visible canvas once per browser animation frame. A frame counts when the guest frame number advances and the ball, paddle, or bricks visibly change. The report includes the slowest second, frame intervals, key-to-paddle latency, and score. The guest-built test compiles and boots the kernel and user programs inside Solin and checks their installed hashes before playing.
+
+On an Apple M5 Max, foreground Chrome showed the following results with the default 640×480 software-rendered desktop. Each run lasted 61 seconds and included at least 60 seconds of active play. The average includes time spent relaunching the ball.
+
+| Display | Solin build | Distinct visible frames | Average FPS | Frames in slowest second | Median key-to-paddle |
+| --- | --- | ---: | ---: | ---: | ---: |
+| 60 Hz LG | Factory | 3,639 | 59.64 | 50 | 46.9 ms |
+| 60 Hz LG | Guest-built | 3,634 | 59.56 | 50 | 47.1 ms |
+| 120 Hz Retina | Factory | 7,206 | 118.10 | 91 | 28.3 ms |
+| 120 Hz Retina | Guest-built | 7,187 | 117.79 | 92 | 29.6 ms |
+
+The test uses 59.5 visible FPS as the pass threshold for a nominal 60 Hz display. An earlier factory run on the LG averaged 59.39 FPS and missed that threshold. The original factory image averaged 32.58 FPS in the headless Chrome baseline.
+
 ### Present complete frames
 
 On the 1024×768 desktop, run `checker --animate` from the serial shell and drag Terminal across the checkerboard. Each of the fourteen bands carries the frame number. Solin collects each window's writes until the app commits, then the desktop composes a stable image and publishes the damaged rectangle in one VirtIO transfer and flush.
@@ -989,7 +1013,7 @@ Updates write changed blocks before publishing a checksummed checkpoint. Two alt
 
 `make run` and `make install` use the Docker volume `solin-data`. Files survive reboot, shutdown, and image rebuilds. To use a separate disk, pass the same `SOLIN_VOLUME=solin-second` to both targets.
 
-The launcher converts earlier disk formats offline, including the previous 64-entry filesystem. It migrates into a temporary image and replaces the original after conversion and installation succeed. Upgrades refresh recognized stock tools and sources, preserve user replacements and deletions, and add the SDK and userland sources. When the confirmed kernel and any previous kernel are recognized factory versions, the launcher can stage the new kernel for a trial boot from either slot. It saves the complete pre-upgrade disk before rotating those slots. The backup for a release 25 disk is `/data/solin-before-v26.img`. Earlier disks use `/data/solin-before-v25.img`. Custom kernels, pending trials and guest-managed releases keep their existing boot selection.
+The launcher converts earlier disk formats offline, including the previous 64-entry filesystem. It migrates into a temporary image and replaces the original after conversion and installation succeed. Upgrades refresh recognized stock tools and sources, preserve user replacements and deletions, and add the SDK and userland sources. When the confirmed kernel and any previous kernel are recognized factory versions, the launcher can stage the new kernel for a trial boot from either slot. It saves the complete pre-upgrade disk before rotating those slots. The backup for a release 25 disk is `/data/solin-before-v26.img`. Earlier disks use `/data/solin-before-v25.img`. Custom kernels, pending trials and guest-managed releases keep their existing boot selection. The release 26 to 27 upgrade refreshes stock Breakout on saved disks and keeps the selected kernel slot.
 
 ## How it boots
 

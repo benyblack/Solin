@@ -64,9 +64,26 @@ COPY sdk/ include/ /usr/share/solin/include/
 COPY user/api.h user/window.h user/stream.h /usr/share/solin/include/
 RUN disktool create /solin.img && solin-seed /solin.img && disktool boot-seed /solin.img /solin.elf
 
+# Keep QEMU's RFB protocol and input handling. Wake its VNC encoder when
+# VirtIO-GPU publishes damage instead of waiting for the stock 30 ms refresh.
+FROM debian:trixie-slim AS gui-qemu
+RUN sed -i 's/^Types: deb$/Types: deb deb-src/' /etc/apt/sources.list.d/debian.sources && \
+    apt-get update && apt-get install -y --no-install-recommends \
+        build-essential dpkg-dev meson pkg-config python3-venv ca-certificates \
+        libfdt-dev libglib2.0-dev libjpeg62-turbo-dev libpixman-1-dev libpng-dev libslirp-dev zlib1g-dev && \
+    apt-get source qemu
+RUN mkdir /build && mv /qemu-*/ /src
+WORKDIR /build
+RUN /src/configure --target-list=aarch64-softmmu --without-default-features --disable-download --disable-install-blobs \
+    --enable-vnc --enable-vnc-jpeg --enable-png --enable-pixman --enable-slirp --enable-kvm \
+    --enable-fdt=system --prefix=/usr --datadir=/usr/share
+COPY tools/qemu-vnc-refresh.patch /build/vnc.patch
+RUN patch --directory=/src --strip=1 < /build/vnc.patch && ninja -j 12 qemu-system-aarch64 && strip qemu-system-aarch64
+
 FROM debian:trixie-slim
 ARG SOLIN_RAM_MIB
 RUN apt-get update && apt-get install -y --no-install-recommends qemu-system-arm novnc python3-aiohttp && rm -rf /var/lib/apt/lists/*
+COPY --from=gui-qemu /build/qemu-system-aarch64 /usr/bin/solin-qemu-gui
 COPY --from=compiler-source /solin-compiler-source.tar.gz /usr/share/doc/solin/solin-compiler-source.tar.gz
 COPY --from=user /usr/share/doc/musl/copyright /usr/share/doc/solin/musl-copyright
 COPY user/tinycc/COPYING /usr/share/doc/solin/TinyCC-COPYING
@@ -78,6 +95,10 @@ COPY --from=kernel /boot.elf /boot.elf
 RUN echo "$SOLIN_RAM_MIB" > /usr/share/solin/ram-mib
 COPY tools/gui_server.py /usr/local/bin/solin-gui-server
 COPY tools/gui_audio.js /usr/local/share/solin/gui_audio.js
+COPY tools/gui_frame_queue.js /usr/share/novnc/core/solin-frame-queue.js
+RUN --mount=from=gui-qemu,source=/usr/bin/patch,target=/tmp/patch \
+    --mount=source=tools/novnc-frame-queue.patch,target=/tmp/novnc-frame-queue.patch \
+    /tmp/patch --directory=/usr/share/novnc --strip=1 < /tmp/novnc-frame-queue.patch
 COPY tools/film-range.py /usr/local/bin/solin-film-range
 COPY tools/gpu-mailbox.py /usr/local/bin/solin-gpu-mailbox
 COPY tools/metal-bridge.py /usr/local/bin/solin-metal-bridge

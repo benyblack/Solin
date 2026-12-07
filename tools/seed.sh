@@ -23,7 +23,7 @@ fi
 # Refresh stock inputs by content, leaving edited files and deletions alone.
 upgrade_stock() (
     old=$(mktemp)
-    trap 'rm -f "$old"' EXIT
+    trap 'rm -f "$old" "$old.normalized"' EXIT
     set --
     version=${mode#stock-v}
     while [ "$version" -ge 3 ]; do
@@ -43,7 +43,16 @@ upgrade_stock() (
         [ "${new%% *}" != "$hash" ] || return 0
         if disktool extract "$disk" "$path" > "$old"; then
             actual=$(sha256sum "$old")
-            if [ "${actual%% *}" = "$hash" ]; then disktool "$op" "$disk" "$path" "$files/$input"; fi
+            if [ "${actual%% *}" != "$hash" ]; then
+                # Factory GCC builds can differ only in a temporary object filename
+                # in the ELF symbol table. The optional third column recognizes them.
+                canonical=$(printf '%s\n' "$stock" | awk -v path="$input" '$2 == path {print $3; exit}')
+                [ -n "$canonical" ] || return 0
+                LC_ALL=C sed -zE 's/^cc[[:alnum:]]{6}\.o$/ccXXXXXX.o/' "$old" > "$old.normalized"
+                actual=$(sha256sum "$old.normalized")
+                [ "${actual%% *}" = "$canonical" ] || return 0
+            fi
+            disktool "$op" "$disk" "$path" "$files/$input"
         else
             [ "$?" = 3 ] || return 1
         fi
@@ -119,7 +128,7 @@ else
     disktool source "$disk" /movies/demo.mpg "$files/demo.mpg"
 fi
 case "$mode" in
-stock-v[3-9]|stock-v1[0-9]|stock-v2[0-5])
+stock-v[3-9]|stock-v1[0-9]|stock-v2[0-6])
     upgrade_stock
     # Release 3 had core.elf but did not yet expose its release-install alias.
     if [ "$mode" = stock-v3 ]; then

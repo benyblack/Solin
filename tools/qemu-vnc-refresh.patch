@@ -1,0 +1,26 @@
+--- a/ui/vnc.c
++++ b/ui/vnc.c
+@@ -62,5 +62,5 @@
+ } VncConnection;
+
+-#define VNC_REFRESH_INTERVAL_BASE GUI_REFRESH_INTERVAL_DEFAULT
++#define VNC_REFRESH_INTERVAL_BASE 4
+ #define VNC_REFRESH_INTERVAL_INC  50
+ #define VNC_REFRESH_INTERVAL_MAX  GUI_REFRESH_INTERVAL_IDLE
+@@ -678,4 +678,8 @@
+
+     vnc_set_area_dirty(s->dirty, vd, x, y, w, h);
++    /* Wake an idle display when the GPU commits new damage. */
++    if (!QTAILQ_EMPTY(&vd->clients)) {
++        update_displaychangelistener(&vd->dcl, 1);
++    }
+ }
+
+@@ -2093,4 +2097,7 @@
+             vnc_desktop_resize_ext(vs, 0);
+         }
++    }
++    if (!incremental || vs->has_dirty) {
++        update_displaychangelistener(&vs->vd->dcl, 1);
+     }
+ }

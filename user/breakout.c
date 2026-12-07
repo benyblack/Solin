@@ -12,7 +12,8 @@ enum {
     BALL_SIZE = 7, BALL_SPEED_Y = 3, MAX_BALL_SPEED_X = 3, STARTING_BALLS = 3,
     HUD_X = 18, HUD_Y = 10, HUD_WIDTH = 380, HUD_HEIGHT = 24,
     CARD_WIDTH = 230, CARD_HEIGHT = 47, CARD_Y = 196,
-    TICK_MS = 12, FRAME_MS = 24, MAX_TICKS = 8, CHUNK_ROWS = 32,
+    TICK_MS = 12, FRAME_HZ = 120, MAX_TICKS = 8, CHUNK_ROWS = 32,
+    STAMP_PIXELS = 5, STAMP_X = 1, STAMP_Y = 5, STAMP_COLORS = 16,
 };
 
 #define COLOR(rgb) (0xff000000u | (rgb))
@@ -25,7 +26,8 @@ enum {
 #define GOLD COLOR(0xffda83)
 
 enum texture_id {
-    BACKDROP = 1, FIRST_BRICK, PADDLE = FIRST_BRICK + ROWS, BALL, HUD, CARD, TEXTURE_COUNT,
+    BOARD = 1, PADDLE, BALL, CARD, FIRST_STAMP, FIRST_BRICK = FIRST_STAMP + STAMP_COLORS,
+    HUD = FIRST_BRICK + ROWS, TEXTURE_COUNT,
 };
 
 enum phase { READY, PLAYING, PAUSED, LOST, WON };
@@ -42,11 +44,27 @@ struct texture {
     uint32_t *pixels;
 };
 
+struct positions {
+    int paddle, ball_x, ball_y;
+};
+
+struct board_frame {
+    struct positions positions;
+    enum phase phase;
+    unsigned bricks[ROWS], score, balls;
+};
+
+struct damage {
+    struct solin_window_rect rects[ROWS * COLUMNS + 6];
+    unsigned count;
+};
+
 struct renderer {
     int gpu;
     unsigned window, frame;
     struct texture textures[TEXTURE_COUNT];
     uint32_t *fallback;
+    struct board_frame shown;
 };
 
 static const uint32_t brick_colors[ROWS] = {
@@ -124,11 +142,11 @@ static bool hit_brick(struct game *g, bool horizontal, int *boundary)
     return false;
 }
 
-static bool tick(struct game *g)
+static void tick(struct game *g)
 {
-    bool moved = move_paddle(g);
+    move_paddle(g);
     if (g->phase != PLAYING)
-        return moved;
+        return;
 
     g->ball_x += g->dx;
     int old_y = g->ball_y;
@@ -140,7 +158,7 @@ static bool tick(struct game *g)
         g->ball_x = boundary;
         g->dx = -g->dx;
         if (g->phase == WON)
-            return true;
+            return;
     }
 
     g->ball_y += g->dy;
@@ -164,7 +182,6 @@ static bool tick(struct game *g)
         g->phase = --g->balls ? READY : LOST;
         anchor_ball(g);
     }
-    return true;
 }
 
 static bool idle(const struct game *g)
@@ -280,7 +297,7 @@ static bool allocate_texture(struct renderer *r, unsigned id, unsigned w, unsign
 
 static bool prepare_textures(struct renderer *r)
 {
-    if (!allocate_texture(r, BACKDROP, WIDTH, HEIGHT) ||
+    if (!allocate_texture(r, BOARD, WIDTH, HEIGHT) ||
         !allocate_texture(r, PADDLE, PADDLE_WIDTH, PADDLE_HEIGHT) ||
         !allocate_texture(r, BALL, BALL_SIZE, BALL_SIZE) ||
         !allocate_texture(r, HUD, HUD_WIDTH, HUD_HEIGHT) ||
@@ -289,8 +306,16 @@ static bool prepare_textures(struct renderer *r)
     for (unsigned row = 0; row < ROWS; ++row)
         if (!allocate_texture(r, FIRST_BRICK + row, BRICK_WIDTH, BRICK_HEIGHT))
             return false;
+    for (unsigned i = 0; i < STAMP_COLORS; ++i) {
+        unsigned id = FIRST_STAMP + i;
+        if (!allocate_texture(r, id, 1, 1))
+            return false;
+        /* Shade five pixels along the ball's lower edge with the frame number.
+           The top edge still has the same gold color as the original ball. */
+        r->textures[id].pixels[0] = COLOR(0xffda80 + i);
+    }
 
-    struct texture *t = &r->textures[BACKDROP];
+    struct texture *t = &r->textures[BOARD];
     fill(t, 0, 0, WIDTH, HEIGHT, BACKGROUND);
     fill(t, FIELD_LEFT, FIELD_TOP, FIELD_RIGHT - FIELD_LEFT + 1,
          FIELD_BOTTOM - FIELD_TOP + 1, BORDER);
@@ -327,11 +352,11 @@ static void start_gpu(struct renderer *r)
     r->gpu = graphics_open();
     if (r->gpu < 0)
         return;
-    for (unsigned id = 1; id < TEXTURE_COUNT; ++id) {
+    for (unsigned id = BOARD; id < FIRST_BRICK; ++id) {
         struct texture *t = &r->textures[id];
-        int result = id == HUD || id == CARD ?
-                     graphics_create(r->gpu, id, GRAPHICS_BGRA, t->width, t->height) :
-                     graphics_upload(r->gpu, id, GRAPHICS_BGRA, t->width, t->height, t->pixels);
+        int result = id == BOARD || id == CARD
+                     ? graphics_create(r->gpu, id, GRAPHICS_BGRA, t->width, t->height)
+                     : graphics_upload(r->gpu, id, GRAPHICS_BGRA, t->width, t->height, t->pixels);
         if (result < 0) {
             stop_gpu(r);
             return;
@@ -339,11 +364,12 @@ static void start_gpu(struct renderer *r)
     }
 }
 
-static void update_texture(struct renderer *r, unsigned id)
+static void update_texture(struct renderer *r, unsigned id, struct solin_window_rect rect)
 {
     const struct texture *t = &r->textures[id];
-    if (r->gpu >= 0 && graphics_update(r->gpu, id, GRAPHICS_BGRA, 0, 0,
-                                      t->width, t->height, t->pixels, t->width * 4) < 0)
+    if (r->gpu >= 0 &&
+        graphics_update(r->gpu, id, GRAPHICS_BGRA, rect.x, rect.y, rect.width, rect.height,
+                        t->pixels + rect.y * t->width + rect.x, t->width * 4) < 0)
         stop_gpu(r);
 }
 
@@ -353,87 +379,215 @@ static struct graphics_layer sprite(const struct renderer *r, unsigned id, int x
     return (struct graphics_layer){id, x, y, t->width, t->height, 255};
 }
 
-static long draw_cpu(struct renderer *r, const struct graphics_layer *layers, unsigned count)
+static const struct solin_window_rect whole_board = {0, 0, WIDTH, HEIGHT};
+
+static unsigned smaller(unsigned a, unsigned b)
+{
+    return a < b ? a : b;
+}
+
+static unsigned larger(unsigned a, unsigned b)
+{
+    return a > b ? a : b;
+}
+
+static void include_rect(struct solin_window_rect *bounds, struct solin_window_rect rect)
+{
+    if (!bounds->width) {
+        *bounds = rect;
+        return;
+    }
+    unsigned right = larger(bounds->x + bounds->width, rect.x + rect.width);
+    unsigned bottom = larger(bounds->y + bounds->height, rect.y + rect.height);
+    bounds->x = smaller(bounds->x, rect.x);
+    bounds->y = smaller(bounds->y, rect.y);
+    bounds->width = right - bounds->x;
+    bounds->height = bottom - bounds->y;
+}
+
+static void damage_rect(struct damage *damage, struct solin_window_rect rect)
+{
+    for (unsigned i = 0; i < damage->count;) {
+        struct solin_window_rect old = damage->rects[i];
+        if (rect.x <= old.x + old.width && old.x <= rect.x + rect.width &&
+            rect.y <= old.y + old.height && old.y <= rect.y + rect.height) {
+            include_rect(&rect, old);
+            damage->rects[i] = damage->rects[--damage->count];
+            i = 0;
+        } else {
+            ++i;
+        }
+    }
+    damage->rects[damage->count++] = rect;
+}
+
+static void place_tile(struct texture *target, const struct texture *source,
+                       unsigned source_x, unsigned source_y, struct solin_window_rect rect)
+{
+    for (unsigned row = 0; row < rect.height; ++row)
+        memcpy(target->pixels + (rect.y + row) * target->width + rect.x,
+               source->pixels + (source_y + row) * source->width + source_x,
+               rect.width * sizeof(*target->pixels));
+}
+
+static void update_board(struct renderer *r, const struct game *g, struct damage *damage)
+{
+    struct texture *board = &r->textures[BOARD];
+    struct solin_window_rect changed = {0};
+    for (unsigned row = 0; row < ROWS; ++row) {
+        unsigned changed_bricks = g->bricks[row] ^ r->shown.bricks[row];
+        if (!changed_bricks)
+            continue;
+        for (unsigned col = 0; col < COLUMNS; ++col) {
+            unsigned bit = 1u << col;
+            if (!(changed_bricks & bit))
+                continue;
+            struct solin_window_rect brick = {
+                BRICK_X + col * BRICK_PITCH_X, BRICK_Y + row * BRICK_PITCH_Y,
+                BRICK_WIDTH, BRICK_HEIGHT,
+            };
+            if (g->bricks[row] & bit)
+                place_tile(board, &r->textures[FIRST_BRICK + row], 0, 0, brick);
+            else
+                fill(board, brick.x, brick.y, brick.width, brick.height, FIELD);
+            damage_rect(damage, brick);
+            include_rect(&changed, brick);
+        }
+    }
+    if (!r->frame || r->shown.score != g->score || r->shown.balls != g->balls) {
+        struct solin_window_rect hud = {HUD_X, HUD_Y, HUD_WIDTH, HUD_HEIGHT};
+        draw_hud(&r->textures[HUD], g->score, g->balls);
+        place_tile(board, &r->textures[HUD], 0, 0, hud);
+        damage_rect(damage, hud);
+        include_rect(&changed, hud);
+    }
+    if (!r->frame)
+        changed = whole_board;
+    if (changed.width)
+        update_texture(r, BOARD, changed);
+}
+
+static long draw_cpu(struct renderer *r, const struct graphics_layer *layers, unsigned count,
+                     const struct damage *damage)
 {
     if (!r->fallback)
         r->fallback = user_alloc(WIDTH * CHUNK_ROWS * sizeof(*r->fallback));
     if (!r->fallback)
         return -1;
-    for (unsigned top = 0; top < HEIGHT; top += CHUNK_ROWS) {
-        unsigned rows = HEIGHT - top < CHUNK_ROWS ? HEIGHT - top : CHUNK_ROWS;
-        for (unsigned i = 0; i < count; ++i) {
-            const struct graphics_layer *layer = &layers[i];
-            const struct texture *t = &r->textures[layer->texture];
-            unsigned y = layer->y, end = y + t->height;
-            unsigned first = y > top ? y : top;
-            unsigned last = end < top + rows ? end : top + rows;
-            for (unsigned row = first; row < last; ++row)
-                memcpy(r->fallback + (row - top) * WIDTH + layer->x,
-                       t->pixels + (row - y) * t->width, t->width * sizeof(*t->pixels));
+
+    for (unsigned i = 0; i < damage->count; ++i) {
+        struct solin_window_rect rect = damage->rects[i];
+        for (unsigned top = rect.y, end = top + rect.height; top < end; top += CHUNK_ROWS) {
+            unsigned rows = smaller(end - top, CHUNK_ROWS);
+            struct texture chunk = {rect.width, rows, r->fallback};
+            for (unsigned j = 0; j < count; ++j) {
+                const struct graphics_layer *layer = &layers[j];
+                const struct texture *t = &r->textures[layer->texture];
+                unsigned x = layer->x, y = layer->y;
+                unsigned left = larger(x, rect.x), right = smaller(x + t->width, rect.x + rect.width);
+                unsigned start = larger(y, top), bottom = smaller(y + t->height, top + rows);
+                if (left < right && start < bottom)
+                    place_tile(&chunk, t, left - x, start - y, (struct solin_window_rect){
+                        left - rect.x, start - top, right - left, bottom - start,
+                    });
+            }
+            bool commit = i + 1 == damage->count && top + rows == end;
+            long result = window_present(r->window, rect.x, top, rect.width, rows,
+                                         r->fallback, rect.width, commit);
+            if (result < 0)
+                return result;
         }
-        long result = window_present(r->window, 0, top, WIDTH, rows, r->fallback,
-                                     WIDTH, top + rows == HEIGHT);
-        if (result < 0)
-            return result;
     }
     return 0;
 }
 
-static long draw(struct renderer *r, const struct game *g)
+static long draw(struct renderer *r, const struct game *g, struct positions pos, bool full)
 {
-    struct graphics_layer layers[ROWS * COLUMNS + 5];
+    unsigned frame = r->frame + 1;
+    struct damage damage = {0};
+    struct graphics_layer layers[STAMP_PIXELS + 4];
     unsigned count = 0;
-    layers[count++] = sprite(r, BACKDROP, 0, 0);
-    layers[count++] = sprite(r, HUD, HUD_X, HUD_Y);
-    for (unsigned row = 0; row < ROWS; ++row)
-        for (unsigned col = 0; col < COLUMNS; ++col)
-            if (g->bricks[row] & (1u << col))
-                layers[count++] = sprite(r, FIRST_BRICK + row, BRICK_X + col * BRICK_PITCH_X,
-                                         BRICK_Y + row * BRICK_PITCH_Y);
-    layers[count++] = sprite(r, PADDLE, g->paddle, PADDLE_Y);
-    if (g->phase != LOST)
-        layers[count++] = sprite(r, BALL, g->ball_x, g->ball_y);
-    if (g->phase != PLAYING)
-        layers[count++] = sprite(r, CARD, (WIDTH - CARD_WIDTH) / 2, CARD_Y);
+    bool had_gpu = r->gpu >= 0;
+    update_board(r, g, &damage);
+    layers[count++] = sprite(r, BOARD, 0, 0);
 
-    if (r->gpu >= 0) {
-        if (!graphics_present_window(r->gpu, r->window, ++r->frame, WIDTH, HEIGHT, layers, count, 0))
-            return 0;
-        stop_gpu(r);
+    const struct board_frame *old = &r->shown;
+    if (old->positions.paddle != pos.paddle) {
+        damage_rect(&damage, (struct solin_window_rect){
+            old->positions.paddle, PADDLE_Y, PADDLE_WIDTH, PADDLE_HEIGHT,
+        });
+        damage_rect(&damage, (struct solin_window_rect){pos.paddle, PADDLE_Y, PADDLE_WIDTH, PADDLE_HEIGHT});
     }
-    return draw_cpu(r, layers, count);
+    layers[count++] = sprite(r, PADDLE, pos.paddle, PADDLE_Y);
+    if (old->phase != LOST)
+        damage_rect(&damage, (struct solin_window_rect){
+            old->positions.ball_x, old->positions.ball_y, BALL_SIZE, BALL_SIZE,
+        });
+    if (g->phase != LOST) {
+        damage_rect(&damage, (struct solin_window_rect){pos.ball_x, pos.ball_y, BALL_SIZE, BALL_SIZE});
+        layers[count++] = sprite(r, BALL, pos.ball_x, pos.ball_y);
+        for (unsigned i = 0; i < STAMP_PIXELS; ++i) {
+            unsigned color = (frame >> (i * 4)) & (STAMP_COLORS - 1);
+            layers[count++] = sprite(r, FIRST_STAMP + color, pos.ball_x + STAMP_X + i, pos.ball_y + STAMP_Y);
+        }
+    }
+
+    struct solin_window_rect card = {(WIDTH - CARD_WIDTH) / 2, CARD_Y, CARD_WIDTH, CARD_HEIGHT};
+    if (!r->frame || old->phase != g->phase)
+        damage_rect(&damage, card);
+    if (g->phase != PLAYING) {
+        if (!r->frame || old->phase != g->phase) {
+            draw_card(&r->textures[CARD], g->phase);
+            update_texture(r, CARD, (struct solin_window_rect){0, 0, CARD_WIDTH, CARD_HEIGHT});
+        }
+        layers[count++] = sprite(r, CARD, card.x, card.y);
+    }
+
+    if (full || !r->frame || (had_gpu && r->gpu < 0))
+        damage = (struct damage){.rects = {whole_board}, .count = 1};
+
+    if (damage.count && r->gpu >= 0) {
+        struct solin_window_rect bounds = {0};
+        for (unsigned i = 0; i < damage.count; ++i)
+            include_rect(&bounds, damage.rects[i]);
+        if (!graphics_present_window_rect(r->gpu, r->window, frame, WIDTH, HEIGHT,
+                                          layers, count, bounds, 0))
+            goto shown;
+        stop_gpu(r);
+        damage = (struct damage){.rects = {whole_board}, .count = 1};
+    }
+    if (damage.count && draw_cpu(r, layers, count, &damage) < 0)
+        return -1;
+
+shown:
+    r->frame = frame;
+    r->shown = (struct board_frame){.positions = pos, .phase = g->phase,
+                                    .score = g->score, .balls = g->balls};
+    memcpy(r->shown.bricks, g->bricks, sizeof(g->bricks));
+    return 0;
+}
+
+static struct positions positions(const struct game *g)
+{
+    return (struct positions){g->paddle, g->ball_x, g->ball_y};
+}
+
+static int interpolate(int previous, int current, unsigned elapsed)
+{
+    return (previous * (TICK_MS - elapsed) + current * elapsed + TICK_MS / 2) / TICK_MS;
 }
 
 static int play(struct renderer *r)
 {
     struct game g;
     restart(&g);
-    unsigned last_score = ~0u, last_balls = 0;
-    enum phase last_phase = PLAYING;
-    bool dirty = true;
-    unsigned long next_tick = system_uptime_ms();
-    unsigned long next_frame = next_tick;
+    struct positions previous = positions(&g);
+    bool redraw = true, full = true;
+    unsigned long next_tick = 0, next_frame = 0;
     while (true) {
-        if (dirty) {
-            if (last_score != g.score || last_balls != g.balls) {
-                draw_hud(&r->textures[HUD], g.score, g.balls);
-                update_texture(r, HUD);
-                last_score = g.score;
-                last_balls = g.balls;
-            }
-            if (last_phase != g.phase && g.phase != PLAYING) {
-                draw_card(&r->textures[CARD], g.phase);
-                update_texture(r, CARD);
-            }
-            last_phase = g.phase;
-            if (draw(r, &g) < 0)
-                return 1;
-            dirty = false;
-        }
-
-        bool waiting = idle(&g);
+        bool resting = idle(&g);
         solin_gui_event_t event;
-        long received = window_event_read(r->window, &event, waiting);
+        long received = window_event_read(r->window, &event, resting && !redraw);
         while (received > 0) {
             if (event.type == SOLIN_WINDOW_CLOSE ||
                 (event.type == SOLIN_GUI_KEY && event.key == SOLIN_GUI_ESCAPE &&
@@ -441,28 +595,68 @@ static int play(struct renderer *r)
                 return 0;
             if (event.type == SOLIN_WINDOW_GPU_LOST && r->gpu >= 0) {
                 stop_gpu(r);
-                dirty = true;
+                redraw = full = true;
             }
-            dirty |= handle_event(&g, event);
+            if (handle_event(&g, event)) {
+                previous = positions(&g);
+                redraw = true;
+            }
             received = window_event_read(r->window, &event, false);
         }
         if (received < 0)
             return 1;
 
         unsigned long now = system_uptime_ms();
-        if (waiting || (now > next_tick && now - next_tick > MAX_TICKS * TICK_MS))
-            next_tick = now;
-        unsigned ticks = 0;
-        while (!idle(&g) && next_tick <= now && ticks < MAX_TICKS) {
-            dirty |= tick(&g);
-            next_tick += TICK_MS;
-            ++ticks;
+        if (resting || (now > next_tick && now - next_tick >= MAX_TICKS * TICK_MS)) {
+            previous = positions(&g);
+            next_tick = now + TICK_MS;
+            next_frame = now * FRAME_HZ;
         }
-        if (!idle(&g)) {
-            if (waiting || now >= next_frame)
-                next_frame = now + FRAME_MS;
-            if (next_frame > now)
-                process_delay(next_frame - now);
+
+        while (!idle(&g) && next_tick <= now) {
+            enum phase phase = g.phase;
+            previous = positions(&g);
+            tick(&g);
+            if (phase != g.phase) {
+                previous = positions(&g);
+                redraw = true;
+            }
+            next_tick += TICK_MS;
+        }
+
+        resting = idle(&g);
+        if (resting || now * FRAME_HZ >= next_frame) {
+            struct positions pos = positions(&g);
+            if (!resting) {
+                /* Render between two collision-tested positions one tick behind
+                   the simulation. A ball reset starts a new pair of positions. */
+                unsigned elapsed = TICK_MS - (next_tick - now);
+                pos = (struct positions){
+                    interpolate(previous.paddle, pos.paddle, elapsed),
+                    interpolate(previous.ball_x, pos.ball_x, elapsed),
+                    interpolate(previous.ball_y, pos.ball_y, elapsed),
+                };
+            }
+            const struct board_frame *shown = &r->shown;
+            if (redraw || pos.paddle != shown->positions.paddle ||
+                pos.ball_x != shown->positions.ball_x || pos.ball_y != shown->positions.ball_y ||
+                g.score != shown->score || g.balls != shown->balls) {
+                if (draw(r, &g, pos, full) < 0)
+                    return 1;
+                redraw = full = false;
+            }
+            /* The remote viewer samples independently at 60 Hz. Publish new
+               poses up to 120 Hz so small transport delays leave a fresh frame
+               available. Keep absolute deadlines in 1/FRAME_HZ ms units. */
+            if (now * FRAME_HZ >= next_frame)
+                next_frame += ((now * FRAME_HZ - next_frame) / 1000 + 1) * 1000;
+        }
+        if (!resting) {
+            unsigned long frame_ms = (next_frame + FRAME_HZ - 1) / FRAME_HZ;
+            unsigned long wake = next_tick < frame_ms ? next_tick : frame_ms;
+            now = system_uptime_ms();
+            if (wake > now)
+                process_delay(wake - now);
         }
     }
 }

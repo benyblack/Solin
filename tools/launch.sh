@@ -28,14 +28,15 @@ edit_disk() (
         *:0) solin-seed "$pending" existing-userland || exit 1 ;;
         *:1) solin-seed "$pending" existing-shell || exit 1 ;;
         *:2) solin-seed "$pending" existing-native || exit 1 ;;
-        *:3|*:4|*:5|*:6|*:7|*:8|*:9|*:10|*:11|*:12|*:13|*:14|*:15|*:16|*:17|*:18|*:19|*:20|*:21|*:22|*:23|*:24|*:25)
+        *:3|*:4|*:5|*:6|*:7|*:8|*:9|*:10|*:11|*:12|*:13|*:14|*:15|*:16|*:17|*:18|*:19|*:20|*:21|*:22|*:23|*:24|*:25|*:26)
             solin-seed "$pending" "stock-v$release" || exit 1 ;;
-        *:26) ;;
+        *:27) ;;
         *) echo "Unsupported system release $release." >&2; exit 1 ;;
     esac
     if [ "$(stat -c %s "$pending")" = 134217728 ]; then
         disktool boot-seed "$pending" /solin.elf || exit 1
     fi
+    # Releases 26 and 27 use the same kernel. Only older disks need a boot slot change.
     if [ "$release" -ge 3 ] && [ "$release" -lt 26 ] && [ "$bytes" != 134217728 ]; then
         # A previous upgrade may already have moved the confirmed kernel to B.
         # Only rotate factory slots, preserving custom kernels and managed releases.
@@ -202,12 +203,14 @@ case $(stat -c %s "$disk") in
     8192|532480|67141632) edit_disk upgrade ;;
     *)
         release=$(disktool release "$disk")
-        if [ "$release" != 26 ]; then edit_disk upgrade; fi
+        if [ "$release" != 27 ]; then edit_disk upgrade; fi
         ;;
 esac
+qemu=qemu-system-aarch64
 case ${1:-} in
     gui)
         shift
+        qemu=/usr/bin/solin-qemu-gui
         case ${SOLIN_RESOLUTION:-640x480} in
             640x480) xres=640; yres=480 ;;
             1024x768) xres=1024; yres=768 ;;
@@ -263,7 +266,7 @@ case ${1:-} in
             -device "virtio-net-device,netdev=wire,mac=$mac" "$@"
         ;;
 esac
-exec qemu-system-aarch64 -machine virt,gic-version=2,highmem-ecam=off -device i6300esb,addr=1 -action watchdog=reset -cpu cortex-a53 -smp 1 -m "$(cat /usr/share/solin/ram-mib)M" \
+exec "$qemu" -machine virt,gic-version=2,highmem-ecam=off -device i6300esb,addr=1 -action watchdog=reset -cpu cortex-a53 -smp 1 -m "$(cat /usr/share/solin/ram-mib)M" \
     -nodefaults -display none -serial stdio -monitor none -nic none \
     -global virtio-mmio.force-legacy=false \
     -drive "if=none,id=storage,file=$disk,format=raw,cache=writethrough" \

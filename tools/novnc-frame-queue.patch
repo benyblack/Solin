@@ -1,0 +1,59 @@
+--- a/core/display.js
++++ b/core/display.js
+@@ -7,4 +7,5 @@
+  */
+
++import FrameQueue from './solin-frame-queue.js';
+ import * as Log from './util/logging.js';
+ import Base64 from "./base64.js";
+@@ -41,5 +42,5 @@
+         }
+
+-        this._targetCtx = this._target.getContext('2d');
++        this._frameQueue = new FrameQueue(this._target);
+
+         // the visible canvas viewport (i.e. what actually gets seen)
+@@ -257,38 +258,10 @@
+             });
+         } else {
+-            let x = this._damageBounds.left;
+-            let y = this._damageBounds.top;
+-            let w = this._damageBounds.right - x;
+-            let h = this._damageBounds.bottom - y;
+-
+-            let vx = x - this._viewportLoc.x;
+-            let vy = y - this._viewportLoc.y;
+-
+-            if (vx < 0) {
+-                w += vx;
+-                x -= vx;
+-                vx = 0;
+-            }
+-            if (vy < 0) {
+-                h += vy;
+-                y -= vy;
+-                vy = 0;
+-            }
+-
+-            if ((vx + w) > this._viewportLoc.w) {
+-                w = this._viewportLoc.w - vx;
+-            }
+-            if ((vy + h) > this._viewportLoc.h) {
+-                h = this._viewportLoc.h - vy;
+-            }
+-
+-            if ((w > 0) && (h > 0)) {
+-                // FIXME: We may need to disable image smoothing here
+-                //        as well (see copyImage()), but we haven't
+-                //        noticed any problem yet.
+-                this._targetCtx.drawImage(this._backbuffer,
+-                                          x, y, w, h,
+-                                          vx, vy, w, h);
++            const {left, top, right, bottom} = this._damageBounds;
++            const {x, y, w, h} = this._viewportLoc;
++            if (Math.min(right, x + w) > Math.max(left, x) &&
++                Math.min(bottom, y + h) > Math.max(top, y)) {
++                this._frameQueue.present(this._backbuffer, this._viewportLoc);
+             }
+
+             this._damageBounds.left = this._damageBounds.top = 65535;

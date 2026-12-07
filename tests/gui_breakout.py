@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import platform
 import shutil
+import signal
 import subprocess
 from tempfile import TemporaryDirectory
 import time
@@ -25,12 +26,11 @@ BRICKS = [bytes.fromhex(color) for color in ("ff8c84", "ffbf6f", "7be6d2", "91b8
 
 
 def matching_metal_frame(viewer, log, origin):
-    """Match the visible board to a completed desktop sample of an app surface."""
+    """Match visible board damage to a completed desktop sample of an app surface."""
     x, y = origin
-    digest = readback_digest(viewer, x, y, WIDTH, HEIGHT)
     devices, rendered, published = {}, {}, {}
-    match = None
-    for frame in metal_records(log):
+    records = metal_records(log)
+    for frame in records:
         if frame["event"] == "metal-device":
             devices[frame["session"]] = frame
         elif frame["event"] == "metal-window-rendered":
@@ -38,29 +38,31 @@ def matching_metal_frame(viewer, log, origin):
         elif (frame["event"] == "metal-window-published"
               and (frame["width"], frame["height"]) == (WIDTH, HEIGHT)):
             published[frame["surface"]] = frame
-        elif (frame["event"] == "metal-window-composited"
-              and (frame["x"], frame["y"], frame["width"], frame["height"]) == (x, y, WIDTH, HEIGHT)
-              and frame["sha256"] == digest):
-            sources = [published[sample["surface"]] for sample in frame["sampled_surfaces"]
-                       if sample["surface"] in published
-                       and (sample["x"], sample["y"], sample["width"], sample["height"])
-                       == (x, y, WIDTH, HEIGHT)]
-            if not sources:
-                continue
-            assert all(source["readback_bytes"] == 0 for source in sources), sources
-            for source in sources:
-                work = rendered[source["surface"]]
-                assert work["gpu_status"] == "completed" and work["readback_bytes"] == 0, work
-                assert 0 < work["gpu_start_seconds"] < work["gpu_end_seconds"], work
-            assert frame["readback_bytes"] == WIDTH * HEIGHT * 4, frame
-            assert frame["gpu_status"] == "completed", frame
-            assert 0 < frame["gpu_start_seconds"] < frame["gpu_end_seconds"], frame
-            device = devices[frame["session"]]
-            assert device["device"].startswith("Apple "), device
-            assert device["registry_class"].startswith("AGXAccelerator"), device
-            assert int(device["registry_id"], 16) > 0, device
-            match = device, sources[-1]
-    return match
+    for frame in reversed(records):
+        if frame["event"] != "metal-window-composited":
+            continue
+        left, top, width, height = (frame[key] for key in ("x", "y", "width", "height"))
+        if not (x <= left < left + width <= x + WIDTH and y <= top < top + height <= y + HEIGHT):
+            continue
+        sources = [published[sample["surface"]] for sample in frame["sampled_surfaces"]
+                   if sample["surface"] in published
+                   and (sample["x"], sample["y"], sample["width"], sample["height"])
+                   == (x, y, WIDTH, HEIGHT)]
+        if not sources or frame["sha256"] != readback_digest(viewer, left, top, width, height):
+            continue
+        assert all(source["readback_bytes"] == 0 for source in sources), sources
+        for source in sources:
+            work = rendered[source["surface"]]
+            assert work["gpu_status"] == "completed" and work["readback_bytes"] == 0, work
+            assert 0 < work["gpu_start_seconds"] < work["gpu_end_seconds"], work
+        assert frame["readback_bytes"] == width * height * 4, frame
+        assert frame["gpu_status"] == "completed", frame
+        assert 0 < frame["gpu_start_seconds"] < frame["gpu_end_seconds"], frame
+        device = devices[frame["session"]]
+        assert device["device"].startswith("Apple "), device
+        assert device["registry_class"].startswith("AGXAccelerator"), device
+        assert int(device["registry_id"], 16) > 0, device
+        return device, sources[-1]
 
 
 def exercise(disk, build, mode, log, output):
@@ -231,12 +233,24 @@ def exercise(disk, build, mode, log, output):
         viewer.key(ord(" "))
         wait(ready, "new-game")
 
+        if mode == "metal":
+            # Kill this VM's Metal bridge while the board waits on input. The
+            # new stamp proves the CPU surface was drawn after GPU loss.
+            stamp = board_pixel(205, 273)
+            os.kill(first_surface["service_pid"], signal.SIGTERM)
+            wait(lambda: ready() and paddle() == 179 and ball() == (204, 268)
+                 and board_pixel(205, 273) != stamp, "ready-after-metal-loss")
+            viewer.key(ord(" "))
+            wait_frame(viewer, lambda: (pos := ball()) and 220 < pos[1] < 263,
+                       None, "CPU animation after Metal loss")
+
         viewer.key(ESCAPE)
         wait(lambda: not text_at(viewer, "Breakout", title_x, title_y, 1), "closed")
         wait_process(shell, lambda processes: "breakout" not in processes.values())
         assert "consistent" in shell("fsck")
+    recovery = ", CPU recovery after Metal loss" if mode == "metal" else ""
     print(f"{label}: {renderer} showed live Breakout, held-arrow focus switching, a scored brick "
-          "and paddle return, pause, restart, game over and clean shutdown.", flush=True)
+          f"and paddle return, pause, restart, game over{recovery}, and clean shutdown.", flush=True)
 
 
 def main():
