@@ -1,7 +1,6 @@
 #include "arch.h"
 #include "display.h"
 #include "solin.h"
-#include "window_abi.h"
 #include <string.h>
 
 /* Modern VirtIO MMIO control queue. Every request completes synchronously. */
@@ -171,13 +170,10 @@ static bool configure_scanout(size_t backing_bytes)
 static size_t choose_scanout(void)
 {
     request.header = (struct gpu_header){.type = GET_DISPLAY_INFO};
-    size_t high_bytes = SOLIN_DISPLAY_MAX_WIDTH * SOLIN_DISPLAY_MAX_HEIGHT * sizeof(uint32_t);
     if (submit_response(sizeof(request.header), sizeof(response), OK_DISPLAY_INFO) &&
         response.modes[SCANOUT].enabled &&
         response.modes[SCANOUT].rect.width == SOLIN_DISPLAY_MAX_WIDTH &&
-        response.modes[SCANOUT].rect.height == SOLIN_DISPLAY_MAX_HEIGHT &&
-        user_graphics_fits(high_bytes, SOLIN_WINDOW_MAX * high_bytes) &&
-        user_window_staging_fits(2 * SOLIN_WINDOW_MAX * high_bytes))
+        response.modes[SCANOUT].rect.height == SOLIN_DISPLAY_MAX_HEIGHT)
         dimensions = (struct solin_display_size){SOLIN_DISPLAY_MAX_WIDTH, SOLIN_DISPLAY_MAX_HEIGHT};
     return dimensions.width * dimensions.height * sizeof(uint32_t);
 }
@@ -190,6 +186,11 @@ void display_init(void)
         if (configure_queue()) {
             size_t bytes = choose_scanout();
             backing = user_display_backing(bytes);
+            if (!backing) {
+                dimensions = (struct solin_display_size){SOLIN_DISPLAY_WIDTH, SOLIN_DISPLAY_HEIGHT};
+                bytes = dimensions.width * dimensions.height * sizeof(uint32_t);
+                backing = user_display_backing(bytes);
+            }
             if (backing) {
                 memset(backing, 0, bytes);
                 ready = configure_scanout(bytes);

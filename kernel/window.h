@@ -5,8 +5,10 @@
 #include <stddef.h>
 #include <stdint.h>
 
-void *user_window_backing(size_t bytes);
-void *user_window_staging(size_t bytes);
+void *user_window_backing(size_t *bytes);
+void *user_window_staging(size_t *bytes);
+size_t window_memory_reserved(void);
+size_t window_staging_capacity(void);
 bool window_display_allowed(uint64_t pid);
 bool window_manager_owns(uint64_t pid);
 void window_process_exit(uint64_t pid);

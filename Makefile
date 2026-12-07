@@ -72,27 +72,27 @@ install-file:
 		solin-vm install-file "$$NAME" /input
 
 .PHONY: install-htop
-install-htop: build
+install-htop: $(GUI_BUILD)
 	@set -eu; files=$$(mktemp -d); trap 'rm -rf "$$files"' EXIT; \
 		docker build --platform linux/arm64 -f tools/htop.Dockerfile --output "type=local,dest=$$files" tools; \
 		docker run --rm --platform linux/arm64 --network none -v "$(SOLIN_VOLUME):/data" \
-			--mount "type=bind,source=$$files,target=/htop-files,readonly" solin-vm install-htop
+			--mount "type=bind,source=$$files,target=/htop-files,readonly" "$${SOLIN_TEST_IMAGE:-solin-vm}" install-htop
 
 .PHONY: install-xeyes
-install-xeyes: build
+install-xeyes: $(GUI_BUILD)
 	@set -eu; files=$$(mktemp -d); trap 'rm -rf "$$files"' EXIT; \
 		docker build --platform linux/arm64 -f tools/linux-xeyes.Dockerfile --output "type=local,dest=$$files" tools; \
 		docker run --rm --platform linux/arm64 --network none -v "$(SOLIN_VOLUME):/data" \
-			--mount "type=bind,source=$$files,target=/linux-xeyes,readonly" solin-vm $@
+			--mount "type=bind,source=$$files,target=/linux-xeyes,readonly" "$${SOLIN_TEST_IMAGE:-solin-vm}" $@
 
 .PHONY: install-xmessage install-xterm install-xedit install-xapps
 install-xmessage install-xterm: XAPPS_STAGE=terminals
 install-xedit install-xapps: XAPPS_STAGE=all-apps
-install-xmessage install-xterm install-xedit install-xapps: build
+install-xmessage install-xterm install-xedit install-xapps: $(GUI_BUILD)
 	@set -eu; files=$$(mktemp -d); trap 'rm -rf "$$files"' EXIT; \
 		docker build --platform linux/arm64 -f tools/linux-xapps.Dockerfile --target "$(XAPPS_STAGE)" --output "type=local,dest=$$files" tools; \
 		docker run --rm --platform linux/arm64 --network none -v "$(SOLIN_VOLUME):/data" \
-			--mount "type=bind,source=$$files,target=/linux-xapps,readonly" solin-vm $@
+			--mount "type=bind,source=$$files,target=/linux-xapps,readonly" "$${SOLIN_TEST_IMAGE:-solin-vm}" $@
 
 .PHONY: install-linux-apps install-tar install-sqlite3 install-curl
 install-linux-apps install-tar install-sqlite3 install-curl: build

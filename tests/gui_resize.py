@@ -56,8 +56,7 @@ def exercise(disk, output, label):
         v.drag((340, 430), (340, 309))
         v.pointer(600, 60)
         wait_frame(v, lambda: edge(340, 309), evidence("terminal-short"), "short Terminal bottom edge")
-        # A compact starting size ensures some real PIDs are below the fold on
-        # this system, where there are at most eleven process slots.
+        # Start compact so that some live process rows are below the fold.
         job = background(sh, "spin")
         cmd("htop -d 2 -s PID")
         wait_process(sh, lambda procs: "htop" in procs.values())

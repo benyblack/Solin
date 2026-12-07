@@ -283,14 +283,14 @@ def main():
     resolutions = ("640x480", "1024x768") if args.resolution == "both" else (args.resolution,)
     builds = ("factory", "guest-built") if args.build == "both" else (args.build,)
     for build in builds:
-        with volume() as disk, TemporaryDirectory(prefix="solin-compositor-") as directory:
-            subprocess.run(["make", "install-htop", "SOLIN_VOLUME=" + disk], cwd=ROOT, check=True)
-            if build == "guest-built":
-                build_guest(disk)
-            for mode in modes:
-                if mode == "metal" and (platform.system(), platform.machine()) != ("Darwin", "arm64"):
-                    continue
-                for resolution in resolutions:
+        for mode in modes:
+            if mode == "metal" and (platform.system(), platform.machine()) != ("Darwin", "arm64"):
+                continue
+            for resolution in resolutions:
+                with volume() as disk, TemporaryDirectory(prefix="solin-compositor-") as directory:
+                    subprocess.run(["make", "install-htop", "SOLIN_VOLUME=" + disk], cwd=ROOT, check=True)
+                    if build == "guest-built":
+                        build_guest(disk)
                     width, height = map(int, resolution.split("x"))
                     log = Path(directory) / f"{mode}-{resolution}-metal.jsonl"
                     os.environ.update(SOLIN_RESOLUTION=resolution, SOLIN_GPU=mode, SOLIN_GPU_LOG=str(log))

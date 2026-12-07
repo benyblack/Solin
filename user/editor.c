@@ -1,5 +1,5 @@
 #include "window.h"
-#include "desktop_apps.h"
+#include "desktop_session.h"
 #include "desktop_font.h"
 #include <stdbool.h>
 #include <stddef.h>
@@ -602,6 +602,54 @@ static bool can_leave(struct editor *d)
     return false;
 }
 
+static bool load_document(struct editor *d, const char *path)
+{
+    long size = file_read(path, d->scratch, TEXT_LIMIT);
+    if (size == SOLIN_FILE_BUFFER_SMALL)
+        say(d, "This editor supports files up to 48 KiB.", true);
+    else if (size < 0)
+        file_error(d, size);
+    else {
+        for (long i = 0; i < size; ++i) {
+            unsigned char c = d->scratch[i];
+            if (c < ' ' && c != '\t' && c != '\n' && c != '\r') {
+                say(d, "This file contains binary data.", true);
+                return false;
+            }
+        }
+        set_document(d, path, (unsigned)size);
+        say(d, "Opened file.", false);
+        return true;
+    }
+    return false;
+}
+
+static void remember_document(const struct editor *d)
+{
+    file_write(DESKTOP_DOCUMENT_PATH, d->document, length(d->document), 0);
+}
+
+static void restore_document(struct editor *d)
+{
+    char path[SOLIN_PATH_MAX];
+    long size = file_read(DESKTOP_DOCUMENT_PATH, path, sizeof(path) - 1);
+    if (size <= 1 || path[0] != '/')
+        return;
+    for (long i = 0; i < size; ++i)
+        if (!path[i])
+            return;
+    path[size] = 0;
+    struct solin_file_info_long info;
+    if (file_stat_long(path, &info, SOLIN_FILE_SELF) != 1 || info.kind != SOLIN_FILE_DATA)
+        return;
+    if (load_document(d, path)) {
+        unsigned prefix = base_name(path) - path;
+        unsigned parent = prefix > 1 ? prefix - 1 : 1;
+        copy(d->directory, path, parent);
+        d->directory[parent] = 0;
+    }
+}
+
 static bool extension_is(const char *path, const char *extension)
 {
     size_t length = strlen(path), suffix = strlen(extension);
@@ -644,24 +692,8 @@ static void open_selected(struct editor *d, bool associated)
         say(d, "Choose a text file.", true);
     } else if (associated && movie_file(path)) {
         launch_movie(d, path);
-    } else if (can_leave(d)) {
-        long size = file_read(path, d->scratch, TEXT_LIMIT);
-        if (size == SOLIN_FILE_BUFFER_SMALL)
-            say(d, "This editor supports files up to 48 KiB.", true);
-        else if (size < 0)
-            file_error(d, size);
-        else {
-            for (long i = 0; i < size; ++i) {
-                unsigned char c = d->scratch[i];
-                if (c < ' ' && c != '\t' && c != '\n' && c != '\r') {
-                    say(d, "This file contains binary data.", true);
-                    return;
-                }
-            }
-            set_document(d, path, (unsigned)size);
-            say(d, "Opened file.", false);
-        }
-    }
+    } else if (can_leave(d))
+        load_document(d, path);
 }
 
 static void choose_app(struct editor *d)
@@ -730,6 +762,7 @@ static void save(struct editor *d)
     if (!d->document[0])
         return;
     if (!d->dirty) {
+        remember_document(d);
         say(d, "No unsaved changes.", false);
         return;
     }
@@ -742,6 +775,7 @@ static void save(struct editor *d)
         copy(d->saved, d->text, d->size);
         d->saved_size = d->size;
         d->dirty = false;
+        remember_document(d);
         say(d, "Saved file.", false);
         refresh(d);
     }
@@ -782,6 +816,7 @@ static void create(struct editor *d)
     }
     d->naming = false;
     set_document(d, path, 0);
+    remember_document(d);
     say(d, "Created file.", false);
     refresh(d);
 }
@@ -1140,6 +1175,7 @@ int main(void)
     }
     d->window = window;
     d->line_starts[0] = 0;
+    restore_document(d);
     refresh(d);
     if (repaint(d)) {
         solin_gui_event_t event;

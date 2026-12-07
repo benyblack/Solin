@@ -1,12 +1,14 @@
 #include "window.h"
 #include "graphics.h"
-#include "desktop_apps.h"
+#include "desktop_session.h"
 #include "desktop_font.h"
 #include <stddef.h>
 
 enum {
-    BAND = 128, BAR = 68, TITLE_HEIGHT = 22, CURSOR_SIZE = 16, MIN_FRAME_WIDTH = 52,
+    BAND = 128, BAR = 68, TITLE_HEIGHT = 22, CURSOR_SIZE = 16,
+    MIN_FRAME_WIDTH = 52, MIN_RESIZABLE_FRAME_WIDTH = 76,
     RESIZE_MARGIN = 4, MENU_ROWS = 12, MENU_ROW_HEIGHT = 24, MENU_WIDTH = 208,
+    TASK_MARGIN = 16, TASK_GAP = 4, TASK_MAX_WIDTH = 144, TASK_HEIGHT = 18,
 };
 
 enum resize_edge { WEST = 1, EAST = 2, NORTH = 4, SOUTH = 8 };
@@ -38,16 +40,36 @@ static const struct {
     [XEYES] = {"/bin/xeyes", "xeyes", "Xeyes", {541, 22, 82, 30}},
 };
 
+static const struct {
+    const char *path, *title;
+} stock_session_apps[SESSION_APP_COUNT] = {
+    [SESSION_EDITOR] = {"/bin/editor", "Files and Editor"},
+    [SESSION_TERMINAL] = {"/bin/terminal", "Terminal"},
+    [SESSION_XEYES] = {"/bin/xeyes", "xeyes"},
+    [SESSION_TRIANGLE] = {"/bin/triangle", "Triangle"},
+    [SESSION_CHECKER] = {"/bin/checker", "Checkerboard"},
+    [SESSION_BREAKOUT] = {"/bin/breakout", "Breakout"},
+    [SESSION_MOVIE] = {"/bin/movie", "Movie Player"},
+};
+
+struct window_launch {
+    long pid;
+    unsigned tag;
+    struct desktop_session_launch app;
+};
+
 struct window {
     unsigned id;
     int width;
     struct solin_display_size minimum;
-    struct rect frame, restore_frame;
-    int restore_width;
+    struct rect frame, restore_frame, normal_frame;
+    int restore_width, normal_width;
     unsigned texture_slot;
     int texture_width, texture_height, title_width;
-    bool title_focused, fullscreen;
+    bool title_focused, fullscreen, minimized, maximized;
     char title[SOLIN_WINDOW_TITLE_MAX];
+    bool session_known;
+    struct desktop_session_launch session_launch;
 };
 
 static struct desktop {
@@ -73,6 +95,12 @@ static struct desktop {
     int mouse_x, mouse_y, drag_dx, drag_dy;
     struct rect drag_frame;
     int drag_width;
+    bool session_supported;
+    struct desktop_session session;
+    struct window_launch pending[SOLIN_WINDOW_MAX];
+    struct window_launch restoring;
+    const struct desktop_session_window *restore_window;
+    unsigned restored_id;
 } desktop = {.gpu = -1};
 
 static int min(int a, int b) { return a < b ? a : b; }
@@ -107,6 +135,20 @@ static struct rect close_button(struct rect frame)
     return (struct rect){frame.x + frame.w - 24, frame.y + 3, 21, 16};
 }
 
+static struct rect minimize_button(struct rect frame)
+{
+    struct rect button = close_button(frame);
+    button.x -= 23;
+    return button;
+}
+
+static struct rect maximize_button(struct rect frame)
+{
+    struct rect button = minimize_button(frame);
+    button.x -= 23;
+    return button;
+}
+
 static struct rect content(const struct window *w)
 {
     struct rect frame = w->frame;
@@ -122,6 +164,26 @@ static struct window *lookup(struct desktop *d, unsigned id)
         if (d->windows[i].id == id)
             return &d->windows[i];
     return NULL;
+}
+
+static const struct window *front_window(const struct desktop *d)
+{
+    for (unsigned i = d->count; i > 0; --i)
+        if (!d->windows[i - 1].minimized)
+            return &d->windows[i - 1];
+    return NULL;
+}
+
+static struct rect taskbar(const struct desktop *d)
+{
+    return (struct rect){TASK_MARGIN, 2, d->width - 2 * TASK_MARGIN, TASK_HEIGHT};
+}
+
+static struct rect task_button(const struct desktop *d, const struct window *w)
+{
+    struct rect bar = taskbar(d);
+    int step = min(TASK_MAX_WIDTH, (bar.w + TASK_GAP) / SOLIN_WINDOW_MAX);
+    return (struct rect){bar.x + w->texture_slot * step, bar.y, step - TASK_GAP, bar.h};
 }
 
 static void fill(struct desktop *d, struct rect region, unsigned color)
@@ -179,8 +241,24 @@ static void draw_title(struct desktop *d, const struct window *w)
 {
     struct rect title = titlebar(w->frame);
     struct rect close = close_button(w->frame);
-    fill(d, title, w->id == d->focused ? ACCENT : INACTIVE);
-    label(d, title.x + 9, title.y + 7, w->title, 1, PAPER, max(0, (title.w - 36) / 6));
+    struct rect minimize = minimize_button(w->frame);
+    struct rect maximize = maximize_button(w->frame);
+    int controls = w->minimum.width ? maximize.x : minimize.x;
+    unsigned background = w->id == d->focused ? ACCENT : INACTIVE;
+    fill(d, title, background);
+    label(d, title.x + 9, title.y + 7, w->title, 1, PAPER, max(0, (controls - title.x - 12) / 6));
+    fill(d, minimize, LAUNCHER);
+    fill(d, (struct rect){minimize.x + 7, minimize.y + 10, 7, 1}, PAPER);
+    if (w->minimum.width) {
+        fill(d, maximize, LAUNCHER);
+        if (w->maximized) {
+            fill(d, (struct rect){maximize.x + 9, maximize.y + 4, 6, 5}, PAPER);
+            fill(d, (struct rect){maximize.x + 10, maximize.y + 5, 4, 3}, LAUNCHER);
+        }
+        int x = maximize.x + 7, y = maximize.y + (w->maximized ? 7 : 5);
+        fill(d, (struct rect){x, y, 7, 6}, PAPER);
+        fill(d, (struct rect){x + 1, y + 1, 5, 4}, LAUNCHER);
+    }
     fill(d, close, CLOSE);
     label(d, close.x + 8, close.y + 5, "x", 1, PAPER, 1);
 }
@@ -247,6 +325,18 @@ static void draw_menu(struct desktop *d)
 static void draw_toolbar(struct desktop *d)
 {
     fill(d, (struct rect){0, 0, d->width, BAR}, HEADER);
+    for (unsigned i = 0; i < d->count; ++i) {
+        const struct window *w = &d->windows[i];
+        struct rect r = task_button(d, w);
+        unsigned background = w->id == d->focused ? ACCENT : LAUNCHER;
+        if (w->minimized) {
+            fill(d, r, EDGE);
+            fill(d, (struct rect){r.x + 1, r.y + 1, r.w - 2, r.h - 2}, HEADER);
+        } else {
+            fill(d, r, background);
+        }
+        label(d, r.x + 7, r.y + 6, w->title, 1, w->minimized ? HINT : PAPER, (r.w - 12) / 6);
+    }
     fill(d, (struct rect){16, 22, 4, 33}, HINT);
     label(d, 31, 28, "Hello from Solin", 3, PAPER, 30);
     fill(d, applications_button, d->menu_open ? ACCENT : LAUNCHER);
@@ -273,8 +363,8 @@ static void draw(struct desktop *d)
     }
     /* Most movie updates fit inside the front window. An opaque band already
        contains its final pixels, so skip painting covered windows and chrome. */
-    if (d->count) {
-        const struct window *front = &d->windows[d->count - 1];
+    const struct window *front = front_window(d);
+    if (front) {
         struct rect area = content(front);
         struct rect visible = intersect(area, d->clip);
         if (visible.w == d->clip.w && visible.h == d->clip.h &&
@@ -287,7 +377,8 @@ static void draw(struct desktop *d)
     fill(d, d->clip, BACKGROUND);
     draw_toolbar(d);
     for (unsigned i = 0; i < d->count; ++i)
-        draw_window(d, &d->windows[i]);
+        if (!d->windows[i].minimized)
+            draw_window(d, &d->windows[i]);
     draw_menu(d);
     draw_pointer(d);
 }
@@ -434,7 +525,7 @@ static int gpu_draw_scene(struct desktop *d, struct rect region,
     }
     gpu_layer(&scene, GPU_TOOLBAR, toolbar);
     for (unsigned i = 0; i < d->count; ++i)
-        if (gpu_window(d, &scene, &d->windows[i]) < 0)
+        if (!d->windows[i].minimized && gpu_window(d, &scene, &d->windows[i]) < 0)
             return -1;
     if (d->menu_open) {
         struct rect panel = menu_panel(d);
@@ -548,6 +639,12 @@ static bool repaint(struct desktop *d, struct rect region)
     return end_repaint(d, true);
 }
 
+static bool repaint_taskbar(struct desktop *d)
+{
+    d->toolbar_uploaded = false;
+    return repaint(d, taskbar(d));
+}
+
 static void send(unsigned id, solin_gui_event_t event)
 {
     if (id)
@@ -563,7 +660,7 @@ static void place(const struct window *w)
 
 static unsigned resize_hit(const struct desktop *d, const struct window *w, int x, int y)
 {
-    if (!w->minimum.width)
+    if (!w->minimum.width || w->maximized)
         return 0;
     struct rect r = intersect(w->frame, (struct rect){0, BAR, d->width, d->height - BAR});
     if (!contains(r, x, y))
@@ -580,6 +677,20 @@ static unsigned resize_hit(const struct desktop *d, const struct window *w, int 
     return edges;
 }
 
+static bool resize_frame(struct window *w, struct rect frame, int width)
+{
+    struct solin_window_geometry geometry = {
+        {frame.x + 1, frame.y + TITLE_HEIGHT},
+        {width, frame.h - TITLE_HEIGHT - 1},
+    };
+    if (window_call(SOLIN_WINDOW_MANAGER_RESIZE, w->id, (unsigned long)&geometry,
+                    SOLIN_WINDOW_RESIZE_NORMAL) < 0)
+        return false;
+    w->frame = frame;
+    w->width = width;
+    return true;
+}
+
 static void resize(struct desktop *d, struct window *w, int x, int y)
 {
     struct rect frame = d->drag_frame;
@@ -591,7 +702,7 @@ static void resize(struct desktop *d, struct window *w, int x, int y)
         int limit = min(d->width, max(width, room - 2));
         width = max(w->minimum.width, min(limit, width + (edges & WEST ? -dx : dx)));
         int old_width = frame.w;
-        frame.w = max(MIN_FRAME_WIDTH, width + 2);
+        frame.w = max(MIN_RESIZABLE_FRAME_WIDTH, width + 2);
         if (edges & WEST)
             frame.x += old_width - frame.w;
     }
@@ -606,14 +717,26 @@ static void resize(struct desktop *d, struct window *w, int x, int y)
     }
     if (width == w->width && frame.h == w->frame.h)
         return;
-    struct solin_window_geometry geometry = {
-        {frame.x + 1, frame.y + TITLE_HEIGHT},
-        {width, frame.h - TITLE_HEIGHT - 1},
-    };
-    if (window_call(SOLIN_WINDOW_MANAGER_RESIZE, w->id, (unsigned long)&geometry, 0) >= 0) {
-        w->frame = frame;
-        w->width = width;
+    resize_frame(w, frame, width);
+}
+
+static bool toggle_maximize(struct desktop *d, struct window *w)
+{
+    struct rect old = w->frame;
+    int old_width = w->width;
+    struct rect frame = w->maximized ? w->normal_frame :
+                        (struct rect){0, BAR, d->width, d->height - BAR};
+    int width = w->maximized ? w->normal_width : frame.w - 2;
+    if (!resize_frame(w, frame, width))
+        return true;
+    if (!w->maximized) {
+        w->normal_frame = old;
+        w->normal_width = old_width;
     }
+    w->maximized = !w->maximized;
+    w->title_width = 0;
+    d->dragged = 0;
+    return repaint(d, cover(old, frame));
 }
 
 static bool change_fullscreen(struct desktop *d, struct window *w, bool enabled)
@@ -655,6 +778,7 @@ static bool focus(struct desktop *d, unsigned id)
         send(id, (solin_gui_event_t){.type = SOLIN_WINDOW_FOCUS, .value = SOLIN_GUI_PRESS});
     }
     if (target) {
+        target->minimized = false;
         struct window raised = *target;
         for (struct window *w = target; w + 1 < d->windows + d->count; ++w)
             *w = *(w + 1);
@@ -662,7 +786,17 @@ static bool focus(struct desktop *d, unsigned id)
         if (!restored && !repaint(d, raised.frame))
             return false;
     }
-    return repaint(d, restored ? (struct rect){0, 0, d->width, d->height} : previous_title);
+    return repaint_taskbar(d) &&
+           repaint(d, restored ? (struct rect){0, 0, d->width, d->height} : previous_title);
+}
+
+static bool minimize_window(struct desktop *d, struct window *w)
+{
+    struct rect old = w->frame;
+    w->minimized = true;
+    d->dragged = 0;
+    const struct window *front = front_window(d);
+    return focus(d, front ? front->id : 0) && repaint(d, old);
 }
 
 static bool fullscreen_request(struct desktop *d, unsigned id, bool enabled)
@@ -674,6 +808,120 @@ static bool fullscreen_request(struct desktop *d, unsigned id, bool enabled)
         return false;
     w = lookup(d, id);
     return !change_fullscreen(d, w, enabled) || repaint(d, (struct rect){0, 0, d->width, d->height});
+}
+
+static bool matching_launch(const struct desktop *d, const struct window_launch *launch,
+                            long pid, long tag)
+{
+    return launch->pid > 0 && (launch->tag ? pid == d->children[XSERVER] && tag == launch->tag
+                                           : pid == launch->pid);
+}
+
+enum local_movie_format { LOCAL_MOVIE_INVALID, LOCAL_MOVIE_MPEG, LOCAL_MOVIE_MP4 };
+
+static enum local_movie_format local_movie_format(const char *path)
+{
+    size_t length = strlen(path);
+    if (path[0] != '/' || length >= SOLIN_PATH_MAX)
+        return LOCAL_MOVIE_INVALID;
+    enum local_movie_format format = LOCAL_MOVIE_INVALID;
+    if (length > 4 && !strcmp(path + length - 4, ".mp4"))
+        format = LOCAL_MOVIE_MP4;
+    else if ((length > 4 && !strcmp(path + length - 4, ".mpg")) ||
+             (length > 5 && !strcmp(path + length - 5, ".mpeg")))
+        format = LOCAL_MOVIE_MPEG;
+    struct solin_file_info_long info;
+    return format && file_stat_long(path, &info, SOLIN_FILE_SELF) == 1 && info.kind == SOLIN_FILE_DATA
+           ? format : LOCAL_MOVIE_INVALID;
+}
+
+static void identify_local_movie(struct window *w)
+{
+    struct solin_window_command command;
+    long bytes = window_call(SOLIN_WINDOW_MANAGER_COMMAND, w->id, (unsigned long)&command, 0);
+    const char *path = stock_session_apps[SESSION_MOVIE].path;
+    if (bytes <= 0 || bytes >= (long)sizeof(command.argv) || command.argv[bytes - 1] ||
+        strcmp(command.executable, path) || strcmp(command.argv, path))
+        return;
+    const char *document = command.argv + strlen(path) + 1;
+    const char *end = command.argv + bytes;
+    if (document == end)
+        return;
+    bool film = !strcmp(document, "--film");
+    if (film)
+        document += sizeof("--film");
+    if (document == end || document + strlen(document) + 1 != end ||
+        local_movie_format(document) != (film ? LOCAL_MOVIE_MP4 : LOCAL_MOVIE_MPEG))
+        return;
+    memcpy(w->session_launch.document, document, end - document);
+    w->session_launch.app = SESSION_MOVIE;
+    w->session_known = true;
+}
+
+static void identify_window(struct desktop *d, struct window *w, long pid, long tag)
+{
+    for (unsigned i = 0; i < SOLIN_WINDOW_MAX; ++i) {
+        struct window_launch *pending = &d->pending[i];
+        if (matching_launch(d, pending, pid, tag)) {
+            w->session_launch = pending->app;
+            w->session_known = true;
+            pending->pid = 0;
+            return;
+        }
+    }
+
+    if (!strcmp(w->title, stock_session_apps[SESSION_MOVIE].title)) {
+        identify_local_movie(w);
+        return;
+    }
+
+    /* A stock native app started outside Applications has a safe default command. */
+    struct solin_process_info process;
+    for (unsigned i = 0; pid > 0 && process_info(i, &process) > 0; ++i) {
+        if (process.pid != (unsigned long)pid)
+            continue;
+        for (unsigned j = SESSION_EDITOR; j < SESSION_MOVIE; ++j) {
+            if (j != SESSION_XEYES && !strcmp(w->title, stock_session_apps[j].title) &&
+                !strcmp(process.name, stock_session_apps[j].path + sizeof("/bin/") - 1)) {
+                w->session_launch.app = j;
+                w->session_known = true;
+                break;
+            }
+        }
+        return;
+    }
+}
+
+static bool restore_layout(struct desktop *d, struct window *w,
+                           const struct desktop_session_window *saved)
+{
+    bool changed_display = d->width != (int)d->session.display_width ||
+                           d->height != (int)d->session.display_height;
+    int width = w->width, height = w->frame.h - TITLE_HEIGHT - 1;
+    if (w->minimum.width) {
+        width = max(w->minimum.width, saved->width);
+        height = max(w->minimum.height, saved->height);
+        if (changed_display) {
+            width = max(w->minimum.width, min(width, d->width - 2));
+            height = max(w->minimum.height, min(height, d->height - BAR - TITLE_HEIGHT - 1));
+        }
+    }
+    int minimum = w->minimum.width ? MIN_RESIZABLE_FRAME_WIDTH : MIN_FRAME_WIDTH;
+    struct rect frame = {saved->x, saved->y, max(minimum, width + 2), height + TITLE_HEIGHT + 1};
+    frame.x = changed_display ? max(0, min(d->width - frame.w, frame.x)) :
+                               max(32 - frame.w, min(d->width - 32, frame.x));
+    frame.y = max(BAR, min(d->height - TITLE_HEIGHT, frame.y));
+    if (width == w->width && frame.h == w->frame.h) {
+        w->frame = frame;
+    } else if (!resize_frame(w, frame, width)) {
+        w->frame.x = frame.x;
+        w->frame.y = frame.y;
+    }
+    place(w);
+    w->minimized = saved->flags & SESSION_MINIMIZED;
+    if ((saved->flags & SESSION_MAXIMIZED) && w->minimum.width && !toggle_maximize(d, w))
+        return false;
+    return true;
 }
 
 static bool add(struct desktop *d, const struct solin_window_manager_event *event)
@@ -693,7 +941,8 @@ static bool add(struct desktop *d, const struct solin_window_manager_event *even
     for (unsigned i = 0; i < sizeof(w->title); ++i)
         w->title[i] = window->title[i];
 
-    struct rect frame = {341, 219, max(MIN_FRAME_WIDTH, w->width + 2),
+    int min_width = w->minimum.width ? MIN_RESIZABLE_FRAME_WIDTH : MIN_FRAME_WIDTH;
+    struct rect frame = {341, 219, max(min_width, w->width + 2),
                          window->height + TITLE_HEIGHT + 1};
     if (!strcmp(w->title, apps[EDITOR].title)) {
         frame.x = -1;
@@ -706,6 +955,20 @@ static bool add(struct desktop *d, const struct solin_window_manager_event *even
         frame.y = max(BAR, min(frame.y, d->height - frame.h));
     }
     w->frame = frame;
+    if (d->session_supported) {
+        long pid = window_call(SOLIN_WINDOW_MANAGER_OWNER, w->id, 0, 0);
+        long tag = pid == d->children[XSERVER] ?
+                   window_call(SOLIN_WINDOW_MANAGER_OWNER, w->id, 1, 0) : 0;
+        if (d->restore_window && matching_launch(d, &d->restoring, pid, tag)) {
+            w->session_launch = d->restore_window->launch;
+            w->session_known = true;
+            d->restored_id = w->id;
+            if (!restore_layout(d, w, d->restore_window))
+                return false;
+            return w->minimized ? repaint_taskbar(d) : focus(d, w->id);
+        }
+        identify_window(d, w, pid, tag);
+    }
     place(w);
     return focus(d, w->id);
 }
@@ -733,10 +996,11 @@ static bool remove_window(struct desktop *d, unsigned id)
     }
     if (d->focused == id) {
         d->focused = 0;
-        if (d->count && !focus(d, d->windows[d->count - 1].id))
+        const struct window *front = front_window(d);
+        if (front && !focus(d, front->id))
             return false;
     }
-    return repaint(d, old);
+    return repaint_taskbar(d) && repaint(d, old);
 }
 
 static bool repaint_surface(struct desktop *d, unsigned id, struct solin_window_rect damage)
@@ -744,7 +1008,7 @@ static bool repaint_surface(struct desktop *d, unsigned id, struct solin_window_
     struct window *w = lookup(d, id);
     if (!w)
         return true;
-    if (d->fullscreen && d->fullscreen != id) {
+    if (w->minimized || (d->fullscreen && d->fullscreen != id)) {
         w->texture_width = 0;
         return true;
     }
@@ -765,10 +1029,47 @@ static bool repaint_surface(struct desktop *d, unsigned id, struct solin_window_
 static void reap(struct desktop *d)
 {
     long child;
-    while ((child = process_wait(0, NULL, SOLIN_WAIT_NOHANG)) > 0)
+    while ((child = process_wait(0, NULL, SOLIN_WAIT_NOHANG)) > 0) {
         for (unsigned i = 0; i < APP_COUNT; ++i)
             if (d->children[i] == child)
                 d->children[i] = 0;
+        for (unsigned i = 0; i < SOLIN_WINDOW_MAX; ++i)
+            if (d->pending[i].pid == child)
+                d->pending[i].pid = 0;
+        if (d->restoring.pid == child)
+            d->restoring.pid = 0;
+    }
+}
+
+static unsigned x11_session_tag(const struct desktop_app *app)
+{
+    static const char *const paths[] = {
+        [SOLIN_WINDOW_X11_EYES] = "/bin/xeyes", [SOLIN_WINDOW_X11_TERM] = "/bin/xterm",
+        [SOLIN_WINDOW_X11_MESSAGE] = "/bin/xmessage", [SOLIN_WINDOW_X11_EDIT] = "/bin/xedit",
+    };
+    if (app->x11)
+        for (unsigned i = SOLIN_WINDOW_X11_EYES; i <= SOLIN_WINDOW_X11_EDIT; ++i)
+            if (!strcmp(app->argv[0], paths[i]))
+                return i;
+    return 0;
+}
+
+static void remember_launch(struct desktop *d, const struct window_launch *launch)
+{
+    if (!d->session_supported)
+        return;
+    for (unsigned i = 0; i < SOLIN_WINDOW_MAX; ++i)
+        if (!d->pending[i].pid) {
+            d->pending[i] = *launch;
+            return;
+        }
+}
+
+static long spawn_stock(const char *path, bool xeyes)
+{
+    const char *const args[] = {path, "-display", "127.0.0.1:0", "+shape"};
+    const struct solin_spawn_options options = {-1, 1, 2, 0, 0};
+    return process_spawn(path, xeyes ? 4 : 1, args, &options);
 }
 
 static bool launch(struct desktop *d, enum application app)
@@ -788,13 +1089,17 @@ static bool launch(struct desktop *d, enum application app)
             return true;
         }
     }
-    const char *const args[] = {path, "-display", "127.0.0.1:0", "+shape"};
-    const struct solin_spawn_options options = {-1, 1, 2, 0, 0};
-    long pid = process_spawn(path, app == XEYES ? 4 : 1, args, &options);
+    long pid = spawn_stock(path, app == XEYES);
     if (pid > 0) {
         d->children[app] = pid;
         if (app == XSERVER)
             window_call(SOLIN_WINDOW_CLIPBOARD_BRIDGE, 0, pid, 0);
+        else if (app == XEYES) {
+            const struct window_launch started = {
+                .pid = pid, .tag = SOLIN_WINDOW_X11_EYES, .app = {.app = SESSION_XEYES},
+            };
+            remember_launch(d, &started);
+        }
     } else if (app != XSERVER) {
         print("desktop: application could not start.\n");
     }
@@ -860,15 +1165,28 @@ static bool close_menu(struct desktop *d)
 static bool launch_registered(struct desktop *d, unsigned index)
 {
     struct desktop_app app;
-    if (desktop_app_read(d->menu[index].entry, &app)) {
+    const char *entry = d->menu[index].entry;
+    if (desktop_app_read(entry, &app)) {
         if (app.argc == 1)
             for (unsigned shortcut = EDITOR; shortcut <= TERMINAL; ++shortcut)
                 if (!strcmp(app.argv[0], apps[shortcut].path))
                     return close_menu(d) && launch(d, shortcut);
         if (app.x11)
             launch(d, XSERVER);
-        if ((!app.x11 || d->children[XSERVER]) && desktop_app_spawn(&app, NULL) > 0)
-            return close_menu(d);
+        if (!app.x11 || d->children[XSERVER]) {
+            long pid = desktop_app_spawn(&app, NULL);
+            if (pid > 0) {
+                struct window_launch started = {
+                    .pid = pid, .tag = x11_session_tag(&app),
+                    .app = {.fingerprint = desktop_session_fingerprint(&app)},
+                };
+                if (!app.x11 || started.tag) {
+                    memcpy(started.app.entry, entry, strlen(entry) + 1);
+                    remember_launch(d, &started);
+                }
+                return close_menu(d);
+            }
+        }
     }
     d->menu_error = true;
     d->menu_uploaded = false;
@@ -897,7 +1215,7 @@ static bool menu_select(struct desktop *d, int selection)
 static unsigned hit(struct desktop *d, int x, int y)
 {
     for (unsigned i = d->count; i > 0; --i)
-        if (contains(d->windows[i - 1].frame, x, y))
+        if (!d->windows[i - 1].minimized && contains(d->windows[i - 1].frame, x, y))
             return d->windows[i - 1].id;
     return 0;
 }
@@ -983,6 +1301,12 @@ static bool pointer_button(struct desktop *d, solin_gui_event_t event)
         }
         return contains(menu_panel(d), event.x, event.y) || close_menu(d);
     }
+    if (primary && contains(taskbar(d), event.x, event.y))
+        for (unsigned i = 0; i < d->count; ++i) {
+            struct window *w = &d->windows[i];
+            if (contains(task_button(d, w), event.x, event.y))
+                return w->id == d->focused ? minimize_window(d, w) : focus(d, w->id);
+        }
     unsigned id = hit(d, event.x, event.y);
     if (!id && primary) {
         for (unsigned i = 0; i < APP_COUNT; ++i)
@@ -991,12 +1315,16 @@ static bool pointer_button(struct desktop *d, solin_gui_event_t event)
     }
     if (!focus(d, id))
         return false;
-    const struct window *w = lookup(d, id);
+    struct window *w = lookup(d, id);
     if (!w)
         return true;
     unsigned edges = primary ? resize_hit(d, w, event.x, event.y) : 0;
     if (primary && contains(close_button(w->frame), event.x, event.y)) {
         send(id, (solin_gui_event_t){.type = SOLIN_WINDOW_CLOSE, .value = SOLIN_GUI_PRESS});
+    } else if (primary && contains(minimize_button(w->frame), event.x, event.y)) {
+        return minimize_window(d, w);
+    } else if (primary && w->minimum.width && contains(maximize_button(w->frame), event.x, event.y)) {
+        return toggle_maximize(d, w);
     } else if (edges) {
         d->dragged = id;
         d->resize_edges = edges;
@@ -1008,7 +1336,7 @@ static bool pointer_button(struct desktop *d, solin_gui_event_t event)
         d->capture = id;
         d->capture_buttons |= bit;
         send_pointer(d, id, event);
-    } else if (primary && contains(titlebar(w->frame), event.x, event.y)) {
+    } else if (primary && !w->maximized && contains(titlebar(w->frame), event.x, event.y)) {
         d->dragged = id;
         d->resize_edges = 0;
         d->drag_dx = event.x - w->frame.x;
@@ -1121,6 +1449,114 @@ static bool hardware(struct desktop *d, solin_gui_event_t event)
     return true;
 }
 
+static void save_session(struct desktop *d)
+{
+    struct desktop_session saved = {
+        .version = DESKTOP_SESSION_VERSION, .display_width = d->width, .display_height = d->height,
+    };
+    for (unsigned i = 0; i < d->count; ++i) {
+        const struct window *w = &d->windows[i];
+        if (!w->session_known)
+            continue;
+        struct rect frame = w->maximized ? w->normal_frame :
+                            w->fullscreen ? w->restore_frame : w->frame;
+        struct desktop_session_window *entry = &saved.windows[saved.count++];
+        *entry = (struct desktop_session_window){
+            .launch = w->session_launch, .x = frame.x, .y = frame.y,
+            .width = w->maximized ? w->normal_width : w->fullscreen ? w->restore_width : w->width,
+            .height = frame.h - TITLE_HEIGHT - 1,
+            .flags = (w->minimized ? SESSION_MINIMIZED : 0) | (w->maximized ? SESSION_MAXIMIZED : 0),
+        };
+        if (w->id == d->focused)
+            saved.focus = saved.count;
+    }
+    if (!d->session.version && !saved.count)
+        return;
+    saved.checksum = desktop_session_checksum(&saved);
+    if (memcmp(&saved, &d->session, sizeof(saved)) &&
+        file_write(DESKTOP_SESSION_PATH, &saved, sizeof(saved), 0) == sizeof(saved))
+        d->session = saved;
+}
+
+static bool dispatch(struct desktop *d, const struct solin_window_manager_event *event)
+{
+    switch (event->type) {
+    case SOLIN_WINDOW_ADDED: return add(d, event);
+    case SOLIN_WINDOW_REMOVED: return remove_window(d, event->id);
+    case SOLIN_WINDOW_DAMAGE: return repaint_surface(d, event->id, event->damage);
+    case SOLIN_WINDOW_HARDWARE: return hardware(d, event->input);
+    case SOLIN_WINDOW_MANAGER_GPU_LOST:
+        cpu_compositor(d);
+        return repaint(d, (struct rect){0, 0, d->width, d->height});
+    case SOLIN_WINDOW_FULLSCREEN_REQUEST:
+        return fullscreen_request(d, event->id, event->input.value != 0);
+    }
+    return true;
+}
+
+static void start_saved_app(struct desktop *d, const struct desktop_session_launch *saved)
+{
+    d->restoring = (struct window_launch){0};
+    if (saved->app == SESSION_REGISTERED) {
+        struct desktop_app app;
+        if (!desktop_app_read(saved->entry, &app) ||
+            desktop_session_fingerprint(&app) != saved->fingerprint)
+            return;
+        d->restoring.tag = x11_session_tag(&app);
+        if (app.x11 && (!d->restoring.tag || !d->children[XSERVER]))
+            return;
+        d->restoring.pid = desktop_app_spawn(&app, NULL);
+        return;
+    }
+    if (saved->app == SESSION_MOVIE) {
+        enum local_movie_format format = local_movie_format(saved->document);
+        if (format) {
+            bool film = format == LOCAL_MOVIE_MP4;
+            const char *args[] = {stock_session_apps[SESSION_MOVIE].path,
+                                  film ? "--film" : saved->document, saved->document};
+            const struct solin_spawn_options options = {-1, 1, 2, 0, 0};
+            d->restoring.pid = process_spawn(args[0], film ? 3 : 2, args, &options);
+        }
+        return;
+    }
+    bool xeyes = saved->app == SESSION_XEYES;
+    if (xeyes && (!d->children[XSERVER] || !desktop_xserver_ready()))
+        return;
+    d->restoring.tag = xeyes ? SOLIN_WINDOW_X11_EYES : 0;
+    d->restoring.pid = spawn_stock(stock_session_apps[saved->app].path, xeyes);
+}
+
+static bool restore_session(struct desktop *d)
+{
+    unsigned focused = 0;
+    for (unsigned i = 0; i < d->session.count; ++i) {
+        const struct desktop_session_window *saved = &d->session.windows[i];
+        start_saved_app(d, &saved->launch);
+        if (d->restoring.pid <= 0)
+            continue;
+        d->restored_id = 0;
+        d->restore_window = saved;
+        unsigned long deadline = system_uptime_ms() + 1500;
+        while (d->restoring.pid > 0 && !d->restored_id && system_uptime_ms() < deadline) {
+            struct solin_window_manager_event event;
+            long result = window_call(SOLIN_WINDOW_MANAGER_EVENT, 0, (unsigned long)&event, 1);
+            if (result > 0 && !dispatch(d, &event))
+                return false;
+            if (result < 0)
+                return false;
+            if (!result)
+                process_delay(10);
+            reap(d);
+        }
+        d->restore_window = NULL;
+        if (d->session.focus == i + 1)
+            focused = d->restored_id;
+    }
+    if ((focused || !d->session.focus) && !focus(d, focused))
+        return false;
+    return d->count || !d->session.count || launch(d, EDITOR);
+}
+
 int main(void)
 {
     struct desktop *d = &desktop;
@@ -1142,30 +1578,33 @@ int main(void)
         return 1;
     }
     d->xeyes_available = desktop_app_executable(apps[XEYES].path);
+    d->session_supported = window_call(SOLIN_WINDOW_MANAGER_OWNER, 0, 0, 0) == 0;
     bool xserver_available = d->xeyes_available || desktop_app_executable("/bin/xmessage") ||
                              desktop_app_executable("/bin/xterm") || registered_x11();
     init_compositor(d);
-    if (!repaint(d, (struct rect){0, 0, d->width, d->height}) || !launch(d, EDITOR) ||
+    if (!repaint(d, (struct rect){0, 0, d->width, d->height}) ||
         (xserver_available && !launch(d, XSERVER)))
         return 1;
+    if (d->session_supported && desktop_session_read(&d->session)) {
+        if (!restore_session(d))
+            return 1;
+    } else {
+        memset(&d->session, 0, sizeof(d->session));
+        if (!launch(d, EDITOR))
+            return 1;
+    }
 
     struct solin_window_manager_event event;
     bool running = true;
     while (running && window_call(SOLIN_WINDOW_MANAGER_EVENT, 0, (unsigned long)&event, 0) > 0) {
         reap(d);
-        switch (event.type) {
-        case SOLIN_WINDOW_ADDED: running = add(d, &event); break;
-        case SOLIN_WINDOW_REMOVED: running = remove_window(d, event.id); break;
-        case SOLIN_WINDOW_DAMAGE: running = repaint_surface(d, event.id, event.damage); break;
-        case SOLIN_WINDOW_HARDWARE: running = hardware(d, event.input); break;
-        case SOLIN_WINDOW_MANAGER_GPU_LOST:
-            cpu_compositor(d);
-            running = repaint(d, (struct rect){0, 0, d->width, d->height});
-            break;
-        case SOLIN_WINDOW_FULLSCREEN_REQUEST:
-            running = fullscreen_request(d, event.id, event.input.value != 0);
-            break;
-        }
+        running = dispatch(d, &event);
+        if (running && d->session_supported && !d->dragged &&
+            (event.type == SOLIN_WINDOW_ADDED || event.type == SOLIN_WINDOW_REMOVED ||
+             event.type == SOLIN_WINDOW_FULLSCREEN_REQUEST ||
+             (event.type == SOLIN_WINDOW_HARDWARE && (event.input.type == SOLIN_GUI_BUTTON ||
+              (event.input.type == SOLIN_GUI_KEY && event.input.key == '\t')))))
+            save_session(d);
     }
     if (d->gpu >= 0)
         graphics_close(d->gpu);

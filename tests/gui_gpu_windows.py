@@ -339,16 +339,16 @@ def main():
         with configuration(SOLIN_GPU_WINDOWS=""):
             verify_service(temporary)
         for label in builds:
-            with volume() as disk:
-                if label == "guest-built":
-                    build_guest(disk)
-                metrics = {}
-                for mode in ("cpu", "legacy", "metal"):
+            metrics = {}
+            for mode in ("cpu", "legacy", "metal"):
+                with volume() as disk:
+                    if label == "guest-built":
+                        build_guest(disk)
                     metrics[mode] = play_mode(disk, mode, label, temporary, options.output)
                     print(f"{label} {mode} {json.dumps(metrics[mode], sort_keys=True)}", flush=True)
-                legacy, metal = metrics["legacy"], metrics["metal"]
-                assert metal["producer_readback_bytes"] == 0 < legacy["producer_readback_bytes"], metrics
-                assert metal["desktop_upload_bytes"] < legacy["desktop_upload_bytes"], metrics
+            legacy, metal = metrics["legacy"], metrics["metal"]
+            assert metal["producer_readback_bytes"] == 0 < legacy["producer_readback_bytes"], metrics
+            assert metal["desktop_upload_bytes"] < legacy["desktop_upload_bytes"], metrics
 
 
 if __name__ == "__main__":

@@ -40,7 +40,7 @@
 #define SOLIN_WAIT_NOHANG 1
 #define SOLIN_PROCESS_INTERRUPTED 130
 #define SOLIN_PROCESS_NAME_MAX 32
-#define SOLIN_PROCESS_MAX 11
+#define SOLIN_PROCESS_MAX 15
 
 #ifndef __ASSEMBLER__
 struct solin_spawn_options {

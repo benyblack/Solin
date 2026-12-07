@@ -4,11 +4,14 @@
 
 enum {
     INITIAL_COLS = 80, INITIAL_ROWS = 24, CELL_WIDTH = 6, CELL_HEIGHT = 11,
-    LEFT = 8, TOP = 7, PARAMS = 16, BAND = 88,
+    LEFT = 8, TOP = 7, PARAMS = 16, BAND_ROWS = 8,
+    BAND_HEIGHT = (BAND_ROWS + 1) * CELL_HEIGHT + 2 * TOP,
     INITIAL_WIDTH = INITIAL_COLS * CELL_WIDTH + 2 * LEFT,
     INITIAL_HEIGHT = INITIAL_ROWS * CELL_HEIGHT + 2 * TOP,
     MAX_COLS = (SOLIN_DISPLAY_MAX_WIDTH - 2 * LEFT) / CELL_WIDTH,
     MAX_ROWS = (SOLIN_DISPLAY_MAX_HEIGHT - 2 * TOP) / CELL_HEIGHT,
+    MAX_BANDS = (MAX_ROWS + BAND_ROWS - 1) / BAND_ROWS,
+    CURSOR_HIDDEN = MAX_ROWS * MAX_COLS,
     MIN_WIDTH = 40 * CELL_WIDTH + 2 * LEFT,
     MIN_HEIGHT = 12 * CELL_HEIGHT + 2 * TOP,
     BOLD = 1, INVERSE = 2, UNDERLINE = 4,
@@ -50,6 +53,9 @@ static enum parser_state state;
 static unsigned params[PARAMS], parameter, prefix;
 static unsigned utf8_value, utf8_remaining;
 static unsigned *pixels;
+static struct cell (*painted_cells)[MAX_COLS];
+static unsigned painted_cursor = CURSOR_HIDDEN;
+static bool full_repaint = true;
 
 static struct cell default_pen(void)
 {
@@ -430,6 +436,7 @@ static void resize(unsigned new_width, unsigned new_height, int master)
     rows = (height - 2 * TOP) / CELL_HEIGHT;
     cols = (width - 2 * LEFT) / CELL_WIDTH;
     dirty = true;
+    full_repaint = true;
     if (rows == old_rows && cols == old_cols)
         return;
 
@@ -445,49 +452,106 @@ static void resize(unsigned new_width, unsigned new_height, int master)
     pty_resize(master, rows, cols);
 }
 
+struct paint_band {
+    unsigned left, top, right, bottom; /* Cell bounds, with exclusive ends. */
+};
+
+static struct paint_band changed_band(unsigned top, unsigned bottom, unsigned cursor)
+{
+    struct paint_band band = {.left = cols, .top = bottom};
+    for (unsigned row = top; row < bottom; ++row) {
+        for (unsigned col = 0; col < cols; ++col) {
+            const struct cell *now = &screen->cells[row][col], *was = &painted_cells[row][col];
+            unsigned index = row * MAX_COLS + col;
+            if (now->ch == was->ch && now->flags == was->flags && now->fg == was->fg &&
+                now->bg == was->bg && (index == cursor) == (index == painted_cursor))
+                continue;
+            band.left = smaller(band.left, col);
+            band.top = smaller(band.top, row);
+            if (band.right <= col)
+                band.right = col + 1;
+            band.bottom = row + 1;
+        }
+    }
+    return band;
+}
+
+static void paint_cell(struct cell cell, bool cursor, unsigned *out, unsigned stride)
+{
+    unsigned fg = cell.fg, bg = cell.bg;
+    if ((cell.flags & BOLD) && fg == DEFAULT_FG)
+        fg = palette[15];
+    if (cell.flags & INVERSE) {
+        unsigned swap = fg;
+        fg = bg;
+        bg = swap;
+    }
+    const unsigned char *glyph = desktop_font[cell.ch - ' '];
+    for (unsigned y = 0; y < CELL_HEIGHT; ++y) {
+        unsigned bits = y && y <= GLYPH_HEIGHT ? glyph[y - 1] : 0;
+        bool underline = (cursor || (cell.flags & UNDERLINE)) && y == CELL_HEIGHT - 2;
+        for (unsigned x = 0; x < GLYPH_WIDTH; ++x)
+            out[x] = (underline || (bits & (1u << (GLYPH_WIDTH - 1 - x)))) ? fg : bg;
+        out[GLYPH_WIDTH] = underline ? fg : bg;
+        out += stride;
+    }
+}
+
+static bool present_band(unsigned window, struct paint_band band, unsigned cursor, bool commit)
+{
+    unsigned left = LEFT + band.left * CELL_WIDTH, top = TOP + band.top * CELL_HEIGHT;
+    unsigned right = LEFT + band.right * CELL_WIDTH, bottom = TOP + band.bottom * CELL_HEIGHT;
+    if (full_repaint) {
+        left = 0;
+        right = width;
+        if (!band.top)
+            top = 0;
+        if (band.bottom == rows)
+            bottom = height;
+    }
+    unsigned stride = right - left;
+    if (full_repaint)
+        for (unsigned i = 0; i < stride * (bottom - top); ++i)
+            pixels[i] = DEFAULT_BG;
+    for (unsigned row = band.top; row < band.bottom; ++row) {
+        unsigned *out = pixels + (TOP + row * CELL_HEIGHT - top) * stride +
+                        LEFT + band.left * CELL_WIDTH - left;
+        for (unsigned col = band.left; col < band.right; ++col) {
+            paint_cell(screen->cells[row][col], row * MAX_COLS + col == cursor, out, stride);
+            out += CELL_WIDTH;
+        }
+    }
+    return window_present(window, left, top, stride, bottom - top, pixels, stride, commit) >= 0;
+}
+
 static void display(unsigned window)
 {
-    for (unsigned top = 0; top < height; top += BAND) {
-        unsigned band_height = smaller(BAND, height - top);
-        for (unsigned i = 0; i < width * band_height; ++i)
-            pixels[i] = DEFAULT_BG;
-
-        for (unsigned row = 0; row < rows; ++row) {
-            unsigned origin_y = TOP + row * CELL_HEIGHT;
-            if (origin_y >= top + band_height || origin_y + CELL_HEIGHT <= top)
-                continue;
-            unsigned first = top > origin_y ? top - origin_y : 0;
-            unsigned end = smaller(CELL_HEIGHT, top + band_height - origin_y);
-            for (unsigned col = 0; col < cols; ++col) {
-                struct cell cell = screen->cells[row][col];
-                unsigned fg = cell.fg, bg = cell.bg;
-                if ((cell.flags & BOLD) && fg == DEFAULT_FG)
-                    fg = palette[15];
-                if (cell.flags & INVERSE) {
-                    unsigned swap = fg;
-                    fg = bg;
-                    bg = swap;
-                }
-                bool cursor = focused && cursor_visible && row == screen->cursor.y && col == screen->cursor.x;
-                const unsigned char *glyph = desktop_font[cell.ch - ' '];
-                unsigned origin_x = LEFT + col * CELL_WIDTH;
-                for (unsigned y = first; y < end; ++y) {
-                    unsigned bits = y && y <= GLYPH_HEIGHT ? glyph[y - 1] : 0;
-                    unsigned *line = pixels + (origin_y + y - top) * width + origin_x;
-                    for (unsigned x = 0; x < CELL_WIDTH; ++x) {
-                        bool ink = x < GLYPH_WIDTH && (bits & (1u << (GLYPH_WIDTH - 1 - x)));
-                        if ((cursor || (cell.flags & UNDERLINE)) && y == CELL_HEIGHT - 2)
-                            ink = true;
-                        line[x] = ink ? fg : bg;
-                    }
-                }
-            }
-        }
-        if (window_present(window, 0, top, width, band_height, pixels, width,
-                           top + band_height == height) < 0)
-            break;
-    }
     dirty = false;
+    unsigned cursor = focused && cursor_visible ?
+                      screen->cursor.y * MAX_COLS + screen->cursor.x : CURSOR_HIDDEN;
+    struct paint_band bands[MAX_BANDS];
+    unsigned count = 0;
+    /* Compare the final cells after parsing the batch, since programs can
+       rewrite unchanged text or switch between the two screen buffers. */
+    for (unsigned top = 0; top < rows; top += BAND_ROWS) {
+        unsigned bottom = smaller(rows, top + BAND_ROWS);
+        struct paint_band band = full_repaint ? (struct paint_band){0, top, cols, bottom} :
+                                 changed_band(top, bottom, cursor);
+        if (band.right)
+            bands[count++] = band;
+    }
+    if (!count)
+        return;
+    for (unsigned i = 0; i < count; ++i)
+        if (!present_band(window, bands[i], cursor, i + 1 == count)) {
+            full_repaint = true;
+            return;
+        }
+    /* Publish the comparison state only after the last band has committed. */
+    for (unsigned row = 0; row < rows; ++row)
+        memcpy(painted_cells[row], screen->cells[row], cols * sizeof(painted_cells[row][0]));
+    painted_cursor = cursor;
+    full_repaint = false;
 }
 
 static unsigned key_bytes(unsigned key, char bytes[4])
@@ -522,10 +586,11 @@ int main(void)
     const char *args[] = {"/bin/sh"};
     int pair[2];
 
-    pixels = user_alloc(SOLIN_DISPLAY_MAX_WIDTH * BAND * sizeof(*pixels));
+    pixels = user_alloc(SOLIN_DISPLAY_MAX_WIDTH * BAND_HEIGHT * sizeof(*pixels));
     primary.cells = user_alloc(MAX_ROWS * sizeof(*primary.cells));
     alternate.cells = user_alloc(MAX_ROWS * sizeof(*alternate.cells));
-    if (!pixels || !primary.cells || !alternate.cells)
+    painted_cells = user_alloc(MAX_ROWS * sizeof(*painted_cells));
+    if (!pixels || !primary.cells || !alternate.cells || !painted_cells)
         return 1;
     long window = window_open_resizable(width, height, MIN_WIDTH, MIN_HEIGHT, "Terminal");
     if (window < 0)

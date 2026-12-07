@@ -51,13 +51,17 @@ def upgrade(old_image, occupied_slots=False):
         original = image_digest(volume, "solin.img")
         shell_tools.IMAGE = IMAGE
         with boot(volume) as sh:
-            if old_release < 26:
+            if old_release < 28:
                 assert "Booting trial kernel." in sh.startup, sh.startup
-            elif old_release == 26:
-                assert "Booting trial kernel." not in sh.startup, sh.startup
-                expected = subprocess.check_output(["docker", "run", "--rm", "--entrypoint", "sha256sum",
-                                                    IMAGE, "/usr/share/solin/breakout.elf"], text=True).split()[0]
-                assert sh("pkg digest /bin/breakout").strip() == expected
+            if old_release in (26, 27):
+                assets = (("desktop.elf", "/bin/desktop"), ("terminal.elf", "/bin/terminal"),
+                          ("user/terminal.c", "/user/terminal.c"))
+                for source, installed in assets:
+                    expected = subprocess.check_output([
+                        "docker", "run", "--rm", "--entrypoint", "sha256sum",
+                        IMAGE, "/usr/share/solin/" + source,
+                    ], text=True).split()[0]
+                    assert sh("pkg digest " + installed).strip() == expected, installed
             assert sh("cat /upgrade-note") == "original\n"
             assert sh("cat /kernel/banner.h").strip() == '#define SOLIN_BANNER "Saved banner"'
             assert "File not found" in sh("cat /bin/ed")
@@ -90,8 +94,9 @@ def upgrade(old_image, occupied_slots=False):
             assert sh("cat /upgrade-note") == "original\n" and "consistent" in sh("fsck")
         if old_release < 16:
             assert image_digest(volume, "solin-before-v16.img") == original
-        if occupied_slots and old_release < 26:
-            backup = "solin-before-v26.img" if old_release == 25 else "solin-before-v25.img"
+        if occupied_slots and old_release < 28:
+            backup = {25: "solin-before-v26.img", 26: "solin-before-v28.img",
+                      27: "solin-before-v28.img"}.get(old_release, "solin-before-v25.img")
             assert image_digest(volume, backup) == original
     finally:
         shell_tools.IMAGE = IMAGE

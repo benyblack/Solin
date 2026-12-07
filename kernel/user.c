@@ -55,17 +55,35 @@ enum {
 #define RAM_BASE 0x40000000ul
 #define TABLES_BASE 0x40800000ul
 #define POOL_BASE (TABLES_BASE + BLOCK_SIZE)
-#define IMAGE_STAGING_BASE (POOL_BASE + SOLIN_PROCESS_MAX * LINUX_WINDOW_SIZE)
+/* Keep the existing RAM budget. On the normal build, divide the last
+   process window between small native images and the compositor. */
+#define PROCESS_POOL_SIZE (11 * LINUX_WINDOW_SIZE)
+#if SOLIN_RAM_MIB >= 384
+#define FULL_BACKINGS 10
+#define NATIVE_BACKINGS (SOLIN_PROCESS_MAX - FULL_BACKINGS)
+#else
+#define FULL_BACKINGS 11
+#define NATIVE_BACKINGS 0
+#endif
+#define NATIVE_POOL_BASE (POOL_BASE + FULL_BACKINGS * LINUX_WINDOW_SIZE)
+#define PROCESS_BACKING_END (NATIVE_POOL_BASE + NATIVE_BACKINGS * BLOCK_SIZE)
+#define IMAGE_STAGING_BASE (POOL_BASE + PROCESS_POOL_SIZE)
 #define IMAGE_STAGING_SIZE (2 * FILE_MAX)
 #define DISPLAY_BASE (IMAGE_STAGING_BASE + IMAGE_STAGING_SIZE)
 #define RAM_END (RAM_BASE + SOLIN_RAM_MIB * 1024ul * 1024)
-#define GRAPHICS_POOL_END (DISPLAY_BASE + 6 * BLOCK_SIZE)
-#define GRAPHICS_LIMIT (GRAPHICS_POOL_END < RAM_END ? GRAPHICS_POOL_END : RAM_END)
-static size_t display_backing_size, window_backing_size;
+#define KERNEL_RAM_LIMIT (RAM_BASE + 512 * BLOCK_SIZE)
+#define MAPPED_RAM_END (RAM_END < KERNEL_RAM_LIMIT ? RAM_END : KERNEL_RAM_LIMIT)
+#if SOLIN_RAM_MIB >= 400 && SOLIN_RAM_MIB <= 1024
+#define GPU_MAILBOX_BASE (RAM_END - GPU_MAILBOX_BYTES)
+#define GRAPHICS_LIMIT (GPU_MAILBOX_BASE & ~(BLOCK_SIZE - 1))
+#else
+#define GRAPHICS_LIMIT MAPPED_RAM_END
+#endif
+static size_t display_backing_size;
 #define LEGACY_STACK_BASE (SOLIN_USER_TEXT + 4 * SOLIN_PAGE_SIZE)
 #define LEGACY_STACK_SIZE (4 * SOLIN_PAGE_SIZE)
 
-_Static_assert(IMAGE_STAGING_BASE + IMAGE_STAGING_SIZE <= RAM_BASE + SOLIN_RAM_MIB * 1024ul * 1024,
+_Static_assert(DISPLAY_BASE <= GRAPHICS_LIMIT,
                "RAM configuration is too small for the process pool");
 _Static_assert(IMAGE_STAGING_SIZE % BLOCK_SIZE == 0, "staging buffer spans whole RAM blocks");
 
@@ -160,7 +178,10 @@ static _Alignas(SOLIN_PAGE_SIZE) struct {
 } kernel_tables;
 /* The bootloader relinquishes this RAM before the kernel sets up its MMU. */
 static struct address_space *const process_tables = (void *)TABLES_BASE;
-_Static_assert(SOLIN_PROCESS_MAX * sizeof(struct address_space) <= BLOCK_SIZE, "page table pool");
+/* File and kernel-install scratch occupy the unused end of the page-table block. */
+static uint8_t *const image = (void *)(POOL_BASE - PROGRAM_MAX);
+_Static_assert(SOLIN_PROCESS_MAX * sizeof(struct address_space) + PROGRAM_MAX <= BLOCK_SIZE,
+               "page tables and file scratch fit below process memory");
 static struct process processes[SOLIN_PROCESS_MAX];
 static struct process *current;
 static unsigned scheduler_next;
@@ -172,8 +193,6 @@ static bool service_lease_confirmed;
 static char service_lease_name[SOLIN_SERVICE_NAME_SIZE];
 static bool service_manager_ready;
 static unsigned service_process_limit;
-
-static uint8_t image[PROGRAM_MAX];
 
 extern char exception_vectors[];
 extern void user_resume(const struct user_context *context);
@@ -192,18 +211,15 @@ void user_init(void)
         kernel_tables.regions[(address - RAM_BASE) / BLOCK_SIZE] =
             address | BLOCK | normal_ram | PRIV_XN | USER_XN;
 
-#if SOLIN_RAM_MIB >= 400
-    _Static_assert(GRAPHICS_POOL_END <= RAM_END - GPU_MAILBOX_BYTES, "separate graphics pools");
-    for (uintptr_t address = RAM_END - GPU_MAILBOX_BYTES; address < RAM_END; address += BLOCK_SIZE)
+#ifdef GPU_MAILBOX_BASE
+    for (uintptr_t address = GRAPHICS_LIMIT; address < RAM_END; address += BLOCK_SIZE)
         kernel_tables.regions[(address - RAM_BASE) / BLOCK_SIZE] =
             address | BLOCK | normal_ram | PRIV_XN | USER_XN;
-    gpu_stream_init(RAM_END - GPU_MAILBOX_BYTES);
+    gpu_stream_init(GPU_MAILBOX_BASE);
 #endif
 
-    for (unsigned i = 0; i < SOLIN_PROCESS_MAX; ++i) {
+    for (unsigned i = 0; i < SOLIN_PROCESS_MAX; ++i)
         processes[i].tables = &process_tables[i];
-        processes[i].backing = POOL_BASE + i * LINUX_WINDOW_SIZE;
-    }
 
     /* 39-bit TTBR0, 4 KiB granule, TTBR1 walks disabled.
        MAIR identifies Device-nGnRnE and Normal Non-cacheable. */
@@ -213,46 +229,47 @@ void user_init(void)
     arch_enable_translation(control | 1);
 }
 
-bool user_graphics_fits(size_t display_bytes, size_t window_bytes)
-{
-    size_t capacity = (GRAPHICS_LIMIT - DISPLAY_BASE) / BLOCK_SIZE * BLOCK_SIZE;
-    return display_bytes <= capacity && window_bytes <= capacity - display_bytes;
-}
-
 void *user_display_backing(size_t bytes)
 {
-    if (!bytes || !user_graphics_fits(bytes, 0))
+    if (!bytes || bytes > (GRAPHICS_LIMIT - DISPLAY_BASE) / BLOCK_SIZE * BLOCK_SIZE)
         return NULL;
     display_backing_size = bytes;
     return (void *)DISPLAY_BASE;
 }
 
-void *user_window_backing(size_t bytes)
+void *user_window_backing(size_t *bytes)
 {
-    if (!display_backing_size || !bytes || !user_graphics_fits(display_backing_size, bytes))
-        return NULL;
-    window_backing_size = bytes;
+    *bytes = (GRAPHICS_LIMIT - DISPLAY_BASE) / BLOCK_SIZE * BLOCK_SIZE - display_backing_size;
     return (void *)(DISPLAY_BASE + display_backing_size);
 }
 
-bool user_window_staging_fits(size_t bytes)
+void *user_window_staging(size_t *bytes)
 {
-    return bytes <= LINUX_WINDOW_SIZE - BLOCK_SIZE;
+    if (!current || current->abi == PROGRAM_LINUX)
+        return NULL;
+#if SOLIN_RAM_MIB >= 384
+    *bytes = IMAGE_STAGING_BASE - PROCESS_BACKING_END;
+    return (void *)PROCESS_BACKING_END;
+#else
+    *bytes = LINUX_WINDOW_SIZE - BLOCK_SIZE;
+    return (void *)(current->backing + BLOCK_SIZE);
+#endif
 }
 
-void *user_window_staging(size_t bytes)
+static size_t process_backing_bytes(void)
 {
-    /* A native manager maps only the first block of its reserved process pool.
-       Keep the two private window staging planes in the kernel-only tail. */
-    if (!current || current->abi == PROGRAM_LINUX || !user_window_staging_fits(bytes))
-        return NULL;
-    return (void *)(current->backing + BLOCK_SIZE);
+#if SOLIN_RAM_MIB >= 384
+    return PROCESS_BACKING_END - POOL_BASE;
+#else
+    return PROCESS_POOL_SIZE - window_staging_capacity();
+#endif
 }
 
 size_t process_memory_reserved(void)
 {
-    return BLOCK_SIZE + SOLIN_PROCESS_MAX * LINUX_WINDOW_SIZE + IMAGE_STAGING_SIZE +
-           display_backing_size + window_backing_size + gpu_stream_reserved();
+    return BLOCK_SIZE + process_backing_bytes() + IMAGE_STAGING_SIZE +
+           display_backing_size + window_memory_reserved() +
+           gpu_stream_reserved();
 }
 
 static struct process *linux_process(struct process *task)
@@ -265,11 +282,36 @@ static struct process *linux_memory_process(struct process *task)
     return linux_process(task->vfork_parent ? task->vfork_parent : task);
 }
 
+static uintptr_t free_backing(uintptr_t start, uintptr_t end, size_t stride)
+{
+    for (uintptr_t base = start; base < end; base += stride) {
+        unsigned i = 0;
+        for (; i < SOLIN_PROCESS_MAX; ++i) {
+            const struct process *p = &processes[i];
+            if (p->pid && !p->exited && p->backing == base)
+                break;
+        }
+        if (i == SOLIN_PROCESS_MAX)
+            return base;
+    }
+    return 0;
+}
+
+static uintptr_t allocate_backing(enum program_abi abi)
+{
+    if (abi == PROGRAM_SOLIN) {
+        uintptr_t native = free_backing(NATIVE_POOL_BASE, PROCESS_BACKING_END, BLOCK_SIZE);
+        if (native)
+            return native;
+    }
+    return free_backing(POOL_BASE, NATIVE_POOL_BASE, LINUX_WINDOW_SIZE);
+}
+
 static void release_borrowed_memory(struct process *task)
 {
     size_t slot = task - processes;
     task->tables = &process_tables[slot];
-    task->backing = POOL_BASE + slot * LINUX_WINDOW_SIZE;
+    task->backing = 0;
 }
 
 static void release_vfork_memory(struct process *child)
@@ -1190,7 +1232,7 @@ static unsigned process_page_count(const struct process *p)
 
 size_t procfs_unused_process_kib(void)
 {
-    size_t unused = SOLIN_PROCESS_MAX * LINUX_WINDOW_SIZE / SOLIN_PAGE_SIZE;
+    size_t unused = process_backing_bytes() / SOLIN_PAGE_SIZE;
     for (unsigned i = 0; i < SOLIN_PROCESS_MAX; ++i) {
         const struct process *p = &processes[i];
         if (!p->pid || p->exited || p->thread_leader || p->vfork_parent)
@@ -1676,7 +1718,12 @@ static long load_process_image(struct process *process, unsigned slot, unsigned 
     }
 
     /* Validation is complete. A vfork child can now leave its parent's pages. */
+    uintptr_t backing = process->pid && !process->vfork_parent ? process->backing :
+                        allocate_backing(program.abi);
+    if (!backing)
+        return SOLIN_PROCESS_FULL;
     release_vfork_memory(process);
+    process->backing = backing;
     reset_process_tables(process, program.abi, program.base);
     process->context = (struct user_context){
         .pc = interpreter.entry ? interpreter.entry : program.entry,
@@ -1960,6 +2007,9 @@ static long linux_clone(const struct user_context *frame)
         if (frame->x[1])
             child->context.sp = frame->x[1];
     } else {
+        child->backing = allocate_backing(leader->abi);
+        if (!child->backing)
+            return -LINUX_EAGAIN;
         copy_process_memory(child, leader);
     }
 
@@ -2058,6 +2108,7 @@ static long linux_exec_error(long result)
     case SOLIN_FILE_BAD_EXECUTABLE:
     case SOLIN_PROCESS_NOT_EXECUTABLE: return -LINUX_ENOEXEC;
     case SOLIN_PROCESS_ARGUMENTS: return -LINUX_E2BIG;
+    case SOLIN_PROCESS_FULL: return -LINUX_ENOMEM;
     case SOLIN_PROCESS_INTERPRETER_LOOP: return -LINUX_ELOOP;
     case SOLIN_FILE_INVALID: return -LINUX_EFAULT;
     default: return -LINUX_EIO;

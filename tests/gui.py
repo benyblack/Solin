@@ -68,9 +68,11 @@ def check_browser_link(url):
 
 
 @contextmanager
-def gui(disk, explicit_vnc=False, film=None):
+def gui(disk, explicit_vnc=False, film=None, resolution=None, power_cut=False):
     # A host PTY exercises Docker's interactive serial console as well as VNC.
     options = ["SOLIN_GUI_OPEN=0", "SOLIN_FILM=" + (str(Path(film).resolve()) if film else "")]
+    if resolution:
+        options.append("SOLIN_RESOLUTION=" + resolution)
     if explicit_vnc:
         with socket.socket() as available:
             available.bind(("127.0.0.1", 0))
@@ -100,8 +102,15 @@ def gui(disk, explicit_vnc=False, film=None):
             viewer = Screen(port)
             stack.callback(viewer.close)
             yield viewer, sh
-            sh.send(b"poweroff\n")
-            assert process.wait(timeout=15) == 0
+            if power_cut:
+                guests = subprocess.check_output(["docker", "ps", "-q", "--filter",
+                                                   "volume=" + disk], text=True).split()
+                assert len(guests) == 1, guests
+                subprocess.run(["docker", "rm", "-f", guests[0]], check=True, stdout=subprocess.DEVNULL)
+                process.wait(timeout=15)
+            else:
+                sh.send(b"poweroff\n")
+                assert process.wait(timeout=15) == 0
         finally:
             if process.poll() is None:
                 guests = subprocess.check_output(["docker", "ps", "-q", "--filter",

@@ -99,7 +99,33 @@ To edit a file with the stock ARM64 **xedit**, select a text file in **Files**, 
 
 ![Stock ARM64 xedit confirming that it saved the edited SolinFS file](docs/desktop-xedit.png)
 
-The native desktop supports three simultaneous windows. The VirtIO GPU display defaults to 640×480. Use `make gui SOLIN_RESOLUTION=1024x768` for the larger desktop. The default VM has 400 MiB of RAM. Files and Editor uses a US keyboard layout, an ASCII bitmap font and a 48 KiB limit per text file. Tab moves between controls, Enter activates the selected control, and Ctrl+S saves. Editor checks for changes on disk before overwriting a file.
+The native desktop supports six simultaneous windows. The VirtIO GPU display defaults to 640×480. Use `make gui SOLIN_RESOLUTION=1024x768` for the larger desktop. The default VM has 400 MiB of RAM. Files and Editor uses a US keyboard layout, an ASCII bitmap font and a 48 KiB limit per text file. Tab moves between controls, Enter activates the selected control, and Ctrl+S saves. Editor checks for changes on disk before overwriting a file.
+
+### Multitasking and saved workspaces
+
+The taskbar at the top has one button per open window. Click a button to bring that window forward. Click the active button or its title-bar minus sign to minimize it. Alt+Tab cycles through open windows and brings back a minimized window. The square title-bar button maximizes a resizable window below the desktop toolbar. Click it again to restore the previous size and position.
+
+To reproduce the four-app screenshot, run `make install-htop install-xmessage` on your GUI volume, then `make gui`. Leave a draft open in Files and Editor. Open Terminal and run `htop`, then launch Xmessage and Movie Player from Applications. Click Terminal in the taskbar to return to the same `htop` process.
+
+![Movie Player playing as the fourth app, with htop, Xmessage, and an unsaved Editor draft behind it](docs/desktop-fourth-app.png)
+
+![Six apps in the taskbar, with Xeyes in front of an unsaved Editor draft](docs/desktop-six-windows.png)
+
+Solin saves window order, focus, geometry, and minimized and maximized states as the workspace changes. After a cold boot, Files and Editor reopens the last saved document from disk and Terminal starts a fresh shell. Open apps launched from supported Applications entries reopen using their registered commands. Movies opened directly from Files restart at the beginning of the selected local MPEG or MP4. Solin skips missing files, removed entries, and entries whose command has changed. When the display size changes, Solin moves restored title bars within reach. Workspace metadata lives in `/etc/solin/desktop-session` and the saved document path in `/etc/solin/editor-document`.
+
+![Cold-booted 1024×768 desktop with notes.txt open and a fresh Terminal at its saved position](docs/desktop-restored-session.png)
+
+These commands run the window, taskbar, and cold-boot checks on disposable factory and guest-built disks.
+
+```sh
+python3 tests/gui_multitasking.py
+python3 tests/gui_taskbar.py
+python3 tests/gui_session.py --registered --movies
+```
+
+The movie test generates a local MP4 with FFmpeg. On both builds, the six-window test reclaimed 7,452 KiB after each of two open/close cycles. Maximizing Terminal increased the visible `htop` process rows from five to nine. Restoring it brought the same process back to five rows.
+
+Add `--multitasking` to the Breakout browser benchmark below to play for a minute with a live `htop`, an unsaved Editor draft, and Movie Player open. On the 120 Hz Retina display, Chrome showed 115.38 distinct gameplay frames per second on factory Solin and 116.15 on guest-built Solin, averaged over 61 seconds. On the 60 Hz LG, the final runs averaged 59.54 and 59.67 FPS. Earlier runs of the same builds averaged 59.00 and 59.15, below the 59.5 FPS threshold.
 
 ### Draw a triangle on the Mac GPU
 
@@ -548,7 +574,7 @@ solin# busybox sh -c '/bin/busybox cat /message | /bin/busybox wc -c'
 
 `busybox ls -1 --color=never /lib` lists the installed loader and library. Both the replacement and the executables survive a cold boot.
 
-**Compatibility limits.** The default VM has 400 MiB of RAM and gives each Linux process a 32 MiB address window. Smaller builds use an 8 MiB window and need at least 114 MiB of RAM. Use the default build for the distribution applications below. The kernel supports fixed-address executables at the GNU and LLD layouts, position-independent executables with an interpreter, private file and anonymous mappings, a 512 KiB guarded Linux stack, thread-local storage for musl pthreads, and ARM64 floating-point and vector registers. It translates file descriptors, directory reads, pipes, fork-style `clone`, the shared-memory vfork used by musl's `posix_spawn`, executable interpreter scripts, `pselect6`, `execve`, `wait4`, and child-exit signal handlers, including the `SA_SIGINFO` form. Linux threads share memory and file descriptors and each uses one of the eleven task slots. Futex wait and wake support musl's thread synchronization. `/proc` lists process leaders and currently reports a thread count of one per process. SolinFS path and file limits still apply. Unknown Linux system calls return `-ENOSYS`. Process-shared memory mappings, general signal handling and IPv6 sockets remain outside this subset. Start a new executable from a single-threaded process. Glibc programs and the full BusyBox applet collection are unverified.
+**Compatibility limits.** The default VM has 400 MiB of RAM and gives each Linux process a 32 MiB address window. Smaller builds use an 8 MiB window and need at least 114 MiB of RAM. Use the default build for the distribution applications below. The kernel supports fixed-address executables at the GNU and LLD layouts, position-independent executables with an interpreter, private file and anonymous mappings, a 512 KiB guarded Linux stack, thread-local storage for musl pthreads, and ARM64 floating-point and vector registers. It translates file descriptors, directory reads, pipes, fork-style `clone`, the shared-memory vfork used by musl's `posix_spawn`, executable interpreter scripts, `pselect6`, `execve`, `wait4`, and child-exit signal handlers, including the `SA_SIGINFO` form. Linux threads share memory and file descriptors and each uses one of the fifteen task slots. Futex wait and wake support musl's thread synchronization. `/proc` lists process leaders and currently reports a thread count of one per process. SolinFS path and file limits still apply. Unknown Linux system calls return `-ENOSYS`. Process-shared memory mappings, general signal handling and IPv6 sockets remain outside this subset. Start a new executable from a single-threaded process. Glibc programs and the full BusyBox applet collection are unverified.
 
 ### Run interactive htop
 
@@ -685,7 +711,7 @@ The suite runs on the factory release and on a matched kernel and userland built
 
 Append `&` to an external command to launch a background job. For example, `spin &` starts a CPU-bound loop and prints its PID. Run `ps`, then `kill PID` using the number it reports. A foreground `spin` can be interrupted with Ctrl-C.
 
-The 100 Hz scheduler shares one CPU among eleven user processes. Init, the service supervisor and the interactive shell normally occupy three slots, leaving eight available for jobs and pipeline stages. Each process has private registers, memory, and a zero-initialized bump-allocated heap that is reclaimed on exit. Only the foreground process group can read the serial console. Ctrl-C interrupts the foreground pipeline. Background output shares that console with the shell.
+The 100 Hz scheduler shares one CPU among up to fifteen tasks. Init, the service supervisor and the interactive shell normally occupy three slots, leaving up to twelve for jobs and pipeline stages. In the 400 MiB build, five compact memory regions hold native programs and ten larger regions can hold either Linux or native programs. Linux threads share their process’s memory. Each process has private registers, memory, and a zero-initialized bump-allocated heap that is reclaimed on exit. Only the foreground process group can read the serial console. Ctrl-C interrupts the foreground pipeline. Background output shares that console with the shell.
 
 ## Edit, compile, and run inside Solin
 
@@ -1013,7 +1039,7 @@ Updates write changed blocks before publishing a checksummed checkpoint. Two alt
 
 `make run` and `make install` use the Docker volume `solin-data`. Files survive reboot, shutdown, and image rebuilds. To use a separate disk, pass the same `SOLIN_VOLUME=solin-second` to both targets.
 
-The launcher converts earlier disk formats offline, including the previous 64-entry filesystem. It migrates into a temporary image and replaces the original after conversion and installation succeed. Upgrades refresh recognized stock tools and sources, preserve user replacements and deletions, and add the SDK and userland sources. When the confirmed kernel and any previous kernel are recognized factory versions, the launcher can stage the new kernel for a trial boot from either slot. It saves the complete pre-upgrade disk before rotating those slots. The backup for a release 25 disk is `/data/solin-before-v26.img`. Earlier disks use `/data/solin-before-v25.img`. Custom kernels, pending trials and guest-managed releases keep their existing boot selection. The release 26 to 27 upgrade refreshes stock Breakout on saved disks and keeps the selected kernel slot.
+The launcher converts earlier disk formats offline, including the previous 64-entry filesystem. It migrates into a temporary image and replaces the original after conversion and installation succeed. Upgrades refresh recognized stock tools and sources, preserve user replacements and deletions, and add the SDK and userland sources. When the confirmed kernel and any previous kernel are recognized factory versions, the launcher can stage the new kernel for a trial boot from either slot. It saves the complete pre-upgrade disk before rotating those slots. For a release 26 or 27 disk the backup is `/data/solin-before-v28.img`. The backup for a release 25 disk is `/data/solin-before-v26.img`. Earlier disks use `/data/solin-before-v25.img`. Custom kernels, pending trials and guest-managed releases keep their existing boot selection. Release 28 updates the factory kernel, desktop, and guest-build sources for six-window multitasking.
 
 ## How it boots
 

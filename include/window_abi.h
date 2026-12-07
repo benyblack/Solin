@@ -2,7 +2,7 @@
 #define SOLIN_WINDOW_ABI_H
 
 #define SOLIN_SYS_WINDOW 84
-#define SOLIN_WINDOW_MAX 3
+#define SOLIN_WINDOW_MAX 6
 #define SOLIN_WINDOW_TITLE_MAX 32
 #define SOLIN_CLIPBOARD_TEXT_MAX 3072
 /* This pixel leaves the covered pixels visible. All other pixels are XRGB8888. */
@@ -15,6 +15,7 @@
 
 #ifndef __ASSEMBLER__
 #include "gui_abi.h"
+#include "user_abi.h"
 
 /* Buffer size for callers targeting the original 640x480 display. */
 #define SOLIN_WINDOW_BACKING_SIZE \
@@ -22,12 +23,12 @@
 
 enum solin_window_operation {
     SOLIN_WINDOW_CLAIM,
-    SOLIN_WINDOW_OPEN,
+    SOLIN_WINDOW_OPEN,             /* ID is zero or a solin_window_x11_class tag. */
     SOLIN_WINDOW_PRESENT,
     SOLIN_WINDOW_EVENT,
     SOLIN_WINDOW_DROP,
     SOLIN_WINDOW_POINTER,
-    SOLIN_WINDOW_MANAGER_EVENT,
+    SOLIN_WINDOW_MANAGER_EVENT,    /* a1=1 polls without waiting. */
     SOLIN_WINDOW_MANAGER_PIXELS,
     SOLIN_WINDOW_MANAGER_SEND,
     SOLIN_WINDOW_MANAGER_PLACE,
@@ -44,6 +45,20 @@ enum solin_window_operation {
     SOLIN_WINDOW_MANAGER_GPU_ENABLE,
     SOLIN_WINDOW_MANAGER_GPU_SURFACE,
     SOLIN_WINDOW_MANAGER_GPU_INVALIDATE,
+    SOLIN_WINDOW_MANAGER_OWNER,    /* a0=0 returns PID, a0=1 returns X11 class; ID zero probes. */
+    SOLIN_WINDOW_MANAGER_COMMAND,  /* a0 is a solin_window_command, returns the full argv byte count. */
+};
+
+struct solin_window_command {
+    char executable[SOLIN_PATH_MAX];
+    char argv[SOLIN_PATH_MAX + 32];
+};
+
+enum solin_window_x11_class {
+    SOLIN_WINDOW_X11_EYES = 1,
+    SOLIN_WINDOW_X11_TERM,
+    SOLIN_WINDOW_X11_MESSAGE,
+    SOLIN_WINDOW_X11_EDIT,
 };
 
 enum solin_window_resize_mode {

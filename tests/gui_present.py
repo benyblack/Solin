@@ -171,12 +171,12 @@ def main():
     if args.build == "guest-built" and "SOLIN_TEST_IMAGE" not in os.environ:
         subprocess.run(["make", "build"], cwd=ROOT, check=True)
     for build in builds:
-        with volume() as disk:
-            if args.baseline_checker:
-                install_checker(disk, args.baseline_checker)
-            if build == "guest-built":
-                build_guest(disk)
-            for mode in modes:
+        for mode in modes:
+            with volume() as disk:
+                if args.baseline_checker:
+                    install_checker(disk, args.baseline_checker)
+                if build == "guest-built":
+                    build_guest(disk)
                 label = f"{'baseline' if args.baseline_checker else build}-{mode}"
                 with TemporaryDirectory(prefix="solin-present-") as directory:
                     log = Path(directory) / "metal.jsonl"

@@ -1,6 +1,7 @@
 """Play Breakout for a real minute and measure the Chromium/noVNC canvas."""
 
 import argparse
+from contextlib import closing
 import asyncio
 import json
 import math
@@ -17,6 +18,8 @@ from playwright.async_api import async_playwright
 from gui import ROOT, build_guest, gui, text_at, volume, wait_frame
 from gui_breakout import WIDTH, HEIGHT
 from gui_launcher import open_application
+from gui_multitasking import check_htop_and_draft, focused_title, open_dirty_editor, open_htop, switch_to
+from gui_vnc import Screen
 from gui_xapps import focused_corner
 
 
@@ -276,7 +279,16 @@ async def exercise(disk, browser, args):
     with gui(disk) as (viewer, shell):
         wait_frame(viewer, lambda: text_at(viewer, "Files and Editor", 8, 75, 1), None,
                    "cold-boot desktop")
-        open_application(viewer, "Breakout")
+        if args.multitasking:
+            editor_pid = open_dirty_editor(viewer, shell)
+            htop_pid = open_htop(viewer, shell)
+            open_application(viewer, "Breakout")
+            wait_frame(viewer, lambda: focused_title(viewer, "Breakout"), None, "third window")
+            open_application(viewer, "Movie Player")
+            wait_frame(viewer, lambda: focused_title(viewer, "Movie Player"), None, "fourth window")
+            switch_to(viewer, "Breakout")
+        else:
+            open_application(viewer, "Breakout")
         viewer.pointer(12, 72)
 
         def ready():
@@ -289,6 +301,7 @@ async def exercise(disk, browser, args):
         corner = focused_corner(viewer)
         # Disconnect the setup-only RFB client. Chromium is the sole viewer
         # during the measurement and all timed input goes through noVNC.
+        port = viewer.socket.getpeername()[1]
         viewer.close()
         page = await browser.new_page(viewport={"width": 900, "height": 700})
         async with page:
@@ -346,6 +359,9 @@ async def exercise(disk, browser, args):
             if args.samples:
                 args.samples.write_text(json.dumps(data, indent=2) + "\n")
             summarize(data, elapsed, args.baseline)
+        if args.multitasking:
+            with closing(Screen(port)) as control:
+                check_htop_and_draft(control, shell, htop_pid, editor_pid)
 
 
 async def run(args):
@@ -365,6 +381,8 @@ async def run(args):
             with volume() as disk:
                 if args.build == "guest-built":
                     build_guest(disk)
+                if args.multitasking:
+                    subprocess.run(["make", "install-htop", "SOLIN_VOLUME=" + disk], cwd=ROOT, check=True)
                 await exercise(disk, browser, args)
         finally:
             await browser.close()
@@ -377,6 +395,8 @@ def main():
     parser.add_argument("--window-position", help="Place the headed window on a particular display (X,Y)")
     parser.add_argument("--gpu", choices=("off", "metal"), default="off")
     parser.add_argument("--build", choices=("factory", "guest-built"), default="factory")
+    parser.add_argument("--multitasking", action="store_true",
+                        help="Play with an unsaved Editor draft, live htop, and Movie Player open")
     parser.add_argument("--baseline", action="store_true", help="Measure versions without a frame marker")
     parser.add_argument("--screenshots", type=Path)
     parser.add_argument("--samples", type=Path, help="Write raw browser samples as JSON")

@@ -78,6 +78,7 @@ enum {
     X_GC_CLIP_Y = 1 << 18, X_GC_CLIP_MASK = 1 << 19,
     X_PRIMARY = 1, X_ATOM = 4, X_INTEGER = 19, X_STRING = 31,
     X_WM_NAME = 39, X_WM_NORMAL_HINTS = 40, X_WM_SIZE_HINTS = 41,
+    X_WM_CLASS = 67,
     X_CLIPBOARD = 69, X_TARGETS, X_TIMESTAMP, X_UTF8_STRING, X_TEXT,
     X_SOLIN_PRIMARY, X_SOLIN_CLIPBOARD, X_MULTIPLE, X_ATOM_PAIR,
 };
@@ -640,6 +641,23 @@ static void configure_size(struct x_client *c, struct x_drawable *d,
     invalidate(c, d);
 }
 
+static unsigned desktop_class(struct x_client *c, const struct x_drawable *d)
+{
+    const struct x_property *p = property(c, d->id, X_WM_CLASS, false);
+    if (!p || p->format != 8 || p->type != X_STRING)
+        return 0;
+    static const char *const classes[] = {
+        [SOLIN_WINDOW_X11_EYES] = "xeyes", [SOLIN_WINDOW_X11_TERM] = "xterm",
+        [SOLIN_WINDOW_X11_MESSAGE] = "xmessage", [SOLIN_WINDOW_X11_EDIT] = "xedit",
+    };
+    for (unsigned i = SOLIN_WINDOW_X11_EYES; i <= SOLIN_WINDOW_X11_EDIT; ++i) {
+        size_t length = strlen(classes[i]) + 1;
+        if (p->length >= length && !memcmp(p->bytes, classes[i], length))
+            return i;
+    }
+    return 0;
+}
+
 static bool map_window(struct x_client *c, struct x_drawable *d)
 {
     if (d->mapped)
@@ -671,7 +689,8 @@ static bool map_window(struct x_client *c, struct x_drawable *d)
                 read32(c, hints->bytes + 28) == d->width && read32(c, hints->bytes + 32) == d->height)
                 min_width = min_height = 0;
         }
-        long native = window_open_resizable(d->width, d->height, min_width, min_height, title);
+        long native = window_open_tagged(d->width, d->height, min_width, min_height, title,
+                                         desktop_class(c, d));
         if (native <= 0)
             return false;
         d->native = native;
