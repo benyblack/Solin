@@ -18,7 +18,7 @@ EDITED = "Original note from xedit"
 def select_entry(v, sh, directory, name):
     """Find an entry in the File browser and select the rendered row."""
     v.pointer(630, 54)
-    wait_frame(v, lambda: text_at(v, directory, 30, 147, 2), None, directory)
+    wait_frame(v, lambda: text_at(v, directory + " ", 30, 147, 2), None, directory)
     pages = (len(sh(f"ls {directory}").splitlines()) + 7) // 8
     for page in range(pages):
         for row in range(8):
@@ -41,11 +41,6 @@ def exercise(disk, output, label):
     def evidence(name):
         return output / f"{label}-xedit-{name}.png" if output else None
 
-    def select_file(v, sh):
-        select_entry(v, sh, "/", "etc")
-        v.key(0xff0d)
-        select_entry(v, sh, "/etc", Path(FILE).name)
-
     def open_with(v, sh):
         v.click(125, 116)
         wait_frame(v, lambda: text_at(v, "Open With", 126, 179, 2) and
@@ -58,7 +53,9 @@ def exercise(disk, output, label):
     assert sha256(extract(disk, "/bin/xedit")).hexdigest() == XEDIT
     with gui(disk) as (v, sh):
         assert sh(f"echo '{INITIAL}' > '{FILE}'") == ""
-        select_file(v, sh)
+        select_entry(v, sh, "/", "etc")
+        v.key(0xff0d)
+        select_entry(v, sh, "/etc", Path(FILE).name)
         open_with(v, sh)
         # Xaw paints the insertion cursor over the first character on open.
         original_after_caret = INITIAL[2:]
@@ -84,7 +81,7 @@ def exercise(disk, output, label):
     assert extract(disk, FILE) == (EDITED + "\n").encode()
     with gui(disk) as (v, sh):
         assert sh(f"cat '{FILE}'") == EDITED + "\n"
-        select_file(v, sh)
+        select_entry(v, sh, "/etc", Path(FILE).name)
         v.key(0xff0d)
         wait_frame(v, lambda: text_at(v, Path(FILE).name, 250, 147, 2) and
                    text_at(v, EDITED, 250, 183, 2), evidence("native-reopened"),

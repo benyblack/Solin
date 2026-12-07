@@ -47,6 +47,7 @@ enum solin_window_operation {
     SOLIN_WINDOW_MANAGER_GPU_INVALIDATE,
     SOLIN_WINDOW_MANAGER_OWNER,    /* a0=0 returns PID, a0=1 returns X11 class; ID zero probes. */
     SOLIN_WINDOW_MANAGER_COMMAND,  /* a0 is a solin_window_command, returns the full argv byte count. */
+    SOLIN_WINDOW_FILES,            /* a0 is a solin_window_files_operation. */
 };
 
 struct solin_window_command {
@@ -73,6 +74,20 @@ enum solin_window_event_type {
     SOLIN_WINDOW_RESIZE, /* x/y are the new size and value indicates fullscreen. */
     SOLIN_WINDOW_CLIPBOARD, /* key is the selection and value is the transfer token. */
     SOLIN_WINDOW_GPU_LOST, /* Repaint the full window using CPU pixels. */
+    SOLIN_WINDOW_FILES_DRAG_END, /* Manager grants a drag from this window to key at x/y. */
+    SOLIN_WINDOW_FILES_DROP,
+    SOLIN_WINDOW_FILES_CHANGED,
+    SOLIN_WINDOW_FILES_NEW_FAILED,
+};
+
+enum solin_window_files_operation {
+    SOLIN_FILES_REGISTER, SOLIN_FILES_NEW, SOLIN_FILES_COPY, SOLIN_FILES_PASTE,
+    SOLIN_FILES_CLEAR, SOLIN_FILES_SEND_DROP, SOLIN_FILES_READ_DROP, SOLIN_FILES_CHANGED,
+};
+
+struct solin_file_transfer {
+    char path[SOLIN_PATH_MAX];
+    unsigned move, token;
 };
 
 enum solin_clipboard_selection {
@@ -106,6 +121,8 @@ enum solin_window_manager_event_type {
     SOLIN_WINDOW_HARDWARE,
     SOLIN_WINDOW_FULLSCREEN_REQUEST, /* input.value indicates requested state. */
     SOLIN_WINDOW_MANAGER_GPU_LOST,
+    SOLIN_WINDOW_FILES_NEW_REQUEST,
+    SOLIN_WINDOW_FILES_DROP_NOTIFY,
 };
 
 struct solin_window_open {

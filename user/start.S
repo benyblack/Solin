@@ -28,6 +28,7 @@ syscall process_list, SOLIN_SYS_PS
 syscall process_alarm, SOLIN_SYS_PROCESS_ALARM
 syscall process_delay, SOLIN_SYS_PROCESS_DELAY
 syscall process_service_listens, SOLIN_SYS_SERVICE_LISTENS
+syscall file_copy, SOLIN_SYS_FILE_COPY
 syscall file_read, SOLIN_SYS_FILE_READ
 syscall file_write, SOLIN_SYS_FILE_WRITE
 syscall dir_entry, SOLIN_SYS_DIR_ENTRY

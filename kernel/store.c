@@ -2387,32 +2387,39 @@ bool store_publish_data(const struct path *path, const void *buffer, unsigned si
     return write_file_mode(path, buffer, size, false, true, now);
 }
 
-static bool copy_file(unsigned source, const struct path *destination, unsigned slot,
-                      uint32_t now, bool executable, uint32_t *checksum)
+static bool copy_payload(unsigned source, struct extent *extent, uint32_t *checksum)
 {
     const struct extent *old = &namespaces[active].extents[source];
-    struct extent extent = {.size = store_file_size(source)};
-    struct namespace_state *ns = edit();
-    if (!ns || !load_map(old, &source_map))
+    extent->size = store_file_size(source);
+    if (!load_map(old, &source_map))
         return false;
     memset(&pending_map, 0, sizeof(pending_map));
     uint32_t hash = hash_start;
-    for (unsigned pos = 0; pos < extent.size; pos += BLOCK_BYTES) {
+    for (unsigned pos = 0; pos < extent->size; pos += BLOCK_BYTES) {
         unsigned chunk = pos / BLOCK_BYTES;
         if (!read_page(&source_map, chunk))
             return false;
-        unsigned bytes = smaller(extent.size - pos, BLOCK_BYTES);
+        unsigned bytes = smaller(extent->size - pos, BLOCK_BYTES);
         if (!old->size)
             memcpy(transfer_page, store_files()[source].text, bytes);
         memset(transfer_page + bytes, 0, BLOCK_BYTES - bytes);
-        hash = hash_extend(hash, transfer_page, bytes);
+        if (checksum)
+            hash = hash_extend(hash, transfer_page, bytes);
         if (!stage_page(chunk))
             return false;
     }
-    if (!save_map(&extent) || !put(ns, destination, slot, "", false, extent, !executable, now))
-        return false;
-    *checksum = hash;
-    return true;
+    if (checksum)
+        *checksum = hash;
+    return save_map(extent);
+}
+
+static bool copy_file(unsigned source, const struct path *destination, unsigned slot,
+                      uint32_t now, bool executable, uint32_t *checksum)
+{
+    struct namespace_state *ns = edit();
+    struct extent extent = {0};
+    return ns && copy_payload(source, &extent, checksum) &&
+           put(ns, destination, slot, "", false, extent, !executable, now);
 }
 
 bool store_copy_file(unsigned source, const struct path *destination, uint32_t now,
@@ -2428,6 +2435,60 @@ bool store_copy_file(unsigned source, const struct path *destination, uint32_t n
         return true;
     return out_of_space && reclaim_for_write() &&
            copy_file(source, destination, slot, now, executable, checksum);
+}
+
+/* Build the entire new subtree in the inactive namespace. A full table,
+   full disk, or interrupted write leaves the destination name unpublished. */
+static bool duplicate_tree(unsigned source, const struct path *target, struct store_copy_work *work)
+{
+    const struct namespace_state *old = &namespaces[active];
+    struct namespace_state *ns = edit();
+    if (!ns)
+        return false;
+    unsigned count = 1;
+    work->original[0] = source;
+    work->parent[0] = target->parent;
+    for (unsigned i = 0; i < count; ++i) {
+        unsigned from = work->original[i], to = free_slot_in(ns);
+        if (to == NO_SLOT) {
+            out_of_space = true;
+            return false;
+        }
+        unsigned parent = work->parent[i];
+        work->created[i] = to;
+        ns->files[to] = old->files[from];
+        ns->attrs[to] = old->attrs[from];
+        ns->attrs[to].parent = parent == ROOT_SLOT ? 0 : parent + 1;
+        if (!i) {
+            memset(ns->files[to].name, 0, NAME_SIZE);
+            memcpy(ns->files[to].name, target->name, strlen(target->name));
+        }
+        ns->extents[to] = (struct extent){0};
+        if (old->extents[from].size && !copy_payload(from, &ns->extents[to], NULL))
+            return false;
+        if (!store_directory(from))
+            continue;
+        for (unsigned child = 0; child < FILE_COUNT; ++child) {
+            if (old->files[child].name[0] && store_parent(child) == from) {
+                if (count == FILE_COUNT)
+                    return false;
+                work->original[count] = child;
+                work->parent[count++] = to;
+            }
+        }
+    }
+    return publish_slots(ns, work->created, count);
+}
+
+bool store_duplicate_tree(unsigned source, const struct path *target, struct store_copy_work *work)
+{
+    out_of_space = false;
+    if (source >= FILE_COUNT || !store_files()[source].name[0] ||
+        !valid_target(target) || target->slot != NO_SLOT || write_failed)
+        return false;
+    if (duplicate_tree(source, target, work))
+        return true;
+    return out_of_space && reclaim_for_write() && duplicate_tree(source, target, work);
 }
 
 bool store_stream_hold(unsigned slot)

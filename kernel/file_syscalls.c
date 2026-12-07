@@ -302,6 +302,26 @@ static long rename_call(const struct path *source, uintptr_t destination, uint8_
     return result < 0 ? result : rename_checked(source, &target, scratch, expected, size);
 }
 
+static long copy_call(unsigned source, uintptr_t destination, uint8_t *scratch)
+{
+    struct path target;
+    long result = user_path(destination, false, &target);
+    if (result < 0)
+        return result;
+    if (source == ROOT_SLOT)
+        return SOLIN_FILE_ROOT;
+    if (target.slot != NO_SLOT)
+        return SOLIN_FILE_EXISTS;
+    if (kernel_boot_protected(&target) || store_package_protected(&target))
+        return SOLIN_FILE_BUSY;
+    for (unsigned parent = target.parent; parent != ROOT_SLOT; parent = store_parent(parent))
+        if (parent == source)
+            return SOLIN_FILE_INVALID;
+    _Static_assert(sizeof(struct store_copy_work) <= PROGRAM_MAX, "copy scratch fits syscall buffer");
+    return store_duplicate_tree(source, &target, (struct store_copy_work *)scratch)
+        ? 0 : file_mutation_error();
+}
+
 static bool package_field(const char *text, unsigned capacity, bool version)
 {
     for (unsigned i = 0; i < capacity; ++i) {
@@ -615,6 +635,8 @@ long file_syscall(unsigned long call, uintptr_t a0, uintptr_t a1, uintptr_t a2, 
         return rename_call(&path, a1, NULL, 0, 0);
     case SOLIN_SYS_RENAME_IF:
         return rename_call(&path, a1, scratch, a2, a3);
+    case SOLIN_SYS_FILE_COPY:
+        return copy_call(path.slot, a1, scratch);
     case SOLIN_SYS_FILE_READ:
         return file_read_call(path.slot, a1, a2);
     case SOLIN_SYS_DIR_ENTRY:

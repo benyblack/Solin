@@ -7,7 +7,12 @@
 
 #define DESKTOP_SESSION_PATH "/etc/solin/desktop-session"
 #define DESKTOP_DOCUMENT_PATH "/etc/solin/editor-document"
+#define DESKTOP_FILES_STATE_PATH "/etc/solin/files-window-0"
 #define DESKTOP_SESSION_VERSION 2
+
+enum { DESKTOP_FILES_LIST_X = 23, DESKTOP_FILES_LIST_Y = 90, DESKTOP_FILES_LIST_WIDTH = 190,
+       DESKTOP_FILES_LIST_ROWS = 8, DESKTOP_FILES_LIST_STEP = 26, DESKTOP_FILES_LIST_BOTTOM = 92,
+       DESKTOP_FILES_PANEL_X = 16, DESKTOP_FILES_PANEL_RIGHT = 220, DESKTOP_FILES_PANEL_BOTTOM = 47 };
 
 enum desktop_session_app {
     SESSION_REGISTERED, SESSION_EDITOR, SESSION_TERMINAL, SESSION_XEYES,
@@ -73,6 +78,7 @@ static inline bool desktop_session_read(struct desktop_session *session)
             (!w->launch.app && (!w->launch.entry[0] || w->launch.entry[SOLIN_COMPONENT_MAX - 1])) ||
             (w->launch.app == SESSION_MOVIE && (w->launch.document[0] != '/' ||
                                                 w->launch.document[SOLIN_PATH_MAX - 1])) ||
+            (w->launch.app == SESSION_EDITOR && w->launch.fingerprint > SOLIN_WINDOW_MAX) ||
             !w->width || w->width > SOLIN_DISPLAY_MAX_WIDTH ||
             !w->height || w->height > SOLIN_DISPLAY_MAX_HEIGHT ||
             w->x < -SOLIN_DISPLAY_MAX_WIDTH || w->x > SOLIN_DISPLAY_MAX_WIDTH ||

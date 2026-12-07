@@ -101,6 +101,28 @@ To edit a file with the stock ARM64 **xedit**, select a text file in **Files**, 
 
 The native desktop supports six simultaneous windows. The VirtIO GPU display defaults to 640×480. Use `make gui SOLIN_RESOLUTION=1024x768` for the larger desktop. The default VM has 400 MiB of RAM. Files and Editor uses a US keyboard layout, an ASCII bitmap font and a 48 KiB limit per text file. Tab moves between controls, Enter activates the selected control, and Ctrl+S saves. Editor checks for changes on disk before overwriting a file.
 
+### Rename, transfer, and recover files
+
+**Rename an open draft.** In Files and Editor, click the **…** button beneath the file list and choose **New Folder** to create `Documents`. Open the folder, create `notes.txt`, type a line and save it. Type a second line, leave the caret in that line, and press **F2**. Enter `journal.txt`. The open document takes the new name and keeps its unsaved text and caret. Press **Ctrl+S** to save both lines. After a cold boot, Editor reopens `/Documents/journal.txt`. With the file list focused, F2 renames the selected file or folder. An existing name leaves both entries intact. An editor in another window keeps its original path. Use F2 in the window holding the draft if you want its unsaved text to follow the rename.
+
+![Editor showing journal.txt with a saved first line and a second line still marked as unsaved](docs/desktop-file-rename.png)
+
+**Transfer between windows.** Choose **… → New Window** or press **Ctrl+N**. Each Files window remembers its own folder. On the default 640×480 desktop, use **Alt+Tab** to switch between overlapping windows. Select `/movies/demo.mpg` in one window and press **Ctrl+C**. In the other, open `/Documents`, focus the file list, and press **Ctrl+V**. Select the copy and press Enter to play it. **Ctrl+X** followed by **Ctrl+V** moves a file or folder. Dragging a row onto the other window’s Files pane also moves it. Drop on a folder row to move the item into that folder. If the destination name exists, choose **Cancel** or **Keep Both**. For the movie, Keep Both creates `demo (copy).mpg`.
+
+![Two Files windows with the destination asking whether to keep both copies of demo.mpg](docs/desktop-file-transfer.png)
+
+**Recover from Trash.** Select a file or folder and choose **… → Move to Trash**. Open **… → Trash**, select the item, and choose **Restore**. Solin keeps its contents and original path on the same disk across a power loss. If another item has since taken its name, Restore puts the recovered item beside it, for example `journal (restored).txt`. If its parent folder is missing, recreate the parent and try Restore again. **Empty Trash** asks for confirmation before permanently removing the contents of Trash. Enter defaults to **Cancel**. If a power cut interrupts an empty operation, confirm **Empty Trash** again to finish it.
+
+![Trash showing the archive folder after a hard power-off and cold boot](docs/desktop-trash.png)
+
+Run the three desktop checks on disposable factory and guest-built disks. Add `--screenshots DIRECTORY` to any of them to save the guest display at each checkpoint.
+
+```sh
+python3 tests/gui_file_actions.py
+python3 tests/gui_file_transfer.py
+python3 tests/gui_trash.py
+```
+
 ### Multitasking and saved workspaces
 
 The taskbar at the top has one button per open window. Click a button to bring that window forward. Click the active button or its title-bar minus sign to minimize it. Alt+Tab cycles through open windows and brings back a minimized window. The square title-bar button maximizes a resizable window below the desktop toolbar. Click it again to restore the previous size and position.
@@ -111,7 +133,7 @@ To reproduce the four-app screenshot, run `make install-htop install-xmessage` o
 
 ![Six apps in the taskbar, with Xeyes in front of an unsaved Editor draft](docs/desktop-six-windows.png)
 
-Solin saves window order, focus, geometry, and minimized and maximized states as the workspace changes. After a cold boot, Files and Editor reopens the last saved document from disk and Terminal starts a fresh shell. Open apps launched from supported Applications entries reopen using their registered commands. Movies opened directly from Files restart at the beginning of the selected local MPEG or MP4. Solin skips missing files, removed entries, and entries whose command has changed. When the display size changes, Solin moves restored title bars within reach. Workspace metadata lives in `/etc/solin/desktop-session` and the saved document path in `/etc/solin/editor-document`.
+Solin saves window order, focus, geometry, and minimized and maximized states as the workspace changes. After a cold boot, Files and Editor reopens the last saved document from disk and Terminal starts a fresh shell. Open apps launched from supported Applications entries reopen using their registered commands. Movies opened directly from Files restart at the beginning of the selected local MPEG or MP4. Solin skips missing files, removed entries, and entries whose command has changed. When the display size changes, Solin moves restored title bars within reach. Workspace metadata lives in `/etc/solin/desktop-session`. Each Files window saves its folder in `/etc/solin/files-window-N`, where `N` is the window’s slot. The primary Editor keeps its saved document path in `/etc/solin/editor-document`.
 
 ![Cold-booted 1024×768 desktop with notes.txt open and a fresh Terminal at its saved position](docs/desktop-restored-session.png)
 
@@ -1039,7 +1061,7 @@ Updates write changed blocks before publishing a checksummed checkpoint. Two alt
 
 `make run` and `make install` use the Docker volume `solin-data`. Files survive reboot, shutdown, and image rebuilds. To use a separate disk, pass the same `SOLIN_VOLUME=solin-second` to both targets.
 
-The launcher converts earlier disk formats offline, including the previous 64-entry filesystem. It migrates into a temporary image and replaces the original after conversion and installation succeed. Upgrades refresh recognized stock tools and sources, preserve user replacements and deletions, and add the SDK and userland sources. When the confirmed kernel and any previous kernel are recognized factory versions, the launcher can stage the new kernel for a trial boot from either slot. It saves the complete pre-upgrade disk before rotating those slots. For a release 26 or 27 disk the backup is `/data/solin-before-v28.img`. The backup for a release 25 disk is `/data/solin-before-v26.img`. Earlier disks use `/data/solin-before-v25.img`. Custom kernels, pending trials and guest-managed releases keep their existing boot selection. Release 28 updates the factory kernel, desktop, and guest-build sources for six-window multitasking.
+The launcher converts earlier disk formats offline, including the previous 64-entry filesystem. It migrates into a temporary image and replaces the original after conversion and installation succeed. Upgrades refresh recognized stock tools and sources, preserve user replacements and deletions, and add the SDK and userland sources. When the confirmed kernel and any previous kernel are recognized factory versions, the launcher can stage the new kernel for a trial boot from either slot. It saves the complete pre-upgrade disk before rotating those slots. For a release 28 disk the backup is `/data/solin-before-v29.img`. For a release 26 or 27 disk the backup is `/data/solin-before-v28.img`. The backup for a release 25 disk is `/data/solin-before-v26.img`. Earlier disks use `/data/solin-before-v25.img`. Custom kernels, pending trials and guest-managed releases keep their existing boot selection. Release 29 updates the factory kernel, Files and Editor, and guest-build sources for graphical file management.
 
 ## How it boots
 

@@ -3675,6 +3675,7 @@ static long dispatch(struct user_context *frame)
         return user_allocate(a0);
     case SOLIN_SYS_FILE_READ:
     case SOLIN_SYS_FILE_WRITE:
+    case SOLIN_SYS_FILE_COPY:
     case SOLIN_SYS_SERVICE_ARCHIVE_WRITE:
     case SOLIN_SYS_DIR_ENTRY:
     case SOLIN_SYS_RENAME:

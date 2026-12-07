@@ -71,6 +71,12 @@ bool store_publish_data(const struct path *path, const void *buffer, unsigned si
 bool store_copy_file(unsigned source, const struct path *destination, uint32_t now,
                      bool executable, uint32_t *checksum);
 
+/* Scratch space for a single-checkpoint, no-replace copy of a file or directory. */
+struct store_copy_work {
+    unsigned original[FILE_COUNT], parent[FILE_COUNT], created[FILE_COUNT];
+};
+bool store_duplicate_tree(unsigned source, const struct path *target, struct store_copy_work *work);
+
 /* Installed package files and their records share one checkpoint. */
 void store_freeze_service(const char *name);
 bool store_service_data_frozen(unsigned slot);

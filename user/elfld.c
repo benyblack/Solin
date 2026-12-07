@@ -9,7 +9,7 @@
 enum { MAX_OBJECTS = 40, MAX_SECTIONS = 256, MAX_GLOBALS = 4096, MAX_GOT = 512 };
 enum { START_TEXT, TEXT, RODATA, DATA, BSS, DISCARD };
 struct section {
-    Elf64_Shdr h;
+    const Elf64_Shdr *header;
     uint64_t address;
     int group;
 };
@@ -86,8 +86,8 @@ static bool load(const char *path)
     unsigned symtab = 0;
     for (unsigned i = 0; i < o->count; ++i) {
         struct section *s = &o->sections[i];
-        s->h = table[i];
-        Elf64_Shdr *h = &s->h;
+        const Elf64_Shdr *h = &table[i];
+        s->header = h;
         if ((h->sh_type != SHT_NOBITS && !range(h->sh_offset, h->sh_size, o->size)) ||
             !str_ok((char *)o->file + names->sh_offset, names->sh_size, h->sh_name))
             return fail("section outside object");
@@ -156,7 +156,7 @@ static bool collect(void)
             Elf64_Sym *s = &o->syms[j];
             if (!str_ok(o->strings, o->strsize, s->st_name)) return fail("bad symbol name");
             if (s->st_shndx != SHN_UNDEF && s->st_shndx < SHN_LORESERVE &&
-                (s->st_shndx >= o->count || s->st_value > o->sections[s->st_shndx].h.sh_size))
+                (s->st_shndx >= o->count || s->st_value > o->sections[s->st_shndx].header->sh_size))
                 return fail("bad symbol offset");
             if (s->st_shndx == SHN_COMMON) return fail("compile objects with -fno-common");
             if (s->st_shndx != SHN_UNDEF && ELF64_ST_BIND(s->st_info) != STB_LOCAL &&
@@ -192,9 +192,9 @@ static uint64_t place(int group, uint64_t cursor)
     for (unsigned i = 0; i < nobj; ++i) for (unsigned j = 0; j < objects[i].count; ++j) {
         struct section *s = &objects[i].sections[j];
         if (s->group != group) continue;
-        cursor = align_up(cursor, s->h.sh_addralign ? s->h.sh_addralign : 1);
+        cursor = align_up(cursor, s->header->sh_addralign ? s->header->sh_addralign : 1);
         s->address = cursor;
-        cursor += s->h.sh_size;
+        cursor += s->header->sh_size;
     }
     return cursor;
 }
@@ -264,10 +264,10 @@ static bool emit(void)
         for (unsigned j = 0; j < o->count; ++j) {
             struct section *s = &o->sections[j];
             if (s->group < BSS)
-                memcpy(image + file_offset(s->address), o->file + s->h.sh_offset, s->h.sh_size);
+                memcpy(image + file_offset(s->address), o->file + s->header->sh_offset, s->header->sh_size);
         }
         for (unsigned j = 0; j < o->count; ++j) {
-            Elf64_Shdr *h = &o->sections[j].h;
+            const Elf64_Shdr *h = o->sections[j].header;
             if (h->sh_type != SHT_RELA) continue;
             struct section *s = &o->sections[h->sh_info];
             if (s->group == DISCARD) continue;
@@ -276,7 +276,7 @@ static bool emit(void)
                 unsigned kind = ELF64_R_TYPE(rels[k].r_info);
                 uint64_t off = rels[k].r_offset, v;
                 if (kind == R_AARCH64_NONE) continue;
-                if (s->group == BSS || !range(off, kind == R_AARCH64_ABS64 ? 8 : 4, s->h.sh_size))
+                if (s->group == BSS || !range(off, kind == R_AARCH64_ABS64 ? 8 : 4, s->header->sh_size))
                     return fail("relocation outside section");
                 if (!address(o, ELF64_R_SYM(rels[k].r_info), &v) ||
                     !relocate(image + file_offset(s->address) + off, kind, v + rels[k].r_addend,
@@ -298,7 +298,7 @@ static bool link_output(const char *out)
     /* Reserve the maximum number of slots actually referenced by input relocations. */
     unsigned slots = 0;
     for (unsigned i = 0; i < nobj; ++i) for (unsigned j = 0; j < objects[i].count; ++j) {
-        Elf64_Shdr *h = &objects[i].sections[j].h;
+        const Elf64_Shdr *h = objects[i].sections[j].header;
         if (h->sh_type != SHT_RELA || objects[i].sections[h->sh_info].group == DISCARD) continue;
         Elf64_Rela *r = (void *)(objects[i].file + h->sh_offset);
         for (size_t k = 0; k < h->sh_size / sizeof(*r); ++k)

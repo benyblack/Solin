@@ -764,9 +764,9 @@ static bool change_fullscreen(struct desktop *d, struct window *w, bool enabled)
     return true;
 }
 
-static bool focus(struct desktop *d, unsigned id)
+static bool activate_window(struct desktop *d, unsigned id, bool raise)
 {
-    if (d->focused == id && (!id || (d->count && d->windows[d->count - 1].id == id)))
+    if (d->focused == id && (!raise || !id || (d->count && d->windows[d->count - 1].id == id)))
         return true;
     struct window *target = lookup(d, id);
     struct window *previous = lookup(d, d->focused);
@@ -779,15 +779,23 @@ static bool focus(struct desktop *d, unsigned id)
     }
     if (target) {
         target->minimized = false;
-        struct window raised = *target;
-        for (struct window *w = target; w + 1 < d->windows + d->count; ++w)
-            *w = *(w + 1);
-        d->windows[d->count - 1] = raised;
-        if (!restored && !repaint(d, raised.frame))
+        struct rect changed = raise ? target->frame : titlebar(target->frame);
+        if (raise) {
+            struct window raised = *target;
+            for (struct window *w = target; w + 1 < d->windows + d->count; ++w)
+                *w = *(w + 1);
+            d->windows[d->count - 1] = raised;
+        }
+        if (!restored && !repaint(d, changed))
             return false;
     }
     return repaint_taskbar(d) &&
            repaint(d, restored ? (struct rect){0, 0, d->width, d->height} : previous_title);
+}
+
+static bool focus(struct desktop *d, unsigned id)
+{
+    return activate_window(d, id, true);
 }
 
 static bool minimize_window(struct desktop *d, struct window *w)
@@ -969,6 +977,10 @@ static bool add(struct desktop *d, const struct solin_window_manager_event *even
         }
         identify_window(d, w, pid, tag);
     }
+    if (w->session_launch.app == SESSION_EDITOR && w->session_launch.fingerprint) {
+        w->frame.x = max(235, d->width - w->frame.w);
+        w->frame.y = BAR + 44;
+    }
     place(w);
     return focus(d, w->id);
 }
@@ -1070,6 +1082,49 @@ static long spawn_stock(const char *path, bool xeyes)
     const char *const args[] = {path, "-display", "127.0.0.1:0", "+shape"};
     const struct solin_spawn_options options = {-1, 1, 2, 0, 0};
     return process_spawn(path, xeyes ? 4 : 1, args, &options);
+}
+
+static long spawn_files_window(unsigned slot, bool restore)
+{
+    char number[] = {'0' + slot, 0};
+    const char *path = apps[EDITOR].path;
+    const char *const args[] = {path, restore ? "--restore-window" : "--new-window", number};
+    const struct solin_spawn_options options = {-1, 1, 2, 0, 0};
+    return process_spawn(path, 3, args, &options);
+}
+
+static bool new_files_window(struct desktop *d, unsigned id)
+{
+    const struct window *from = lookup(d, id);
+    if (!from || strcmp(from->title, apps[EDITOR].title))
+        return true;
+    unsigned used = 1, opening = 0;
+    for (unsigned i = 0; i < d->count; ++i)
+        if (d->windows[i].session_launch.app == SESSION_EDITOR)
+            used |= 1u << d->windows[i].session_launch.fingerprint;
+    for (unsigned i = 0; i < SOLIN_WINDOW_MAX; ++i) {
+        const struct window_launch *pending = &d->pending[i];
+        if (pending->pid > 0) {
+            ++opening;
+            if (pending->app.app == SESSION_EDITOR)
+                used |= 1u << pending->app.fingerprint;
+        }
+    }
+    unsigned slot = 1;
+    while (slot <= SOLIN_WINDOW_MAX && (used & (1u << slot)))
+        ++slot;
+    if (d->count + opening < SOLIN_WINDOW_MAX && slot <= SOLIN_WINDOW_MAX) {
+        struct window_launch started = {
+            .pid = spawn_files_window(slot, false),
+            .app = {.app = SESSION_EDITOR, .fingerprint = slot},
+        };
+        if (started.pid > 0) {
+            remember_launch(d, &started);
+            return true;
+        }
+    }
+    send(id, (solin_gui_event_t){.type = SOLIN_WINDOW_FILES_NEW_FAILED});
+    return true;
 }
 
 static bool launch(struct desktop *d, enum application app)
@@ -1264,6 +1319,20 @@ static bool pointer_button(struct desktop *d, solin_gui_event_t event)
         if (primary)
             d->dragged = 0;
         if (d->capture_buttons & bit) {
+            if (primary && !d->fullscreen) {
+                unsigned target = hit(d, event.x, event.y);
+                const struct window *w = lookup(d, target);
+                const struct window *source = lookup(d, d->capture);
+                if (w && source && target != d->capture &&
+                    !strcmp(w->title, apps[EDITOR].title) && !strcmp(source->title, apps[EDITOR].title)) {
+                    struct rect area = content(w);
+                    struct rect files = {area.x + DESKTOP_FILES_PANEL_X, area.y,
+                        DESKTOP_FILES_PANEL_RIGHT - DESKTOP_FILES_PANEL_X, area.h - DESKTOP_FILES_PANEL_BOTTOM};
+                    if (contains(files, event.x, event.y))
+                        send(d->capture, (solin_gui_event_t){.type = SOLIN_WINDOW_FILES_DRAG_END,
+                             .x = event.x - area.x, .y = event.y - area.y, .key = target});
+                }
+            }
             send_pointer(d, d->capture, event);
             d->capture_buttons &= ~bit;
             if (!d->capture_buttons)
@@ -1305,7 +1374,8 @@ static bool pointer_button(struct desktop *d, solin_gui_event_t event)
         for (unsigned i = 0; i < d->count; ++i) {
             struct window *w = &d->windows[i];
             if (contains(task_button(d, w), event.x, event.y))
-                return w->id == d->focused ? minimize_window(d, w) : focus(d, w->id);
+                return w->id == d->focused && w == front_window(d) ?
+                       minimize_window(d, w) : focus(d, w->id);
         }
     unsigned id = hit(d, event.x, event.y);
     if (!id && primary) {
@@ -1313,7 +1383,20 @@ static bool pointer_button(struct desktop *d, solin_gui_event_t event)
             if ((i != XEYES || d->xeyes_available) && contains(apps[i].button, event.x, event.y))
                 return launch(d, i);
     }
-    if (!focus(d, id))
+    const struct window *front = front_window(d);
+    const struct window *clicked = lookup(d, id);
+    bool keep_stack = false;
+    if (primary && front && clicked && !strcmp(front->title, apps[EDITOR].title) &&
+        !strcmp(clicked->title, apps[EDITOR].title)) {
+        /* Starting a file drag should leave its visible destination in place. */
+        struct rect area = content(clicked);
+        int rows = min(DESKTOP_FILES_LIST_ROWS,
+            (area.h - DESKTOP_FILES_LIST_Y - DESKTOP_FILES_LIST_BOTTOM) / DESKTOP_FILES_LIST_STEP);
+        struct rect list = {area.x + DESKTOP_FILES_LIST_X, area.y + DESKTOP_FILES_LIST_Y,
+                            DESKTOP_FILES_LIST_WIDTH, rows * DESKTOP_FILES_LIST_STEP};
+        keep_stack = contains(list, event.x, event.y);
+    }
+    if (!activate_window(d, id, !keep_stack))
         return false;
     struct window *w = lookup(d, id);
     if (!w)
@@ -1490,6 +1573,8 @@ static bool dispatch(struct desktop *d, const struct solin_window_manager_event 
         return repaint(d, (struct rect){0, 0, d->width, d->height});
     case SOLIN_WINDOW_FULLSCREEN_REQUEST:
         return fullscreen_request(d, event->id, event->input.value != 0);
+    case SOLIN_WINDOW_FILES_NEW_REQUEST: return new_files_window(d, event->id);
+    case SOLIN_WINDOW_FILES_DROP_NOTIFY: return focus(d, event->id);
     }
     return true;
 }
@@ -1517,6 +1602,10 @@ static void start_saved_app(struct desktop *d, const struct desktop_session_laun
             const struct solin_spawn_options options = {-1, 1, 2, 0, 0};
             d->restoring.pid = process_spawn(args[0], film ? 3 : 2, args, &options);
         }
+        return;
+    }
+    if (saved->app == SESSION_EDITOR && saved->fingerprint) {
+        d->restoring.pid = spawn_files_window(saved->fingerprint, true);
         return;
     }
     bool xeyes = saved->app == SESSION_XEYES;
@@ -1552,7 +1641,7 @@ static bool restore_session(struct desktop *d)
         if (d->session.focus == i + 1)
             focused = d->restored_id;
     }
-    if ((focused || !d->session.focus) && !focus(d, focused))
+    if ((focused || !d->session.focus) && !activate_window(d, focused, false))
         return false;
     return d->count || !d->session.count || launch(d, EDITOR);
 }
@@ -1602,6 +1691,7 @@ int main(void)
         if (running && d->session_supported && !d->dragged &&
             (event.type == SOLIN_WINDOW_ADDED || event.type == SOLIN_WINDOW_REMOVED ||
              event.type == SOLIN_WINDOW_FULLSCREEN_REQUEST ||
+             event.type == SOLIN_WINDOW_FILES_DROP_NOTIFY ||
              (event.type == SOLIN_WINDOW_HARDWARE && (event.input.type == SOLIN_GUI_BUTTON ||
               (event.input.type == SOLIN_GUI_KEY && event.input.key == '\t')))))
             save_session(d);

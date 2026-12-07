@@ -36,6 +36,10 @@ struct surface {
     unsigned head, event_count, close_after;
     unsigned clipboard_wait[SOLIN_CLIPBOARD_COUNT];
     solin_gui_event_t events[EVENT_CAPACITY];
+    bool files, files_new, files_changed, files_drop_notify;
+    solin_gui_event_t drag_end, drop_event;
+    unsigned drop_after;
+    struct solin_file_transfer drop;
 };
 
 struct clipboard {
@@ -49,6 +53,7 @@ static unsigned manager_gpu;
 static uint64_t clipboard_bridge;
 static unsigned clipboard_serial;
 static struct clipboard clipboards[SOLIN_CLIPBOARD_COUNT];
+static struct solin_file_transfer file_clipboard;
 static struct window_arena backing, staging;
 static struct solin_display_size screen;
 static unsigned next_id;
@@ -169,6 +174,7 @@ void window_process_exit(uint64_t pid)
         manager_gpu = 0;
         clipboard_bridge = 0;
         memset(clipboards, 0, sizeof(clipboards));
+        memset(&file_clipboard, 0, sizeof(file_clipboard));
         memset(surfaces, 0, sizeof(surfaces));
         backing = staging = (struct window_arena){0};
         pointer_buttons = 0;
@@ -428,15 +434,8 @@ static long transfer_pixels(struct surface *surface, uintptr_t address, unsigned
     return opaque_only ? 1 : 0;
 }
 
-static long send_event(struct surface *surface, uintptr_t address)
+static long queue_event(struct surface *surface, solin_gui_event_t event)
 {
-    solin_gui_event_t event;
-    if (!user_range(address, sizeof(event), false))
-        return SOLIN_DISPLAY_INVALID;
-    memcpy(&event, (const void *)address, sizeof(event));
-    if (event.type == SOLIN_WINDOW_RESIZE || event.type == SOLIN_WINDOW_CLIPBOARD ||
-        event.type == SOLIN_WINDOW_GPU_LOST)
-        return SOLIN_DISPLAY_INVALID;
     if (event.type == SOLIN_WINDOW_CLOSE) {
         if (!surface->closing) {
             surface->closing = true;
@@ -458,11 +457,33 @@ static long send_event(struct surface *surface, uintptr_t address)
         --surface->event_count;
         if (surface->close_after)
             --surface->close_after;
+        if (surface->drop_after)
+            --surface->drop_after;
     }
     unsigned tail = (surface->head + surface->event_count) % EVENT_CAPACITY;
     surface->events[tail] = event;
     ++surface->event_count;
     return 0;
+}
+
+static long send_event(struct surface *surface, uintptr_t address)
+{
+    solin_gui_event_t event;
+    if (!user_range(address, sizeof(event), false))
+        return SOLIN_DISPLAY_INVALID;
+    memcpy(&event, (const void *)address, sizeof(event));
+    if (event.type == SOLIN_WINDOW_RESIZE || event.type == SOLIN_WINDOW_CLIPBOARD ||
+        event.type == SOLIN_WINDOW_GPU_LOST || event.type == SOLIN_WINDOW_FILES_DROP ||
+        event.type == SOLIN_WINDOW_FILES_CHANGED)
+        return SOLIN_DISPLAY_INVALID;
+    if (event.type == SOLIN_WINDOW_FILES_DRAG_END) {
+        struct surface *target = find(event.key, false);
+        if (!surface->files || !target || !target->files || target == surface)
+            return SOLIN_DISPLAY_INVALID;
+        event.value = clipboard_token();
+        surface->drag_end = event;
+    }
+    return queue_event(surface, event);
 }
 
 static bool clipboard_ready(const struct surface *surface, unsigned selection)
@@ -489,12 +510,20 @@ static long read_event(struct surface *surface, uintptr_t address, bool wait)
         surface->closing = false;
         event.type = SOLIN_WINDOW_CLOSE;
         event.value = SOLIN_GUI_PRESS;
+    } else if (surface->drop_event.type && !surface->drop_after) {
+        event = surface->drop_event;
+        surface->drop_event.type = 0;
     } else if (surface->event_count) {
         event = surface->events[surface->head];
         surface->head = (surface->head + 1) % EVENT_CAPACITY;
         --surface->event_count;
         if (surface->close_after)
             --surface->close_after;
+        if (surface->drop_after)
+            --surface->drop_after;
+    } else if (surface->files_changed) {
+        surface->files_changed = false;
+        event.type = SOLIN_WINDOW_FILES_CHANGED;
     } else {
         for (unsigned i = 0; i < SOLIN_CLIPBOARD_COUNT; ++i) {
             if (!clipboard_ready(surface, i))
@@ -515,7 +544,8 @@ static long read_event(struct surface *surface, uintptr_t address, bool wait)
 static bool surface_pending(const struct surface *surface)
 {
     return surface->id && (!surface->added || surface->removed ||
-                           surface->fullscreen_request || surface->damage.width);
+                           surface->fullscreen_request || surface->files_new ||
+                           surface->files_drop_notify || surface->damage.width);
 }
 
 bool window_ready(uint64_t pid, unsigned long op, unsigned long id)
@@ -524,6 +554,7 @@ bool window_ready(uint64_t pid, unsigned long op, unsigned long id)
         struct surface *surface = find(id, false);
         return !surface || surface->owner != pid || surface->resized ||
                surface->gpu_lost || surface->closing || surface->event_count ||
+               surface->files_changed || surface->drop_event.type ||
                clipboard_ready(surface, SOLIN_CLIPBOARD_PRIMARY) ||
                clipboard_ready(surface, SOLIN_CLIPBOARD_TEXT);
     }
@@ -598,6 +629,12 @@ static long manage_event(uintptr_t address, bool poll)
             surface->fullscreen_request = false;
             event.type = SOLIN_WINDOW_FULLSCREEN_REQUEST;
             event.input.value = surface->wants_fullscreen;
+        } else if (surface->files_new) {
+            surface->files_new = false;
+            event.type = SOLIN_WINDOW_FILES_NEW_REQUEST;
+        } else if (surface->files_drop_notify) {
+            surface->files_drop_notify = false;
+            event.type = SOLIN_WINDOW_FILES_DROP_NOTIFY;
         } else {
             event.type = SOLIN_WINDOW_DAMAGE;
             event.damage = surface->damage;
@@ -659,6 +696,67 @@ static long clipboard_text(unsigned long op, struct surface *surface, uintptr_t 
     if (clipboard->length)
         memcpy(text.bytes, clipboard->bytes, clipboard->length);
     return clipboard->length;
+}
+
+static long files_call(struct surface *surface, uintptr_t operation, uintptr_t value)
+{
+    if (operation == SOLIN_FILES_REGISTER) {
+        surface->files = true;
+        return 0;
+    }
+    if (!surface->files)
+        return SOLIN_DISPLAY_INVALID;
+    if (operation == SOLIN_FILES_NEW) {
+        surface->files_new = true;
+        return 0;
+    }
+    if (operation == SOLIN_FILES_CLEAR) {
+        if (file_clipboard.token == value)
+            file_clipboard = (struct solin_file_transfer){0};
+        return 0;
+    }
+    if (operation == SOLIN_FILES_CHANGED) {
+        for (unsigned i = 0; i < SOLIN_WINDOW_MAX; ++i)
+            if (surfaces[i].files && &surfaces[i] != surface && !surfaces[i].removed)
+                surfaces[i].files_changed = true;
+        return 0;
+    }
+    bool read = operation == SOLIN_FILES_PASTE || operation == SOLIN_FILES_READ_DROP;
+    if (!user_range(value, sizeof(file_clipboard), read))
+        return SOLIN_DISPLAY_INVALID;
+    if (read) {
+        struct solin_file_transfer *transfer = operation == SOLIN_FILES_PASTE ? &file_clipboard : &surface->drop;
+        if (!transfer->path[0])
+            return 0;
+        memcpy((void *)value, transfer, sizeof(*transfer));
+        if (operation == SOLIN_FILES_READ_DROP)
+            *transfer = (struct solin_file_transfer){0};
+        return 1;
+    }
+    struct solin_file_transfer transfer;
+    memcpy(&transfer, (const void *)value, sizeof(transfer));
+    if (transfer.path[0] != '/' || transfer.path[sizeof(transfer.path) - 1] || transfer.move > 1)
+        return SOLIN_DISPLAY_INVALID;
+    if (operation == SOLIN_FILES_COPY) {
+        transfer.token = clipboard_token();
+        file_clipboard = transfer;
+        return 0;
+    }
+    if (operation != SOLIN_FILES_SEND_DROP || !transfer.token || transfer.token != surface->drag_end.value)
+        return SOLIN_DISPLAY_INVALID;
+    solin_gui_event_t event = surface->drag_end;
+    surface->drag_end = (solin_gui_event_t){0};
+    struct surface *target = find(event.key, false);
+    if (!target || target->drop.path[0])
+        return SOLIN_DISPLAY_UNAVAILABLE;
+    transfer.token = 0;
+    target->drop = transfer;
+    event.type = SOLIN_WINDOW_FILES_DROP;
+    event.key = event.value = 0;
+    target->drop_event = event;
+    target->drop_after = target->event_count;
+    target->files_drop_notify = true;
+    return 0;
 }
 
 long window_syscall(unsigned long op, unsigned long id, unsigned long a0, unsigned long a1)
@@ -798,6 +896,8 @@ long window_syscall(unsigned long op, unsigned long id, unsigned long a0, unsign
     if (surface->owner != pid)
         return SOLIN_DISPLAY_INVALID;
     switch (op) {
+    case SOLIN_WINDOW_FILES:
+        return files_call(surface, a0, a1);
     case SOLIN_WINDOW_GPU_AVAILABLE:
         return !surface->fullscreen && gpu_stream_alive(manager_gpu) ? 1 : 0;
     case SOLIN_WINDOW_GPU_PUBLISH:

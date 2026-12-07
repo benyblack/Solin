@@ -190,8 +190,6 @@ def exercise_movies(disk, output, label):
         return focused_title(v, "Movie Player") and text_at(v, "Playing", 397, 450, 1)
 
     def open_movie(v, shell, path):
-        select_entry(v, shell, "/", "movies")
-        v.key(0xff0d)
         select_entry(v, shell, "/movies", Path(path).name)
         v.click(63, 410)
         v.pointer(10, 25)
@@ -199,6 +197,8 @@ def exercise_movies(disk, output, label):
                    f"playing {path} opened in Files")
 
     with gui(disk, resolution=COMPACT, power_cut=True) as (v, sh):
+        select_entry(v, sh, "/", "movies")
+        v.key(0xff0d)
         open_movie(v, sh, mpeg)
     assert mpeg.encode() + b"\0" in extract(disk, "/etc/solin/desktop-session")
 
@@ -206,6 +206,7 @@ def exercise_movies(disk, output, label):
         wait_frame(v, lambda: playing(v), evidence("mpg-restored"), "selected MPEG playing after cold boot")
         v.key(0xff1b)
         wait_frame(v, lambda: focused_title(v, "Movie Player") is None, None, "closed restored MPEG")
+        # Files restores its own directory as well as reopening the selected movie.
         open_movie(v, sh, mp4)
     assert mp4.encode() + b"\0" in extract(disk, "/etc/solin/desktop-session")
 

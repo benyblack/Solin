@@ -9,10 +9,11 @@ enum {
     WIDTH = SOLIN_DISPLAY_WIDTH, TOP = 90, HEIGHT = SOLIN_DISPLAY_HEIGHT - TOP,
     MIN_WIDTH = 570, MIN_HEIGHT = 316,
     BAND = 128, EVENT_BATCH = 16, TEXT_LIMIT = 48 * 1024,
-    LIST_Y = 180, LIST_ROWS = 8, LIST_STEP = 26,
+    LIST_Y = TOP + DESKTOP_FILES_LIST_Y, LIST_ROWS = DESKTOP_FILES_LIST_ROWS,
+    LIST_STEP = DESKTOP_FILES_LIST_STEP,
     TEXT_X = 250, TEXT_Y = 183, TEXT_STEP = 20,
     SCALE = 2, CELL = (GLYPH_WIDTH + 1) * SCALE,
-    NAME_COLUMNS = 30,
+    NAME_COLUMNS = 30, TRASH_ID_SIZE = 17, KEY_F2 = 60,
 };
 
 enum color {
@@ -23,25 +24,43 @@ enum color {
 };
 
 enum focus {
-    FILES, OPEN, OPEN_WITH, UP, PREVIOUS, NEXT, NEW, EDITOR, SAVE, REVERT, MAIN_FOCUS_COUNT,
-    NAME = MAIN_FOCUS_COUNT, CREATE, CANCEL, CHOOSE_EDITOR, CHOOSE_XEDIT, CHOOSE_CANCEL, FOCUS_COUNT,
+    FILES, OPEN, OPEN_WITH, UP, PREVIOUS, NEXT, NEW, EDITOR, SAVE, REVERT, FILE_ACTIONS,
+    MAIN_FOCUS_COUNT, NAME = MAIN_FOCUS_COUNT, CREATE, CANCEL,
+    CHOOSE_EDITOR, CHOOSE_XEDIT, CHOOSE_CANCEL,
+    ACTION_RENAME, ACTION_FOLDER, ACTION_COPY, ACTION_CUT, ACTION_PASTE, ACTION_NEW_WINDOW,
+    ACTION_MOVE_TO_TRASH, ACTION_TRASH, TRASH_CANCEL, TRASH_CONFIRM, FOCUS_COUNT,
 };
+
+enum name_operation { NAME_NONE, NAME_FILE, NAME_FOLDER, NAME_RENAME };
 
 struct rect {
     int x, y, w, h;
 };
 
 static const struct rect controls[FOCUS_COUNT] = {
-    [FILES] = {23, LIST_Y, 190, LIST_ROWS * LIST_STEP},
+    [FILES] = {DESKTOP_FILES_LIST_X, LIST_Y, DESKTOP_FILES_LIST_WIDTH, LIST_ROWS * LIST_STEP},
     [OPEN] = {24, 396, 80, 28}, [UP] = {162, 102, 48, 28},
     [OPEN_WITH] = {92, 102, 65, 28},
     [PREVIOUS] = {135, 396, 34, 28}, [NEXT] = {176, 396, 34, 28},
+    [FILE_ACTIONS] = {107, 396, 25, 28},
     [NEW] = {487, 102, 52, 28}, [SAVE] = {550, 102, 58, 28},
     [EDITOR] = {243, 173, 370, 249}, [REVERT] = {393, 102, 83, 28},
     [NAME] = {126, 223, 388, 36}, [CREATE] = {417, 280, 97, 30},
     [CANCEL] = {312, 280, 94, 30},
     [CHOOSE_EDITOR] = {126, 234, 117, 30}, [CHOOSE_XEDIT] = {255, 234, 117, 30},
     [CHOOSE_CANCEL] = {397, 234, 117, 30},
+    [TRASH_CANCEL] = {126, 234, 92, 30}, [TRASH_CONFIRM] = {358, 234, 156, 30},
+};
+
+static const char *const action_labels[] = {
+    [ACTION_RENAME - ACTION_RENAME] = "Rename",
+    [ACTION_FOLDER - ACTION_RENAME] = "New Folder",
+    [ACTION_COPY - ACTION_RENAME] = "Copy",
+    [ACTION_CUT - ACTION_RENAME] = "Cut",
+    [ACTION_PASTE - ACTION_RENAME] = "Paste",
+    [ACTION_NEW_WINDOW - ACTION_RENAME] = "New Window",
+    [ACTION_MOVE_TO_TRASH - ACTION_RENAME] = "Move to Trash",
+    [ACTION_TRASH - ACTION_RENAME] = "Trash",
 };
 
 struct editor {
@@ -52,6 +71,9 @@ struct editor {
     struct solin_file_info_long rows[LIST_ROWS];
     unsigned first_entry, row_count, selected;
     bool more;
+    bool trash_view, trash_pending;
+    char trash_ids[LIST_ROWS][TRASH_ID_SIZE];
+    char trash_origins[LIST_ROWS][SOLIN_PATH_MAX];
 
     char document[SOLIN_PATH_MAX];
     char *text, *saved, *scratch;
@@ -62,19 +84,27 @@ struct editor {
     bool paste_pending;
 
     enum focus focus;
-    bool naming;
+    enum focus name_return_focus;
+    enum name_operation naming;
+    bool name_selected;
     bool xedit_available;
     char name[SOLIN_COMPONENT_MAX];
+    char name_parent[SOLIN_PATH_MAX];
+    char rename_source[SOLIN_PATH_MAX];
     unsigned name_size;
     const char *status;
     bool error;
     unsigned window;
+    unsigned files_slot;
+    struct solin_file_transfer transfer_drag, transfer_conflict;
+    char transfer_destination[SOLIN_PATH_MAX];
+    bool transfer_keep_both;
 };
 
 static struct editor editor = {
     .width = WIDTH, .height = HEIGHT,
     .directory = "/", .focus = FILES, .line_count = 1,
-    .status = "Enter to open   Tab to move focus",
+    .status = "Enter to open   F2 Rename   Tab Move Focus",
 };
 
 static int min(int a, int b) { return a < b ? a : b; }
@@ -82,8 +112,7 @@ static int max(int a, int b) { return a > b ? a : b; }
 
 static unsigned list_rows(const struct editor *d)
 {
-    int actions_y = controls[OPEN].y + d->height - HEIGHT;
-    return min(LIST_ROWS, (actions_y - LIST_Y - 8) / LIST_STEP);
+    return min(LIST_ROWS, (d->height - DESKTOP_FILES_LIST_Y - DESKTOP_FILES_LIST_BOTTOM) / LIST_STEP);
 }
 
 static unsigned text_rows(const struct editor *d)
@@ -102,15 +131,28 @@ static unsigned text_columns(const struct editor *d)
 
 static struct rect control_rect(const struct editor *d, enum focus control)
 {
-    struct rect r = controls[control];
     int dx = d->width - WIDTH, dy = d->height - HEIGHT;
+    if (control >= ACTION_RENAME && control <= ACTION_TRASH)
+        return (struct rect){24, 202 + (control - ACTION_RENAME) * 24 + dy, 188, 24};
+    struct rect r = controls[control];
     switch (control) {
     case FILES: r.h = list_rows(d) * LIST_STEP; break;
-    case OPEN: case PREVIOUS: case NEXT: r.y += dy; break;
+    case OPEN:
+        if (d->trash_view)
+            r.w = 88;
+        r.y += dy; break;
+    case OPEN_WITH:
+        if (d->trash_view) {
+            r.x = 86;
+            r.w = 71;
+        }
+        break;
+    case PREVIOUS: case NEXT: case FILE_ACTIONS: r.y += dy; break;
     case NEW: case SAVE: case REVERT: r.x += dx; break;
     case EDITOR: r.w += dx; r.h += dy; break;
     case NAME: case CREATE: case CANCEL:
     case CHOOSE_EDITOR: case CHOOSE_XEDIT: case CHOOSE_CANCEL:
+    case TRASH_CANCEL: case TRASH_CONFIRM:
         r.x += dx / 2; r.y += dy / 2; break;
     default: break;
     }
@@ -191,15 +233,25 @@ static void file_error(struct editor *d, long error)
     say(d, file_error_text(error), true);
 }
 
+static bool transfer_selected(const struct editor *d);
+
 static bool enabled(const struct editor *d, enum focus control)
 {
     switch (control) {
     case FILES:
-    case OPEN: return d->row_count != 0;
+    case OPEN:
+    case ACTION_RENAME:
+    case ACTION_MOVE_TO_TRASH: return d->row_count != 0;
     case OPEN_WITH:
+        if (d->trash_view)
+            return d->trash_pending;
         return d->selected < d->row_count && d->rows[d->selected].kind == SOLIN_FILE_DATA;
+    case ACTION_COPY:
+    case ACTION_CUT: return transfer_selected(d);
     case CHOOSE_XEDIT: return d->xedit_available;
-    case UP: return d->directory[1] != 0;
+    case UP: return d->trash_view || d->directory[1] != 0;
+    case NEW:
+    case FILE_ACTIONS: return !d->trash_view;
     case PREVIOUS: return d->first_entry != 0;
     case NEXT: return d->more;
     case EDITOR:
@@ -218,10 +270,10 @@ static void button(struct editor *d, enum focus control, const char *title, bool
     border(d, r, focus ? 2 : 1, focus || (primary && active) ? ACCENT : EDGE);
     if (focus && primary && active)
         border(d, (struct rect){r.x + 3, r.y + 3, r.w - 6, r.h - 6}, 1, PAPER);
-    int scale = control == OPEN_WITH ? 1 : SCALE;
+    int scale = control == OPEN_WITH || control == FILE_ACTIONS ? 1 : SCALE;
     int text_width = (int)length(title) * (GLYPH_WIDTH + 1) * scale;
     label(d, r.x + (r.w - text_width) / 2 + 1, r.y + (r.h - GLYPH_HEIGHT * scale) / 2,
-          title, scale, active && primary ? PAPER : active ? INK : MUTED, 10);
+          title, scale, active && primary ? PAPER : active ? INK : MUTED, r.w / (6 * scale));
 }
 
 static void folder_icon(struct editor *d, int x, int y)
@@ -244,14 +296,15 @@ static void file_icon(struct editor *d, int x, int y, unsigned kind)
 
 static void draw_files(struct editor *d)
 {
-    struct rect panel = {16, TOP, 204, d->height - 47};
+    const struct rect panel = {DESKTOP_FILES_PANEL_X, TOP,
+        DESKTOP_FILES_PANEL_RIGHT - DESKTOP_FILES_PANEL_X, d->height - DESKTOP_FILES_PANEL_BOTTOM};
     fill(d, panel, PAPER);
     border(d, panel, 1, EDGE);
     label(d, 27, 109, "Files", SCALE, INK, 5);
-    button(d, OPEN_WITH, "Open With", false);
-    button(d, UP, "Up", false);
+    button(d, OPEN_WITH, d->trash_view ? "Empty Trash" : "Open With", false);
+    button(d, UP, d->trash_view ? "Back" : "Up", false);
     fill(d, (struct rect){24, 138, 188, 31}, FIELD);
-    label(d, 30, 147, d->directory, SCALE, MUTED, 14);
+    label(d, 30, 147, d->trash_view ? "Trash" : d->directory, SCALE, MUTED, 14);
     for (unsigned i = 0; i < d->row_count; ++i) {
         int y = LIST_Y + (int)i * LIST_STEP;
         if (i == d->selected) {
@@ -265,7 +318,9 @@ static void draw_files(struct editor *d)
     }
     if (!d->row_count)
         label(d, 30, 187, "No entries", SCALE, MUTED, 12);
-    button(d, OPEN, "Open", false);
+    button(d, OPEN, d->trash_view ? "Restore" : "Open", false);
+    if (!d->trash_view)
+        button(d, FILE_ACTIONS, "...", false);
     button(d, PREVIOUS, "<", false);
     button(d, NEXT, ">", false);
 }
@@ -439,22 +494,51 @@ static void draw_dialog(struct editor *d)
     fill(d, (struct rect){dialog.x + 6, dialog.y + 7, dialog.w, dialog.h}, EDGE);
     fill(d, dialog, PAPER);
     border(d, dialog, 2, ACCENT);
-    label(d, field.x, dialog.y + 17, "New text file", SCALE, INK, 25);
-    label(d, field.x, dialog.y + 40, d->directory, SCALE, MUTED, 32);
+    const char *title = d->naming == NAME_RENAME ? "Rename" :
+                        d->naming == NAME_FOLDER ? "New Folder" : "New text file";
+    label(d, field.x, dialog.y + 17, title, SCALE, INK, 25);
+    label(d, field.x, dialog.y + 40, d->name_parent, SCALE, MUTED, 32);
     fill(d, field, FIELD);
     border(d, field, d->focus == NAME ? 2 : 1, d->focus == NAME ? ACCENT : EDGE);
     unsigned first = d->name_size > NAME_COLUMNS ? d->name_size - NAME_COLUMNS : 0;
+    if (d->name_selected)
+        fill(d, (struct rect){field.x + 10, field.y + 9,
+                             (int)(d->name_size - first) * CELL, 18}, TINT);
     label(d, field.x + 10, field.y + 11, d->name + first, SCALE, INK, NAME_COLUMNS);
-    if (d->focus == NAME)
+    if (d->focus == NAME && !d->name_selected)
         fill(d, (struct rect){field.x + 8 + (int)(d->name_size - first) * CELL,
                              field.y + 10, 2, 16}, ACCENT);
     button(d, CANCEL, "Cancel", false);
-    button(d, CREATE, "Create", true);
+    button(d, CREATE, d->naming == NAME_RENAME ? "Rename" : "Create", true);
 }
 
 static bool choosing_app(const struct editor *d)
 {
-    return d->focus >= CHOOSE_EDITOR;
+    return d->focus >= CHOOSE_EDITOR && d->focus <= CHOOSE_CANCEL;
+}
+
+static bool actions_menu(const struct editor *d)
+{
+    return d->focus >= ACTION_RENAME && d->focus <= ACTION_TRASH;
+}
+
+static bool trash_confirming(const struct editor *d)
+{
+    return d->focus == TRASH_CANCEL || d->focus == TRASH_CONFIRM;
+}
+
+static void draw_trash_confirmation(struct editor *d);
+
+static void draw_actions(struct editor *d)
+{
+    struct rect first = control_rect(d, ACTION_RENAME);
+    struct rect menu = {first.x - 3, first.y - 3, first.w + 6,
+                        (ACTION_TRASH - ACTION_RENAME + 1) * first.h + 6};
+    fill(d, (struct rect){menu.x + 4, menu.y + 4, menu.w, menu.h}, EDGE);
+    fill(d, menu, PAPER);
+    border(d, menu, 2, ACCENT);
+    for (enum focus i = ACTION_RENAME; i <= ACTION_TRASH; ++i)
+        button(d, i, action_labels[i - ACTION_RENAME], d->focus == i);
 }
 
 static void draw_open_with(struct editor *d)
@@ -471,6 +555,8 @@ static void draw_open_with(struct editor *d)
     button(d, CHOOSE_CANCEL, "Cancel", false);
 }
 
+static void draw_transfer_conflict(struct editor *d);
+
 static void draw(struct editor *d)
 {
     fill(d, (struct rect){0, TOP, d->width, d->height}, BACKGROUND);
@@ -479,10 +565,16 @@ static void draw(struct editor *d)
     fill(d, (struct rect){0, TOP + d->height - 35, d->width, 1}, EDGE);
     label(d, 17, TOP + d->height - 23, d->status, SCALE, d->error ? ERROR : MUTED,
           (d->width - 34) / CELL);
-    if (d->naming)
+    if (d->transfer_conflict.path[0])
+        draw_transfer_conflict(d);
+    else if (d->naming)
         draw_dialog(d);
     else if (choosing_app(d) && enabled(d, OPEN_WITH))
         draw_open_with(d);
+    else if (actions_menu(d))
+        draw_actions(d);
+    else if (trash_confirming(d))
+        draw_trash_confirmation(d);
 }
 
 static bool repaint(struct editor *d)
@@ -512,13 +604,33 @@ static bool join_path(const char *directory, const char *name, char path[SOLIN_P
     return true;
 }
 
+static bool trash_internal(const char *directory, const char *entry);
+static void trash_refresh(struct editor *d);
+
+static void parent_path(const char *path, char parent[SOLIN_PATH_MAX])
+{
+    unsigned prefix = base_name(path) - path;
+    unsigned keep = prefix > 1 ? prefix - 1 : 1;
+    copy(parent, path, keep);
+    parent[keep] = 0;
+}
+
 static void refresh(struct editor *d)
 {
+    if (d->trash_view) {
+        trash_refresh(d);
+        return;
+    }
     struct solin_file_info_long info;
     d->row_count = 0;
     d->more = false;
+    /* Only the root listing filters an internal entry. */
+    unsigned first = strcmp(d->directory, "/") ? d->first_entry : 0;
+    unsigned seen = first;
     long result;
-    while ((result = file_stat_long(d->directory, &info, d->first_entry + d->row_count)) > 0) {
+    for (unsigned index = first; (result = file_stat_long(d->directory, &info, index)) > 0; ++index) {
+        if (trash_internal(d->directory, info.name) || seen++ < d->first_entry)
+            continue;
         if (d->row_count == list_rows(d)) {
             d->more = true;
             break;
@@ -533,22 +645,59 @@ static void refresh(struct editor *d)
         file_error(d, result);
 }
 
+static void reveal_entry(struct editor *d, const char *name)
+{
+    struct solin_file_info_long info;
+    unsigned seen = 0;
+    for (unsigned index = 0; file_stat_long(d->directory, &info, index) > 0; ++index) {
+        if (trash_internal(d->directory, info.name))
+            continue;
+        if (!strcmp(info.name, name)) {
+            unsigned rows = list_rows(d);
+            d->selected = seen % rows;
+            d->first_entry = seen - d->selected;
+            break;
+        }
+        ++seen;
+    }
+    refresh(d);
+}
+
+struct files_window_state {
+    char directory[SOLIN_PATH_MAX], document[SOLIN_PATH_MAX];
+};
+
+static void files_state_path(const struct editor *d, char path[sizeof(DESKTOP_FILES_STATE_PATH)])
+{
+    copy(path, DESKTOP_FILES_STATE_PATH, sizeof(DESKTOP_FILES_STATE_PATH));
+    path[sizeof(DESKTOP_FILES_STATE_PATH) - 2] += d->files_slot;
+}
+
+static void remember_location(const struct editor *d)
+{
+    char path[sizeof(DESKTOP_FILES_STATE_PATH)];
+    struct files_window_state state = {0};
+    files_state_path(d, path);
+    copy(state.directory, d->directory, length(d->directory) + 1);
+    if (d->files_slot)
+        copy(state.document, d->document, length(d->document) + 1);
+    file_write(path, &state, sizeof(state), 0);
+}
+
 static void navigate(struct editor *d, const char *directory)
 {
     copy(d->directory, directory, length(directory) + 1);
     d->first_entry = d->selected = 0;
     d->focus = FILES;
-    say(d, "Enter to open   Tab to move focus", false);
+    say(d, "Enter to open   F2 Rename   Tab Move Focus", false);
     refresh(d);
+    remember_location(d);
 }
 
 static void go_up(struct editor *d)
 {
     char parent[SOLIN_PATH_MAX];
-    unsigned keep = base_name(d->directory) - d->directory;
-    keep = keep > 1 ? keep - 1 : 1;
-    copy(parent, d->directory, keep);
-    parent[keep] = 0;
+    parent_path(d->directory, parent);
     navigate(d, parent);
 }
 
@@ -626,10 +775,19 @@ static bool load_document(struct editor *d, const char *path)
 
 static void remember_document(const struct editor *d)
 {
-    file_write(DESKTOP_DOCUMENT_PATH, d->document, length(d->document), 0);
+    if (!d->files_slot)
+        file_write(DESKTOP_DOCUMENT_PATH, d->document, length(d->document), 0);
+    remember_location(d);
 }
 
-static void restore_document(struct editor *d)
+static bool restore_document(struct editor *d, const char *path)
+{
+    struct solin_file_info_long info;
+    return file_stat_long(path, &info, SOLIN_FILE_SELF) == 1 && info.kind == SOLIN_FILE_DATA &&
+           load_document(d, path);
+}
+
+static void restore_legacy_document(struct editor *d)
 {
     char path[SOLIN_PATH_MAX];
     long size = file_read(DESKTOP_DOCUMENT_PATH, path, sizeof(path) - 1);
@@ -639,15 +797,29 @@ static void restore_document(struct editor *d)
         if (!path[i])
             return;
     path[size] = 0;
-    struct solin_file_info_long info;
-    if (file_stat_long(path, &info, SOLIN_FILE_SELF) != 1 || info.kind != SOLIN_FILE_DATA)
-        return;
-    if (load_document(d, path)) {
+    if (restore_document(d, path)) {
         unsigned prefix = base_name(path) - path;
         unsigned parent = prefix > 1 ? prefix - 1 : 1;
         copy(d->directory, path, parent);
         d->directory[parent] = 0;
     }
+}
+
+static void restore_location(struct editor *d)
+{
+    char path[sizeof(DESKTOP_FILES_STATE_PATH)];
+    struct files_window_state state;
+    files_state_path(d, path);
+    if (!d->files_slot)
+        restore_legacy_document(d);
+    if (file_read(path, &state, sizeof(state)) != sizeof(state))
+        return;
+    if (d->files_slot && state.document[0] == '/' && !state.document[sizeof(state.document) - 1])
+        restore_document(d, state.document);
+    struct solin_file_info_long info;
+    if (state.directory[0] == '/' && !state.directory[sizeof(state.directory) - 1] &&
+        file_stat_long(state.directory, &info, SOLIN_FILE_SELF) == 1 && info.kind == SOLIN_FILE_DIRECTORY)
+        copy(d->directory, state.directory, length(state.directory) + 1);
 }
 
 static bool extension_is(const char *path, const char *extension)
@@ -794,72 +966,205 @@ static void revert(struct editor *d)
     say(d, "Restored saved text.", false);
 }
 
-static void create(struct editor *d)
+static bool rename_entry(struct editor *d, const char *path)
 {
+    unsigned source_size = length(d->rename_source);
+    bool affects_document = length(d->document) >= source_size &&
+                            !memcmp(d->document, d->rename_source, source_size) &&
+                            (!d->document[source_size] || d->document[source_size] == '/');
+    char document[SOLIN_PATH_MAX];
+    if (affects_document) {
+        unsigned path_size = length(path);
+        const char *suffix = d->document + source_size;
+        unsigned suffix_size = length(suffix);
+        if (path_size + suffix_size >= sizeof(document)) {
+            file_error(d, SOLIN_FILE_NAME_TOO_LONG);
+            return false;
+        }
+        copy(document, path, path_size);
+        copy(document + path_size, suffix, suffix_size + 1);
+    }
+    bool changed = strcmp(d->rename_source, path) != 0;
+    long result = changed ? file_rename_if(d->rename_source, path, NULL, 0) : 0;
+    if (result < 0) {
+        file_error(d, result == SOLIN_FILE_CHANGED ? SOLIN_FILE_EXISTS : result);
+        return false;
+    }
+    say(d, changed ? "Renamed entry." : "Name unchanged.", false);
+    if (affects_document) {
+        copy(d->document, document, length(document) + 1);
+        if (changed)
+            remember_document(d);
+        d->focus = EDITOR;
+    } else {
+        d->focus = FILES;
+    }
+    return true;
+}
+
+static void submit_name(struct editor *d)
+{
+    d->focus = NAME;
     if (!d->name_size || (d->name[0] == '.' &&
         (d->name_size == 1 || (d->name_size == 2 && d->name[1] == '.')))) {
-        say(d, "Enter a file name.", true);
-        d->focus = NAME;
+        say(d, "Enter a name other than . or ..", true);
+        return;
+    }
+    if (trash_internal(d->name_parent, d->name)) {
+        say(d, "That name is reserved for Trash.", true);
         return;
     }
     char path[SOLIN_PATH_MAX];
-    if (!join_path(d->directory, d->name, path)) {
+    if (!join_path(d->name_parent, d->name, path)) {
         file_error(d, SOLIN_FILE_NAME_TOO_LONG);
-        d->focus = NAME;
         return;
     }
-    long result = publish(path, "", 0, NULL, 0);
-    if (result < 0) {
-        file_error(d, result == SOLIN_FILE_CHANGED ? SOLIN_FILE_EXISTS : result);
-        d->focus = NAME;
-        return;
+    if (d->naming == NAME_RENAME) {
+        if (!rename_entry(d, path))
+            return;
+    } else {
+        long result = d->naming == NAME_FOLDER ? file_mkdir(path) : publish(path, "", 0, NULL, 0);
+        if (result < 0) {
+            file_error(d, result == SOLIN_FILE_CHANGED ? SOLIN_FILE_EXISTS : result);
+            return;
+        }
+        if (d->naming == NAME_FOLDER) {
+            d->focus = FILES;
+            say(d, "Created folder.", false);
+        } else {
+            set_document(d, path, 0);
+            remember_document(d);
+            say(d, "Created file.", false);
+        }
     }
-    d->naming = false;
-    set_document(d, path, 0);
-    remember_document(d);
-    say(d, "Created file.", false);
-    refresh(d);
+    enum name_operation operation = d->naming;
+    d->naming = NAME_NONE;
+    if (operation != NAME_FILE && !d->trash_view && !strcmp(d->directory, d->name_parent))
+        reveal_entry(d, d->name);
+    else
+        refresh(d);
+    if (operation != NAME_FILE)
+        window_call(SOLIN_WINDOW_FILES, d->window, SOLIN_FILES_CHANGED, 0);
 }
 
-static void begin_new(struct editor *d)
+static const char *name_prompt(const struct editor *d)
 {
-    if (!can_leave(d))
+    if (d->naming == NAME_RENAME)
+        return "Enter the new name.";
+    if (d->naming == NAME_FOLDER)
+        return "Enter a name for the new folder.";
+    return "Enter a name for the new file.";
+}
+
+static void begin_name(struct editor *d, enum name_operation operation, enum focus return_focus)
+{
+    if (operation == NAME_FILE && !can_leave(d))
         return;
     d->name_size = 0;
     d->name[0] = 0;
-    d->naming = true;
+    d->name_selected = false;
+    copy(d->name_parent, d->directory, length(d->directory) + 1);
+    if (operation == NAME_RENAME) {
+        if (return_focus == EDITOR) {
+            copy(d->rename_source, d->document, length(d->document) + 1);
+            parent_path(d->rename_source, d->name_parent);
+        } else if (!join_path(d->directory, d->rows[d->selected].name, d->rename_source)) {
+            d->focus = return_focus;
+            file_error(d, SOLIN_FILE_NAME_TOO_LONG);
+            return;
+        }
+        const char *name = base_name(d->rename_source);
+        d->name_size = length(name);
+        copy(d->name, name, d->name_size + 1);
+        d->name_selected = true;
+    }
+    d->naming = operation;
+    d->name_return_focus = return_focus;
     d->focus = NAME;
-    say(d, "Enter a name for the new file.", false);
+    say(d, name_prompt(d), false);
 }
 
-static void cancel_new(struct editor *d)
+static void cancel_name(struct editor *d)
 {
-    d->naming = false;
-    d->focus = NEW;
-    say(d, "New file canceled.", false);
+    d->focus = d->name_return_focus;
+    d->naming = NAME_NONE;
+    say(d, "Canceled.", false);
 }
+
+static void step_action(struct editor *d, bool forward)
+{
+    do {
+        if (forward)
+            d->focus = d->focus == ACTION_TRASH ? ACTION_RENAME : d->focus + 1;
+        else
+            d->focus = d->focus == ACTION_RENAME ? ACTION_TRASH : d->focus - 1;
+    } while (!enabled(d, d->focus));
+}
+
+#include "editor_transfer.h"
+#include "editor_trash.h"
 
 static void activate(struct editor *d)
 {
     switch (d->focus) {
     case FILES:
-    case OPEN: open_selected(d, true); break;
-    case OPEN_WITH: choose_app(d); break;
-    case UP: go_up(d); break;
+    case OPEN:
+        if (d->trash_view)
+            trash_restore(d);
+        else
+            open_selected(d, true);
+        break;
+    case OPEN_WITH:
+        if (d->trash_view)
+            d->focus = TRASH_CANCEL;
+        else
+            choose_app(d);
+        break;
+    case UP:
+        if (d->trash_view)
+            trash_close(d);
+        else
+            go_up(d);
+        break;
     case PREVIOUS: choose_page(d, false); break;
     case NEXT: choose_page(d, true); break;
-    case NEW: begin_new(d); break;
+    case NEW: begin_name(d, NAME_FILE, NEW); break;
+    case FILE_ACTIONS:
+        d->focus = ACTION_TRASH;
+        step_action(d, true);
+        break;
     case SAVE: save(d); break;
     case REVERT: revert(d); break;
     case NAME:
-    case CREATE: create(d); break;
-    case CANCEL: cancel_new(d); break;
+    case CREATE: submit_name(d); break;
+    case CANCEL: cancel_name(d); break;
     case CHOOSE_EDITOR:
         d->focus = OPEN_WITH;
         open_selected(d, false);
         break;
     case CHOOSE_XEDIT: launch_xedit(d); break;
     case CHOOSE_CANCEL: d->focus = OPEN_WITH; break;
+    case ACTION_RENAME: begin_name(d, NAME_RENAME, FILE_ACTIONS); break;
+    case ACTION_FOLDER: begin_name(d, NAME_FOLDER, FILE_ACTIONS); break;
+    case ACTION_COPY:
+    case ACTION_CUT: {
+        bool cut = d->focus == ACTION_CUT;
+        d->focus = FILES;
+        transfer_clipboard_put(d, cut);
+        break;
+    }
+    case ACTION_PASTE:
+        d->focus = FILES;
+        transfer_clipboard_paste(d);
+        break;
+    case ACTION_NEW_WINDOW:
+        d->focus = FILES;
+        transfer_new_window(d);
+        break;
+    case ACTION_MOVE_TO_TRASH: trash_move(d); break;
+    case ACTION_TRASH: trash_open(d); break;
+    case TRASH_CANCEL: d->focus = OPEN_WITH; break;
+    case TRASH_CONFIRM: trash_empty(d); break;
     default: break;
     }
 }
@@ -874,6 +1179,14 @@ static void next_focus(struct editor *d)
         do {
             d->focus = d->focus == CHOOSE_CANCEL ? CHOOSE_EDITOR : d->focus + 1;
         } while (!enabled(d, d->focus));
+        return;
+    }
+    if (actions_menu(d)) {
+        step_action(d, true);
+        return;
+    }
+    if (trash_confirming(d)) {
+        d->focus = d->focus == TRASH_CANCEL ? TRASH_CONFIRM : TRASH_CANCEL;
         return;
     }
     do {
@@ -901,7 +1214,7 @@ static void replace_selection(struct editor *d, unsigned from, unsigned to,
         d->dirty = true;
         index_lines(d);
         follow_caret(d);
-        say(d, "Unsaved changes   Ctrl+S to save", false);
+        say(d, "Unsaved changes   Ctrl+S Save   F2 Rename", false);
     }
 }
 
@@ -1012,35 +1325,78 @@ static bool edit(struct editor *d, unsigned key, unsigned modifiers)
     return false;
 }
 
-static bool type_name(struct editor *d, unsigned key)
+static bool type_name(struct editor *d, unsigned key, unsigned modifiers)
 {
-    if (key == '\b' && d->name_size)
-        d->name[--d->name_size] = 0;
-    else if (key >= ' ' && key < 127) {
-        if (key == '/' || d->name_size + 1 >= sizeof(d->name)) {
-            say(d, key == '/' ? "Use a name without slashes." : "The file name is too long.", true);
+    if (key == 1 && (modifiers & SOLIN_GUI_MOD_CONTROL)) {
+        d->name_selected = d->name_size != 0;
+        return true;
+    }
+    if (key == SOLIN_GUI_END || key == SOLIN_GUI_RIGHT) {
+        d->name_selected = false;
+        return true;
+    }
+    if (key == '\b' || (key == SOLIN_GUI_DELETE && d->name_selected)) {
+        if (d->name_selected)
+            d->name_size = 0;
+        else if (d->name_size) {
+            do {
+                --d->name_size;
+            } while (d->name_size && ((unsigned char)d->name[d->name_size] & 0xc0) == 0x80);
+        }
+    } else if (key >= ' ' && key < 127) {
+        if (key == '/' || (!d->name_selected && d->name_size + 1 >= sizeof(d->name))) {
+            say(d, key == '/' ? "Use a name without slashes." : "The name is too long.", true);
             return true;
         }
+        if (d->name_selected)
+            d->name_size = 0;
         d->name[d->name_size++] = (char)key;
-        d->name[d->name_size] = 0;
     } else
         return false;
-    say(d, "Enter a name for the new file.", false);
+    d->name[d->name_size] = 0;
+    d->name_selected = false;
+    say(d, name_prompt(d), false);
+    return true;
+}
+
+static bool rename_shortcut(struct editor *d, const solin_gui_event_t *event)
+{
+    unsigned modifiers = SOLIN_GUI_MOD_CONTROL | SOLIN_GUI_MOD_ALT | SOLIN_GUI_MOD_SUPER;
+    if (event->value != SOLIN_GUI_PRESS || (event->y & modifiers) ||
+        d->naming || d->transfer_conflict.path[0])
+        return false;
+    if (d->focus != EDITOR && (d->focus != FILES || d->trash_view))
+        return false;
+    if (!enabled(d, d->focus))
+        return false;
+    d->paste_pending = d->selecting = false;
+    begin_name(d, NAME_RENAME, d->focus);
     return true;
 }
 
 static bool keypress(struct editor *d, unsigned key, unsigned modifiers, bool repeat)
 {
     d->paste_pending = false;
+    if (d->transfer_conflict.path[0])
+        return transfer_conflict_key(d, key, repeat);
+    if (!d->naming && !choosing_app(d) && !actions_menu(d) && !trash_confirming(d) &&
+        transfer_key(d, key, modifiers, repeat))
+        return true;
     if (key == '\t') {
         if (repeat)
             return false;
         next_focus(d);
     } else if (d->naming && key == SOLIN_GUI_ESCAPE) {
-        cancel_new(d);
+        cancel_name(d);
     } else if (choosing_app(d) && key == SOLIN_GUI_ESCAPE) {
         d->focus = OPEN_WITH;
-    } else if (!d->naming && !choosing_app(d) && key == 19) {
+    } else if (actions_menu(d) && key == SOLIN_GUI_ESCAPE) {
+        d->focus = FILE_ACTIONS;
+    } else if (trash_confirming(d) && key == SOLIN_GUI_ESCAPE) {
+        d->focus = OPEN_WITH;
+    } else if (actions_menu(d) && (key == SOLIN_GUI_UP || key == SOLIN_GUI_DOWN)) {
+        step_action(d, key == SOLIN_GUI_DOWN);
+    } else if (!d->naming && !choosing_app(d) && !actions_menu(d) && !trash_confirming(d) && key == 19) {
         if (repeat || !enabled(d, SAVE))
             return false;
         save(d);
@@ -1051,7 +1407,7 @@ static bool keypress(struct editor *d, unsigned key, unsigned modifiers, bool re
             return false;
         activate(d);
     } else if (d->focus == NAME) {
-        return type_name(d, key);
+        return type_name(d, key, modifiers);
     } else if (d->focus == FILES && key == SOLIN_GUI_UP) {
         if (d->selected)
             --d->selected;
@@ -1059,6 +1415,8 @@ static bool keypress(struct editor *d, unsigned key, unsigned modifiers, bool re
             choose_page(d, false);
         else
             return false;
+        if (d->trash_view)
+            say(d, d->trash_origins[d->selected], false);
     } else if (d->focus == FILES && key == SOLIN_GUI_DOWN) {
         if (d->selected + 1 < d->row_count)
             ++d->selected;
@@ -1066,6 +1424,8 @@ static bool keypress(struct editor *d, unsigned key, unsigned modifiers, bool re
             choose_page(d, true);
         else
             return false;
+        if (d->trash_view)
+            say(d, d->trash_origins[d->selected], false);
     } else
         return false;
     return true;
@@ -1082,7 +1442,24 @@ static void place_caret(struct editor *d, int x, int y)
 static bool click(struct editor *d, int x, int y)
 {
     enum focus start = d->naming ? NAME : choosing_app(d) ? CHOOSE_EDITOR : FILES;
-    enum focus end = d->naming ? CHOOSE_EDITOR : choosing_app(d) ? FOCUS_COUNT : MAIN_FOCUS_COUNT;
+    enum focus end = d->naming ? CHOOSE_EDITOR : choosing_app(d) ? CHOOSE_CANCEL + 1 : MAIN_FOCUS_COUNT;
+    if (trash_confirming(d)) {
+        start = TRASH_CANCEL;
+        end = TRASH_CONFIRM + 1;
+    }
+    if (actions_menu(d)) {
+        for (enum focus i = ACTION_RENAME; i <= ACTION_TRASH; ++i) {
+            if (!contains(control_rect(d, i), x, y))
+                continue;
+            if (!enabled(d, i))
+                return false;
+            d->focus = i;
+            activate(d);
+            return true;
+        }
+        d->focus = FILE_ACTIONS;
+        return true;
+    }
     for (enum focus i = start; i < end; ++i) {
         if (!enabled(d, i) || !contains(control_rect(d, i), x, y))
             continue;
@@ -1091,7 +1468,8 @@ static bool click(struct editor *d, int x, int y)
             if (row >= d->row_count)
                 return false;
             d->selected = row;
-            say(d, "Enter to open   Tab to move focus", false);
+            say(d, d->trash_view ? d->trash_origins[row] :
+                   "Enter to open   F2 Rename   Tab Move Focus", false);
         } else if (i == EDITOR) {
             place_caret(d, x, y);
             d->anchor = d->caret;
@@ -1108,6 +1486,9 @@ static bool click(struct editor *d, int x, int y)
 static bool pointer_event(struct editor *d, const solin_gui_event_t *event)
 {
     int x = event->x, y = event->y + TOP;
+    if (d->transfer_conflict.path[0])
+        return event->type == SOLIN_GUI_BUTTON && event->key == SOLIN_GUI_BUTTON_PRIMARY &&
+               event->value == SOLIN_GUI_PRESS && transfer_conflict_click(d, x, y);
     if (event->type == SOLIN_GUI_MOTION) {
         if (!d->selecting)
             return false;
@@ -1116,6 +1497,7 @@ static bool pointer_event(struct editor *d, const solin_gui_event_t *event)
         return before != d->caret;
     }
     if (event->key == SOLIN_GUI_BUTTON_PRIMARY && event->value == SOLIN_GUI_RELEASE) {
+        d->transfer_drag.path[0] = 0;
         if (!d->selecting)
             return false;
         d->selecting = false;
@@ -1127,9 +1509,13 @@ static bool pointer_event(struct editor *d, const solin_gui_event_t *event)
     if (event->value != SOLIN_GUI_PRESS)
         return false;
     d->paste_pending = false;
-    if (event->key == SOLIN_GUI_BUTTON_PRIMARY)
-        return click(d, x, y);
-    if (event->key == SOLIN_GUI_BUTTON_MIDDLE && !d->naming && !choosing_app(d) &&
+    if (event->key == SOLIN_GUI_BUTTON_PRIMARY) {
+        bool redraw = click(d, x, y);
+        transfer_drag_start(d, x, y);
+        return redraw;
+    }
+    if (event->key == SOLIN_GUI_BUTTON_MIDDLE && !d->naming && !choosing_app(d) && !actions_menu(d) &&
+        !trash_confirming(d) &&
         enabled(d, EDITOR) &&
         contains(control_rect(d, EDITOR), x, y)) {
         d->focus = EDITOR;
@@ -1156,9 +1542,13 @@ static long wait_event(struct editor *d, solin_gui_event_t *event)
     }
 }
 
-int main(void)
+int main(int argc, char **argv)
 {
     struct editor *d = &editor;
+    bool new_window = argc == 3 && !strcmp(argv[1], "--new-window");
+    if (argc == 3 && (new_window || !strcmp(argv[1], "--restore-window")) &&
+        argv[2][0] >= '1' && argv[2][0] <= '0' + SOLIN_WINDOW_MAX && !argv[2][1])
+        d->files_slot = argv[2][0] - '0';
     d->pixels = user_alloc(SOLIN_DISPLAY_MAX_WIDTH * BAND * sizeof(*d->pixels));
     d->text = user_alloc(TEXT_LIMIT);
     d->saved = user_alloc(TEXT_LIMIT);
@@ -1175,7 +1565,11 @@ int main(void)
     }
     d->window = window;
     d->line_starts[0] = 0;
-    restore_document(d);
+    transfer_call(d, SOLIN_FILES_REGISTER, 0);
+    if (new_window && d->files_slot)
+        remember_location(d);
+    else
+        restore_location(d);
     refresh(d);
     if (repaint(d)) {
         solin_gui_event_t event;
@@ -1198,8 +1592,27 @@ int main(void)
                 } else if (event.type == SOLIN_WINDOW_RESIZE) {
                     resize(d, event.x, event.y);
                     redraw = true;
-                } else if (event.type == SOLIN_GUI_KEY && event.key && event.value != SOLIN_GUI_RELEASE) {
-                    redraw |= keypress(d, event.key, event.y, event.value == SOLIN_GUI_REPEAT);
+                } else if (event.type == SOLIN_WINDOW_FILES_DRAG_END && d->transfer_drag.path[0]) {
+                    d->transfer_drag.token = event.value;
+                    transfer_call(d, SOLIN_FILES_SEND_DROP, (unsigned long)&d->transfer_drag);
+                    d->transfer_drag.path[0] = 0;
+                } else if (event.type == SOLIN_WINDOW_FILES_DROP) {
+                    transfer_drop(d, &event);
+                    redraw = true;
+                } else if (event.type == SOLIN_WINDOW_FILES_NEW_FAILED) {
+                    say(d, "Could not open a new Files window.", true);
+                    redraw = true;
+                } else if (event.type == SOLIN_WINDOW_FILES_CHANGED ||
+                           (event.type == SOLIN_WINDOW_FOCUS && event.value == SOLIN_GUI_PRESS)) {
+                    if (!d->naming && !choosing_app(d) && !actions_menu(d) && !trash_confirming(d)) {
+                        refresh(d);
+                        redraw = true;
+                    }
+                } else if (event.type == SOLIN_GUI_KEY && event.value != SOLIN_GUI_RELEASE) {
+                    if (event.x == KEY_F2)
+                        redraw |= rename_shortcut(d, &event);
+                    else if (event.key)
+                        redraw |= keypress(d, event.key, event.y, event.value == SOLIN_GUI_REPEAT);
                 }
                 if (n == EVENT_BATCH || window_event_read(d->window, &event, false) <= 0)
                     break;
