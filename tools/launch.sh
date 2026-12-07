@@ -28,7 +28,7 @@ edit_disk() (
         *:0) solin-seed "$pending" existing-userland || exit 1 ;;
         *:1) solin-seed "$pending" existing-shell || exit 1 ;;
         *:2) solin-seed "$pending" existing-native || exit 1 ;;
-        *:3|*:4|*:5|*:6|*:7|*:8|*:9|*:10|*:11|*:12|*:13|*:14|*:15|*:16)
+        *:3|*:4|*:5|*:6|*:7|*:8|*:9|*:10|*:11|*:12|*:13|*:14|*:15|*:16|*:17)
             case $release in
                 3) factory_hash=fc9048fc4643fb8577e693a410327b4f2b69a41a314847626ca18f3c072c2f79 ;;
                 4) factory_hash=b1f6148dcf81bd032c63fa3945aa82fea9ffb713898edd5262206c078b8e04c7 ;;
@@ -41,6 +41,7 @@ edit_disk() (
                 11) factory_hash=7db0899abd7f331441e0f171127cdb2ee61cec774e58ee226b7aa9e6b70e64ce ;;
                 12) factory_hash=020a2625f8a08326c6830421afb7b27c7abd32dc3c1ea855d3c11f7e4644cec1 ;;
                 13) factory_hash=127819c29ab4891baac4ba59378cb0c35ba539c481c42ab40b842bc9bec87c1b ;;
+                17) factory_hash=dcd5f63bb2f44fac5c8a25dd4c865e29b34e1aaa99e23cf2f6863975de34a2af ;;
                 16) factory_hash=0eab6a086c47c4dace689c0962fcc800751798cb3834ba6900dc5362359b5d43 ;;
                 15) factory_hash=b01a483a6e6f3bf44ba8dced19dde7e2e606686bca46ead04a539f52b87c09b8 ;;
                 14) factory_hash=a1b583ad6e16da584f70d5ed007451ee31b44964b98abc79d5ccc1943a6f6364 ;;
@@ -60,7 +61,7 @@ edit_disk() (
                     fi
                 fi
             fi ;;
-        *:17) ;;
+        *:18) ;;
         *) echo "Unsupported system release $release." >&2; exit 1 ;;
     esac
     if [ "$(stat -c %s "$pending")" = 134217728 ]; then
@@ -180,12 +181,17 @@ case $(stat -c %s "$disk") in
     8192|532480|67141632) edit_disk upgrade ;;
     *)
         release=$(disktool release "$disk")
-        if [ "$release" != 17 ]; then edit_disk upgrade; fi
+        if [ "$release" != 18 ]; then edit_disk upgrade; fi
         ;;
 esac
-# Both containers keep Docker networking disabled. Only this Unix socket
-# connects their QEMU NICs, and each peer has its own persistent disk.
 case ${1:-} in
+    gui)
+        shift
+        websockify --file-only --web=/usr/share/novnc 6080 127.0.0.1:5900 >/tmp/solin-viewer.log 2>&1 &
+        set -- -vnc 0.0.0.0:0 \
+            -device virtio-gpu-device,xres=640,yres=480 \
+            -device virtio-keyboard-device -device virtio-tablet-device "$@"
+        ;;
     lan-a|lan-b)
         case $1 in
             lan-a) tap=solin-a; mac=52:54:00:53:00:01 ;;
@@ -196,6 +202,8 @@ case ${1:-} in
             -device "virtio-net-device,netdev=wire,mac=$mac" "$@"
         ;;
     peer-a|peer-b)
+        # Docker networking is disabled for both peers. The Unix socket
+        # connects their QEMU NICs, and each peer has its own persistent disk.
         case $1 in
             peer-a) backend='server=on'; mac=52:54:00:53:00:01 ;;
             peer-b) backend='server=off,reconnect-ms=250'; mac=52:54:00:53:00:02 ;;

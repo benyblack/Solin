@@ -1,4 +1,7 @@
 #include "arch.h"
+#include "display.h"
+#include "gui_input.h"
+#include "gui_abi.h"
 #include "netdev.h"
 #include "tcp.h"
 #include "udp.h"
@@ -48,6 +51,9 @@ enum {
 #define POOL_BASE (TABLES_BASE + BLOCK_SIZE)
 #define IMAGE_STAGING_BASE (POOL_BASE + SOLIN_PROCESS_MAX * LINUX_WINDOW_SIZE)
 #define IMAGE_STAGING_SIZE (2 * FILE_MAX)
+#define DISPLAY_BASE (IMAGE_STAGING_BASE + IMAGE_STAGING_SIZE)
+#define HAVE_DISPLAY_RAM (DISPLAY_BASE + BLOCK_SIZE <= RAM_BASE + SOLIN_RAM_MIB * 1024ul * 1024)
+static size_t display_backing_size;
 #define LEGACY_STACK_BASE (SOLIN_USER_TEXT + 4 * SOLIN_PAGE_SIZE)
 #define LEGACY_STACK_SIZE (4 * SOLIN_PAGE_SIZE)
 
@@ -160,7 +166,8 @@ void user_init(void)
 
     /* The second RAM block is the native process window. Kernel data and backing memory
        live above it and remain privileged in every address space. */
-    uintptr_t limit = IMAGE_STAGING_BASE + IMAGE_STAGING_SIZE;
+    /* Leave the next frame privileged in every address space for optional scanout. */
+    uintptr_t limit = DISPLAY_BASE + (HAVE_DISPLAY_RAM ? BLOCK_SIZE : 0);
     for (uintptr_t address = RAM_BASE + 2 * BLOCK_SIZE; address < limit; address += BLOCK_SIZE)
         kernel_tables.regions[(address - RAM_BASE) / BLOCK_SIZE] =
             address | BLOCK | normal_ram | PRIV_XN | USER_XN;
@@ -178,9 +185,17 @@ void user_init(void)
     arch_enable_translation(control | 1);
 }
 
+void *user_display_backing(size_t bytes)
+{
+    if (!HAVE_DISPLAY_RAM || !bytes || bytes > BLOCK_SIZE)
+        return NULL;
+    display_backing_size = bytes;
+    return (void *)DISPLAY_BASE;
+}
+
 size_t process_memory_reserved(void)
 {
-    return BLOCK_SIZE + SOLIN_PROCESS_MAX * LINUX_WINDOW_SIZE + IMAGE_STAGING_SIZE;
+    return BLOCK_SIZE + SOLIN_PROCESS_MAX * LINUX_WINDOW_SIZE + IMAGE_STAGING_SIZE + display_backing_size;
 }
 
 static struct process *linux_process(struct process *task)
@@ -2744,6 +2759,35 @@ static long dispatch(struct user_context *frame)
     uintptr_t a0 = frame->x[0], a1 = frame->x[1], a2 = frame->x[2], a3 = frame->x[3];
 
     switch (call) {
+    case SOLIN_SYS_DISPLAY_SIZE: {
+        struct solin_display_size size;
+        if (!user_range(a0, sizeof(size), true))
+            return SOLIN_DISPLAY_INVALID;
+        int result = display_dimensions(&size);
+        if (!result)
+            memcpy((void *)a0, &size, sizeof(size));
+        return result;
+    }
+    case SOLIN_SYS_DISPLAY_PRESENT: {
+        uintptr_t pixels = frame->x[4], stride = frame->x[5];
+        if (!a2 || !a3 || a0 >= SOLIN_DISPLAY_WIDTH || a1 >= SOLIN_DISPLAY_HEIGHT ||
+            a2 > SOLIN_DISPLAY_WIDTH - a0 || a3 > SOLIN_DISPLAY_HEIGHT - a1 ||
+            stride < a2 || stride > UINT32_MAX || (pixels & 3))
+            return SOLIN_DISPLAY_INVALID;
+        size_t bytes = ((a3 - 1) * stride + a2) * sizeof(uint32_t);
+        if (!user_range(pixels, bytes, false))
+            return SOLIN_DISPLAY_INVALID;
+        return display_draw(a0, a1, a2, a3, (const uint32_t *)pixels, stride);
+    }
+    case SOLIN_SYS_GUI_INPUT: {
+        solin_gui_event_t event;
+        if (!user_range(a0, sizeof(event), true))
+            return SOLIN_DISPLAY_INVALID;
+        int result = gui_input_next(&event);
+        if (result > 0)
+            memcpy((void *)a0, &event, sizeof(event));
+        return result ? result : SOLIN_FD_BLOCKED;
+    }
     case SOLIN_SYS_NETDEV_STATS: {
         struct solin_netdev_stats stats;
         if (!user_range(a0, sizeof(stats), true))
@@ -3027,6 +3071,8 @@ static bool blocked_ready(struct process *p)
     }
 
     switch (p->context.x[8]) {
+    case SOLIN_SYS_GUI_INPUT:
+        return gui_input_ready();
     case SOLIN_SYS_RECVFROM_TIMEOUT:
         return timer_ticks() >= p->socket_deadline ||
                fd_socket_ready(&p->descriptors, p->context.x[0], SOLIN_SYS_RECVFROM);
@@ -3120,7 +3166,8 @@ static bool timed_process_pending(void)
             continue;
         }
         unsigned long call = p->context.x[8];
-        if (call == SOLIN_SYS_RECVFROM_TIMEOUT || call == SOLIN_SYS_SERVICE_CALL)
+        if (call == SOLIN_SYS_GUI_INPUT || call == SOLIN_SYS_RECVFROM_TIMEOUT ||
+            call == SOLIN_SYS_SERVICE_CALL)
             return true;
         if (call == SOLIN_SYS_SERVICE_CONTROL &&
             (p->context.x[0] == SOLIN_SERVICE_WAIT_READY || p->context.x[2]))

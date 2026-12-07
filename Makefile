@@ -1,4 +1,5 @@
 SOLIN_VOLUME ?= solin-data
+export SOLIN_VOLUME SOLIN_VNC_PORT SOLIN_WEB_PORT SOLIN_GUI_OPEN
 
 NAME ?= hello
 PROGRAM ?=
@@ -9,13 +10,16 @@ PROGRAM_MOUNT = --mount "type=bind,source=$$(realpath "$$PROGRAM"),target=/input
 PROGRAM_INPUT = /input.elf
 endif
 
-.PHONY: build run install peer-a peer-b
+.PHONY: build run gui install peer-a peer-b
 
 build:
 	docker build --platform linux/arm64 -t solin-vm .
 
 run: build
 	docker run --rm -it --platform linux/arm64 --network none -v "$(SOLIN_VOLUME):/data" solin-vm
+
+gui: build
+	@sh tools/gui.sh
 
 peer-a peer-b: build
 	docker run --rm -it --platform linux/arm64 --network none \

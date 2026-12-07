@@ -2,6 +2,14 @@
 #define SOLIN_USER_API_H
 
 #include "user_abi.h"
+#include "gui_abi.h"
+
+long display_size(struct solin_display_size *out);
+/* Present a rectangle of XRGB8888 pixels. The source stride is in pixels. */
+long display_present(unsigned x, unsigned y, unsigned width, unsigned height,
+                     const unsigned *pixels, unsigned stride);
+/* Wait for a keyboard or pointer event. Returns 1 on success. */
+long gui_event_read(solin_gui_event_t *event);
 
 long console_write(const char *text, unsigned long length);
 /* Foreground input returns available bytes, blocking until at least one arrives. */

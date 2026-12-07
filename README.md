@@ -19,6 +19,20 @@ my first Solin file
 solin# poweroff
 ```
 
+## Run the graphical desktop
+
+Run `make gui` and leave the terminal open. It prints a local **Solin desktop** link and opens it in your default browser on macOS and Linux desktops. The browser connects directly to the VM through noVNC, without a password. The terminal keeps the serial shell. Both interfaces use the same SolinFS disk as `make run`.
+
+Docker assigns free localhost ports for the browser and raw VNC. For example, `make gui SOLIN_VOLUME=solin-gui-data SOLIN_VNC_PORT=5901` uses that disk and reserves 5901 for native VNC clients. Use the printed **Solin desktop** link in a browser. To choose a fixed browser port, add `SOLIN_WEB_PORT=6081`. Set `SOLIN_GUI_OPEN=0` to print the link without opening a browser.
+
+![Solin desktop with notes.txt selected in Files and Hello from Solin visible in Editor](docs/desktop.png)
+
+Choose **New**, type `notes.txt`, and press Enter. Type `Hello from Solin`, choose **Save**, and run `cat /notes.txt` at the serial prompt. Run `poweroff`, start `make gui` again, select the file in Files, and choose **Open**. The arrow buttons page through directories. Tab moves focus, Enter activates the focused control, and Ctrl+S saves from the editor.
+
+The desktop runs as a native user program in `/bin/desktop`. It draws a fixed 640×480 display through the VirtIO GPU and receives keyboard and absolute pointer events through VirtIO input. The first release uses a US keyboard layout, an ASCII bitmap font and a 48 KiB limit per text file. It checks for changes made by another program before saving. Use the default 384 MiB VM for graphics.
+
+To run the acceptance test, use `python3 tests/gui.py --screenshots /tmp/solin-gui`. It starts the public `make gui` target with disposable disks, drives the VNC keyboard and pointer, checks the rendered text, and compares the saved file byte for byte. It repeats after building a kernel, core userland and desktop inside Solin. Like the network tools, the desktop is a separately installed application. To activate a rebuilt desktop, run `build-userland`, then `mv /ubuild/bin/desktop /bin/desktop` from a serial-only boot before starting `make gui`.
+
 ## Connect two Solin VMs
 
 Run `make peer-a` in one host terminal and `make peer-b` in another. Each VM has its own persistent disk. Their VirtIO Ethernet cards share a private QEMU link over a Unix socket. Both containers run with Docker networking disabled. The ordinary `make run` boots without a network card.

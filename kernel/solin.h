@@ -24,6 +24,7 @@ bool process_uses_directory(unsigned slot);
 bool process_uses_executable(unsigned slot);
 uint64_t process_current_pid(void);
 size_t process_memory_reserved(void);
+void *user_display_backing(size_t bytes);
 void reboot(void);
 void console_putc(char c);
 void console_print(const char *text);

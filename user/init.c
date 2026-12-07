@@ -14,6 +14,14 @@ int main(void)
     if (supervisor <= 0 || service_wait_ready(supervisor) < 0)
         print("init: Service supervisor unavailable.\n");
 
+    struct solin_display_size screen;
+    if (display_size(&screen) == 0) {
+        const char *desktop_args[] = {"desktop"};
+        const struct solin_spawn_options graphics = {-1, 1, 2, 0, 0};
+        if (process_spawn("/bin/desktop", 1, desktop_args, &graphics) < 0)
+            print("init: Cannot start /bin/desktop.\n");
+    }
+
     const char *args[] = {"sh"};
     const struct solin_spawn_options shell = {0, 1, 2, SOLIN_SPAWN_FOREGROUND, 0};
     unsigned fast_exits = 0;

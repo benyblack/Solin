@@ -43,26 +43,25 @@ def mark_shell(sh, marker):
 
 
 def check_same_second_edit(sh):
-    # Install equal-length source variants on either side of a cached build.
-    # Retry if the first pair of writes happens to straddle an RTC second.
+    # Stage both versions in one RTC second. Rename preserves the prepared
+    # file's mtime, so the build duration does not affect the cache check.
     first = 'long console_write(const char *, unsigned long); int main(void) { console_write("first\\n", 6); return 0; }'
     second = first.replace("first", "later")
-    assert sh(f"/bin/write /user/hello.c '{first}'") == ""
-    report(sh, ["cc /user/hello.c", f"ld {BIN}hello"])
-    observed = False
+    source, replacement = "/user/hello.c", "/user/next-hello.c"
     for _ in range(8):
-        result = sh(f"/bin/write /user/hello.c '{first}'; ls -l /user/hello.c; build-userland; "
-                    f"/bin/write /user/hello.c '{second}'; ls -l /user/hello.c", timeout=60)
-        lines = result.splitlines()
-        assert READY in lines, result
-        before, after = lines[0].split(), lines[-1].split()
-        assert before[0] == after[0], result
-        report(sh, ["cc /user/hello.c", f"ld {BIN}hello"])
-        assert sh(f"{BIN}hello") == "later\n"
+        result = sh(f"/bin/write {source} '{first}'; /bin/write {replacement} '{second}'; "
+                    f"ls -l {source}; ls -l {replacement}")
+        before, after = (line.split() for line in result.splitlines())
         if before[1] == after[1]:
-            observed = True
             break
-    assert observed, "the equal-size source writes did not share an RTC second"
+    else:
+        raise AssertionError("the two fixture writes did not share an RTC second")
+    report(sh, ["cc /user/hello.c", f"ld {BIN}hello"])
+    assert sh(f"{BIN}hello") == "first\n"
+    assert sh(f"mv {replacement} {source}") == ""
+    assert sh(f"ls -l {source}").split() == before
+    report(sh, ["cc /user/hello.c", f"ld {BIN}hello"])
+    assert sh(f"{BIN}hello") == "later\n"
 
 
 def main():

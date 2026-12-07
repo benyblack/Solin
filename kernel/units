@@ -4,6 +4,8 @@ kernel/arch.S
 kernel/block.c
 kernel/netdev.c
 kernel/rng.c
+kernel/display.c
+kernel/gui_input.c
 kernel/ipv4.c
 kernel/udp.c
 kernel/tcp.c

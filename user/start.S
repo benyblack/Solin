@@ -1,4 +1,5 @@
 #include <user_abi.h>
+#include <gui_abi.h>
 
 .section .text.start, "ax"
 .global _start
@@ -85,3 +86,8 @@ syscall accept, SOLIN_SYS_ACCEPT
 syscall connect, SOLIN_SYS_CONNECT
 syscall solin_service_call, SOLIN_SYS_SERVICE_CALL
 syscall solin_service_control, SOLIN_SYS_SERVICE_CONTROL
+
+.text
+syscall display_size, SOLIN_SYS_DISPLAY_SIZE
+syscall display_present, SOLIN_SYS_DISPLAY_PRESENT
+syscall gui_event_read, SOLIN_SYS_GUI_INPUT
