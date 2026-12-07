@@ -21,11 +21,12 @@ FROM scratch AS runtime-apps
 COPY --from=runtime-packages /export/ /
 
 FROM alpine AS ssh-packages
-RUN apk add --no-cache dropbear=2025.88-r1 dash=0.5.12-r3 && \
+RUN apk add --no-cache dropbear=2025.88-r1 dash=0.5.12-r3 openssh-sftp-server=10.0_p1-r11 && \
     echo '5f4585b5c6f880dd5189d2e81d774bdb80b501f5d80270661071e7452fa628be  /usr/sbin/dropbear' | sha256sum -c - && \
     echo '91b8cd4a133cc47ece37eff8898f90499cee3cccc07d3595e3e17bd3aba2b18a  /usr/bin/dropbearkey' | sha256sum -c - && \
-    sh /usr/local/bin/export-linux-apps dropbear dropbearkey dash busybox && \
-    apk info -v | grep -E '^(dropbear|dash|busybox)-[0-9]' >/export/VERSIONS
+    echo '72660b974db0ad62c23d1ce7f193b47bcb40e2eefca257ee647414d4d966f00d  /usr/lib/ssh/sftp-server' | sha256sum -c - && \
+    PATH="$PATH:/usr/lib/ssh" sh /usr/local/bin/export-linux-apps dropbear dropbearkey dash busybox sftp-server && \
+    apk info -v | grep -E '^(dropbear|dash|busybox|openssh-sftp-server)-[0-9]' >/export/VERSIONS
 COPY ssh-service/ /export/extras/dropbear/
 RUN cd /export && find bin lib deps extras -type f | sort | xargs sha256sum >SHA256SUMS
 

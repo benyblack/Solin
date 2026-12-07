@@ -23,6 +23,11 @@ void memory_info(struct solin_memory_info *info);
 bool process_uses_directory(unsigned slot);
 bool process_uses_executable(unsigned slot);
 uint64_t process_current_pid(void);
+uint32_t process_user_id(bool effective);
+uint32_t process_group_id(bool effective);
+bool process_in_group(uint32_t gid, bool effective);
+bool process_mode_access(unsigned mode, uint32_t owner, uint32_t group,
+                         unsigned mask, bool effective);
 size_t process_memory_reserved(void);
 void *user_display_backing(size_t bytes);
 void reboot(void);

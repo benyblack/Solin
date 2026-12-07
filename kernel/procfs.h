@@ -28,6 +28,7 @@ struct procfs_process_info {
     uint64_t parent, group, session, foreground_group, started_ms, user_ticks, system_ticks;
     uint64_t voluntary_switches, involuntary_switches;
     unsigned cwd, executable, virtual_pages, resident_pages, text_pages, data_pages, tty_device;
+    uint32_t uid[3], gid[3];
     char name[NAME_SIZE], state;
     bool terminal;
 };
@@ -38,6 +39,7 @@ struct procfs_system_info {
 };
 
 bool procfs_process_get(uint64_t pid, struct procfs_process_info *info);
+bool procfs_process_can_inspect(uint64_t pid);
 uint64_t procfs_process_pid(unsigned slot);
 size_t procfs_process_cmdline(uint64_t pid, void *buffer, size_t count, uint64_t offset);
 long procfs_process_fd_path(uint64_t pid, unsigned fd, char *buffer, size_t count);

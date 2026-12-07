@@ -491,7 +491,17 @@ static void render_process(enum node_kind kind, uint64_t pid, const struct procf
         field(out, "Tgid:\t", pid, "");
         field(out, "Pid:\t", pid, "");
         field(out, "PPid:\t", p->parent, "");
-        append(out, "Uid:\t0\t0\t0\t0\nGid:\t0\t0\t0\t0\nThreads:\t1\n");
+        append(out, "Uid:");
+        for (unsigned i = 0; i < 4; ++i) {
+            append_char(out, '\t');
+            number(out, p->uid[i == 3 ? 1 : i]);
+        }
+        append(out, "\nGid:");
+        for (unsigned i = 0; i < 4; ++i) {
+            append_char(out, '\t');
+            number(out, p->gid[i == 3 ? 1 : i]);
+        }
+        append(out, "\nThreads:\t1\n");
         field(out, "NSpid:\t", pid, "");
         field(out, "VmSize:\t", (uint64_t)p->virtual_pages * (SOLIN_PAGE_SIZE / 1024), " kB");
         field(out, "VmRSS:\t", (uint64_t)p->resident_pages * (SOLIN_PAGE_SIZE / 1024), " kB");
@@ -525,7 +535,8 @@ long procfs_read(procfs_node node, void *buffer, size_t count, uint64_t offset)
     enum node_kind kind = node_kind(node);
     uint64_t pid = node_pid(node);
     if (kind == PID_CMDLINE)
-        return procfs_process_cmdline(pid, buffer, count, offset);
+        return procfs_process_can_inspect(pid) ?
+            (long)procfs_process_cmdline(pid, buffer, count, offset) : SOLIN_FILE_MISSING;
 
     /* Each generated record has fixed labels and at most 52 integer fields. */
     char content[2048];
@@ -602,7 +613,7 @@ long procfs_readlink(procfs_node node, char *buffer, size_t count)
     }
 
     struct procfs_process_info info;
-    if (!procfs_process_get(node_pid(node), &info) || info.state == 'Z')
+    if (!procfs_process_can_inspect(node_pid(node)) || !procfs_process_get(node_pid(node), &info))
         return SOLIN_FILE_MISSING;
     return procfs_store_path(kind == PID_CWD ? info.cwd : info.executable, buffer, count);
 }

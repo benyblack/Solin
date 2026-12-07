@@ -1,6 +1,6 @@
 SOLIN_VOLUME ?= solin-data
 SSH_PUBLIC_KEY ?= $(HOME)/.ssh/id_ed25519.pub
-export SOLIN_SSH_PORT SSH_PUBLIC_KEY
+export SOLIN_SSH_PORT SSH_PUBLIC_KEY DEV_SSH_PUBLIC_KEY
 export SOLIN_VOLUME SOLIN_VNC_PORT SOLIN_WEB_PORT SOLIN_GUI_OPEN SOLIN_FILM SOLIN_GPU SOLIN_GPU_LOG SOLIN_GPU_WINDOWS SOLIN_RESOLUTION
 
 NAME ?= hello
@@ -114,11 +114,11 @@ install-linux-apps install-tar install-sqlite3 install-curl: build
 			--mount "type=bind,source=$$files,target=/linux-apps,readonly" solin-vm $@
 
 .PHONY: install-linux-dev-apps install-dash install-make install-git
-install-linux-dev-apps install-dash install-make install-git: build
+install-linux-dev-apps install-dash install-make install-git: $(GUI_BUILD)
 	@set -eu; files=$$(mktemp -d); trap 'rm -rf "$$files"' EXIT; \
 		docker build --platform linux/arm64 --target dev-apps -f tools/linux-apps.Dockerfile --output "type=local,dest=$$files" tools; \
 		docker run --rm --platform linux/arm64 --network none -v "$(SOLIN_VOLUME):/data" \
-			--mount "type=bind,source=$$files,target=/linux-dev-apps,readonly" solin-vm $@
+			--mount "type=bind,source=$$files,target=/linux-dev-apps,readonly" "$${SOLIN_TEST_IMAGE:-solin-vm}" $@
 
 .PHONY: install-runtime-apps install-nginx install-runtime-curl install-git-https install-python3
 install-runtime-apps install-nginx install-runtime-curl install-git-https install-python3: build

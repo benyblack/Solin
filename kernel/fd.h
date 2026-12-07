@@ -47,7 +47,7 @@ void fd_close_all(struct fd_table *table);
 struct path;
 long fd_open_file(struct fd_table *table, const struct path *path, unsigned flags);
 long fd_open_file_mode(struct fd_table *table, const struct path *path, unsigned flags,
-                       unsigned mode);
+                       unsigned mode, uint32_t uid, uint32_t gid);
 long fd_open_directory(struct fd_table *table, unsigned slot, unsigned flags);
 long fd_open_proc(struct fd_table *table, uint64_t node, bool directory, unsigned flags);
 long fd_read(struct fd_table *table, int fd, void *buffer, size_t count, bool console_input);

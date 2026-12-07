@@ -11,6 +11,7 @@ enum { NAME_SIZE = SOLIN_COMPONENT_MAX, LINE_SIZE = 192, FILE_COUNT = 2048,
 enum { ROOT_SLOT = FILE_COUNT, NO_SLOT };
 enum { STORE_DEFAULT_MODE = 0x1000 };
 #define STORE_NAME_TOO_LONG "Path component is too long."
+#define STORE_SEARCH_DENIED "Directory search permission denied."
 struct path { unsigned parent, slot; char name[NAME_SIZE]; bool directory_alias; };
 struct file { char name[NAME_SIZE], text[LINE_SIZE]; };
 struct store_metadata {
@@ -30,17 +31,23 @@ const char *store_lookup_at(unsigned directory, const char *name, bool allow_dir
                             struct path *path);
 const char *store_walk_at(unsigned directory, const char *name, bool allow_directory_suffix,
                           bool follow, struct path *path, const char **suffix);
+const char *store_walk_at_checked(unsigned directory, const char *name, bool allow_directory_suffix,
+                                  bool follow, struct path *path, const char **suffix,
+                                  bool (*search)(unsigned, bool), bool effective);
 const char *store_follow_at(unsigned directory, const char *name, bool allow_directory_suffix,
                             struct path *path);
 unsigned store_parent(unsigned slot);
 bool store_directory(unsigned slot);
 uint32_t store_modified(unsigned slot);
 struct store_metadata store_metadata(unsigned slot);
+unsigned store_permissions(unsigned slot, struct store_metadata metadata);
 bool store_symlink(unsigned slot);
 bool store_explicit_mode(unsigned slot);
 int store_readlink(unsigned slot, char *target, unsigned capacity);
-bool store_create_symlink(const struct path *path, const char *target, uint32_t now);
-bool store_create_directory(const struct path *path, unsigned mode, uint32_t now);
+bool store_create_symlink(const struct path *path, const char *target, uint32_t now,
+                          uint32_t uid, uint32_t gid);
+bool store_create_directory(const struct path *path, unsigned mode, uint32_t now,
+                            uint32_t uid, uint32_t gid);
 bool store_set_metadata(unsigned slot, const struct store_metadata *metadata);
 bool store_full(void);
 bool store_out_of_space(void);
@@ -49,6 +56,7 @@ bool store_put(const struct path *path, const char *text, bool directory, uint32
 bool store_touch(unsigned slot, uint32_t now);
 bool store_remove(unsigned slot);
 bool store_rename(const struct path *source, const struct path *destination);
+bool store_replace_file(const struct path *source, const struct path *destination);
 /* Move named live entries to saved and restore their replacements in one checkpoint. */
 bool store_exchange_children(unsigned live, unsigned saved, unsigned next, unsigned marker,
                              char selection, const char *const names[], unsigned count);
@@ -64,7 +72,8 @@ int store_read_file_range(unsigned slot, void *buffer, unsigned offset, unsigned
 bool store_file_sha256(unsigned slot, unsigned char digest[32]);
 bool store_write_file(const struct path *path, const void *buffer, unsigned size,
                       bool executable, uint32_t now);
-bool store_open_file(const struct path *path, unsigned mode, uint32_t now);
+bool store_open_file(const struct path *path, unsigned mode, uint32_t now,
+                     uint32_t uid, uint32_t gid);
 /* Publish data atomically while existing readers retain the previous file. */
 bool store_publish_data(const struct path *path, const void *buffer, unsigned size, uint32_t now);
 /* Publish a regular file in one checkpoint and return its FNV-1a checksum. */

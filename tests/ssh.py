@@ -47,14 +47,17 @@ def credentials(directory, name):
     return key
 
 
-def client(key, known, port, *, first=False, tty=False):
-    return ["ssh", "-F", "/dev/null", "-tt" if tty else "-T", "-p", str(port),
-            "-i", str(key), "-o", "IdentitiesOnly=yes", "-o", "IdentityAgent=none",
+def client_options(key, known, *, first=False):
+    return ["-F", "/dev/null", "-i", str(key), "-o", "IdentitiesOnly=yes", "-o", "IdentityAgent=none",
             "-o", "BatchMode=yes", "-o", "ConnectTimeout=3",
             "-o", "HostKeyAlgorithms=ssh-ed25519", "-o", "GlobalKnownHostsFile=/dev/null",
             "-o", "UserKnownHostsFile=" + str(known),
-            "-o", "StrictHostKeyChecking=" + ("accept-new" if first else "yes"),
-            "root@127.0.0.1"]
+            "-o", "StrictHostKeyChecking=" + ("accept-new" if first else "yes")]
+
+
+def client(key, known, port, *, first=False, tty=False, user="root"):
+    return ["ssh", "-tt" if tty else "-T", "-p", str(port),
+            *client_options(key, known, first=first), user + "@127.0.0.1"]
 
 
 def ready(vm, command):
@@ -64,7 +67,7 @@ def ready(vm, command):
         if result.returncode == 0:
             assert result.stdout == b"Solin aarch64\n", result.stdout
             return
-        assert vm.poll() is None and time.monotonic() < until, (result.returncode, result.stderr)
+        assert (vm is None or vm.poll() is None) and time.monotonic() < until, (result.returncode, result.stderr)
         time.sleep(0.25)
 
 

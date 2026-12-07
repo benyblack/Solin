@@ -979,9 +979,17 @@ static void launch_xedit(struct editor *d)
 static long publish(const char *path, const char *text, unsigned size,
                     const char *expected, unsigned expected_size)
 {
-    /* Claim a private staging directory so simultaneous saves cannot share a file. */
-    char directory[] = "/.desktop-0000000000000000";
+    /* SSH enrollment protects /root from other accounts. Standalone disks may lack it. */
+    char directory[] = "/root/.desktop-0000000000000000";
     char stage[sizeof(directory) + sizeof("/text") - 1];
+    const char *staging_directory = directory;
+    struct solin_file_info_long info;
+    if (file_stat_long("/root", &info, SOLIN_FILE_SELF) != 1 || info.kind != SOLIN_FILE_DIRECTORY) {
+        long enrollment = file_stat_long("/etc/dropbear/dev-enabled", &info, SOLIN_FILE_SELF);
+        if (enrollment != SOLIN_FILE_MISSING && enrollment != SOLIN_FILE_PARENT_MISSING)
+            return SOLIN_FILE_INVALID;
+        staging_directory += sizeof("/root") - 1;
+    }
     const char hex[] = "0123456789abcdef";
     static unsigned serial;
     long result = SOLIN_FILE_EXISTS;
@@ -989,18 +997,19 @@ static long publish(const char *path, const char *text, unsigned size,
         unsigned long id = system_uptime_ms() << 16 | (++serial & 0xffffu);
         for (unsigned i = 0; i < 16; ++i)
             directory[sizeof(directory) - 2 - i] = hex[(id >> (4 * i)) & 15u];
-        result = file_mkdir(directory);
+        result = file_mkdir(staging_directory);
     }
     if (result < 0)
         return result;
-    copy(stage, directory, sizeof(directory) - 1);
-    copy(stage + sizeof(directory) - 1, "/text", sizeof("/text"));
+    unsigned directory_size = length(staging_directory);
+    copy(stage, staging_directory, directory_size);
+    copy(stage + directory_size, "/text", sizeof("/text"));
     result = file_write(stage, text, size, 0);
     if (result >= 0)
         result = file_rename_if(stage, path, expected, expected_size);
     if (result < 0)
         file_remove(stage);
-    file_remove(directory);
+    file_remove(staging_directory);
     return result;
 }
 

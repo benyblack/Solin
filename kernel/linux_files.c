@@ -152,12 +152,47 @@ static long linux_get_name(uintptr_t address, char name[SOLIN_PATH_MAX])
     return -LINUX_ENAMETOOLONG;
 }
 
-static long linux_disk_lookup(unsigned cwd, const char *name, bool directory_suffix,
-                              bool follow, struct path *path, const char **suffix)
+bool linux_store_access(unsigned slot, unsigned mask, bool effective)
 {
-    const char *error = store_walk_at(cwd, name, directory_suffix, follow, path, suffix);
+    struct store_metadata metadata = store_metadata(slot);
+    return process_mode_access(store_permissions(slot, metadata), metadata.uid, metadata.gid,
+                               mask, effective);
+}
+
+static uint32_t creation_group(unsigned parent)
+{
+    struct store_metadata metadata = store_metadata(parent);
+    return store_permissions(parent, metadata) & 02000 ? metadata.gid : process_group_id(true);
+}
+
+long linux_mutation_access(const struct path *path)
+{
+    if (!linux_store_access(path->parent, 3, true))
+        return -LINUX_EACCES;
+    uint32_t uid = process_user_id(true);
+    if (uid && path->slot != NO_SLOT) {
+        struct store_metadata parent = store_metadata(path->parent);
+        if ((store_permissions(path->parent, parent) & 01000) && uid != parent.uid &&
+            uid != store_metadata(path->slot).uid)
+            return -LINUX_EPERM;
+    }
+    return 0;
+}
+
+static bool search_directory(unsigned slot, bool effective)
+{
+    return linux_store_access(slot, 1, effective);
+}
+
+static long linux_disk_lookup(unsigned cwd, const char *name, bool directory_suffix,
+                              bool follow, bool effective, struct path *path, const char **suffix)
+{
+    const char *error = store_walk_at_checked(cwd, name, directory_suffix, follow, path, suffix,
+        process_user_id(effective) ? search_directory : NULL, effective);
     if (!error)
         return 0;
+    if (!strcmp(error, STORE_SEARCH_DENIED))
+        return -LINUX_EACCES;
     if (!strcmp(error, "Not a directory."))
         return -LINUX_ENOTDIR;
     if (!strcmp(error, STORE_NAME_TOO_LONG))
@@ -165,7 +200,7 @@ static long linux_disk_lookup(unsigned cwd, const char *name, bool directory_suf
     return -LINUX_ENOENT;
 }
 
-static const char *virtual_mount(unsigned cwd, const char *name, procfs_node *root)
+static const char *virtual_mount(unsigned cwd, const char *name, bool effective, procfs_node *root)
 {
     /* Both virtual mounts live at the disk root, including through aliases. */
     const char *component = name;
@@ -192,7 +227,7 @@ static const char *virtual_mount(unsigned cwd, const char *name, procfs_node *ro
                 prefix[length] = 0;
                 struct path path;
                 const char *suffix;
-                if (!linux_disk_lookup(cwd, prefix, false, false, &path, &suffix) &&
+                if (!linux_disk_lookup(cwd, prefix, false, false, effective, &path, &suffix) &&
                     !suffix && path.slot == ROOT_SLOT)
                     return end;
             }
@@ -203,7 +238,8 @@ static const char *virtual_mount(unsigned cwd, const char *name, procfs_node *ro
 }
 
 static long linux_lookup_path(unsigned cwd, procfs_node node, const char *name,
-                              bool follow, bool directory_suffix, struct linux_path *path)
+                              bool follow, bool directory_suffix, bool effective,
+                              struct linux_path *path)
 {
     if (*name == '/')
         node = 0;
@@ -216,10 +252,10 @@ static long linux_lookup_path(unsigned cwd, procfs_node node, const char *name,
             if (!*name)
                 name = "/";
             procfs_node root;
-            const char *mount = virtual_mount(cwd, name, &root);
+            const char *mount = virtual_mount(cwd, name, effective, &root);
             if (!mount) {
                 const char *suffix;
-                long result = linux_disk_lookup(cwd, name, directory_suffix, follow,
+                long result = linux_disk_lookup(cwd, name, directory_suffix, follow, effective,
                                                 &path->disk, &suffix);
                 if (result < 0 || !suffix)
                     return result;
@@ -294,7 +330,8 @@ static long linux_lookup_path(unsigned cwd, procfs_node node, const char *name,
 }
 
 static long linux_lookup(struct fd_table *table, unsigned cwd, int dirfd, const char *name,
-                         bool follow, bool directory_suffix, struct linux_path *path)
+                         bool follow, bool directory_suffix, bool effective,
+                         struct linux_path *path)
 {
     *path = (struct linux_path){0};
     if (!name[0])
@@ -314,7 +351,7 @@ static long linux_lookup(struct fd_table *table, unsigned cwd, int dirfd, const 
         else
             cwd = info.slot;
     }
-    return linux_lookup_path(cwd, node, name, follow, directory_suffix, path);
+    return linux_lookup_path(cwd, node, name, follow, directory_suffix, effective, path);
 }
 
 static long linux_existing_path(struct fd_table *table, unsigned cwd, int dirfd,
@@ -323,21 +360,32 @@ static long linux_existing_path(struct fd_table *table, unsigned cwd, int dirfd,
     char name[SOLIN_PATH_MAX];
     long result = linux_get_name(address, name);
     if (result >= 0)
-        result = linux_lookup(table, cwd, dirfd, name, follow, false, path);
+        result = linux_lookup(table, cwd, dirfd, name, follow, false, true, path);
     return result < 0 ? result : !path->proc && path->disk.slot == NO_SLOT ? -LINUX_ENOENT : 0;
 }
 
-long linux_executable_path(struct fd_table *table, unsigned cwd, uintptr_t address,
-                           struct path *disk)
+long linux_executable_name(unsigned cwd, const char *name, struct path *disk)
 {
-    struct linux_path path;
-    long result = linux_existing_path(table, cwd, AT_FDCWD, address, true, &path);
+    struct linux_path path = {0};
+    if (!*name)
+        return -LINUX_ENOENT;
+    long result = linux_lookup_path(cwd, 0, name, true, false, true, &path);
     if (result < 0)
         return result;
-    if (path.proc || (store_explicit_mode(path.disk.slot) && !store_executable(path.disk.slot)))
+    if (!path.proc && path.disk.slot == NO_SLOT)
+        return -LINUX_ENOENT;
+    if (path.proc || (store_explicit_mode(path.disk.slot) && !store_executable(path.disk.slot)) ||
+        !linux_store_access(path.disk.slot, 1, true))
         return -LINUX_EACCES;
     *disk = path.disk;
     return 0;
+}
+
+long linux_executable_path(unsigned cwd, uintptr_t address, struct path *disk)
+{
+    char name[SOLIN_PATH_MAX];
+    long result = linux_get_name(address, name);
+    return result < 0 ? result : linux_executable_name(cwd, name, disk);
 }
 
 long linux_disk_path(struct fd_table *table, unsigned cwd, int dirfd, uintptr_t address,
@@ -352,7 +400,7 @@ long linux_disk_path(struct fd_table *table, unsigned cwd, int dirfd, uintptr_t 
         while (result > 1 && name[result - 1] == '/')
             name[--result] = 0;
     struct linux_path path;
-    result = linux_lookup(table, cwd, dirfd, name, false, directory_suffix, &path);
+    result = linux_lookup(table, cwd, dirfd, name, false, directory_suffix, true, &path);
     if (path.proc)
         return -LINUX_EROFS;
     if (!result && trailing_slash && !directory_suffix) {
@@ -392,7 +440,8 @@ static long linux_openat(struct fd_table *table, unsigned cwd, int dirfd, uintpt
     if (result < 0)
         return result;
     bool exclusive = (flags & (O_CREAT | O_EXCL)) == (O_CREAT | O_EXCL);
-    result = linux_lookup(table, cwd, dirfd, name, !(flags & O_NOFOLLOW) && !exclusive, false, &path);
+    result = linux_lookup(table, cwd, dirfd, name, !(flags & O_NOFOLLOW) && !exclusive, false, true,
+                          &path);
     if (result < 0)
         return path.proc && result == -LINUX_ENOENT && (flags & O_CREAT) ? -LINUX_EROFS : result;
     if (exclusive && (path.proc || path.disk.slot != NO_SLOT))
@@ -416,6 +465,12 @@ static long linux_openat(struct fd_table *table, unsigned cwd, int dirfd, uintpt
                 return -LINUX_ENXIO;
         }
         if (terminal) {
+            unsigned permissions;
+            uint32_t uid, gid;
+            pty_get_permissions(terminal, &permissions, &uid, &gid);
+            unsigned mask = access == O_WRONLY ? 2 : access == O_RDWR ? 6 : 4;
+            if (path.proc != DEVFS_TTY && !process_mode_access(permissions, uid, gid, mask, true))
+                return -LINUX_EACCES;
             result = fd_open_pty_slave(table, terminal, open_flags);
             if (result >= 0 && !(flags & O_NOCTTY))
                 linux_acquire_pty(terminal);
@@ -431,6 +486,8 @@ static long linux_openat(struct fd_table *table, unsigned cwd, int dirfd, uintpt
     } else if (store_directory(path.disk.slot)) {
         if (access || (flags & (O_CREAT | O_TRUNC)))
             return -LINUX_EISDIR;
+        if (!(flags & O_PATH) && !linux_store_access(path.disk.slot, 4, true))
+            return -LINUX_EACCES;
         result = fd_open_directory(table, path.disk.slot, solin_status_flags(flags));
     } else {
         if (flags & O_PATH)
@@ -438,10 +495,24 @@ static long linux_openat(struct fd_table *table, unsigned cwd, int dirfd, uintpt
         if ((access || (flags & (O_CREAT | O_TRUNC))) &&
             (kernel_boot_protected(&path.disk) || store_package_protected(&path.disk)))
             return -LINUX_EBUSY;
+        if (path.disk.slot == NO_SLOT && (flags & O_CREAT)) {
+            result = linux_mutation_access(&path.disk);
+            if (result < 0)
+                return result;
+        } else if (path.disk.slot != NO_SLOT) {
+            unsigned mask = access == O_WRONLY ? 2 : access == O_RDWR ? 6 : 4;
+            if ((flags & O_TRUNC))
+                mask |= 2;
+            if (!linux_store_access(path.disk.slot, mask, true))
+                return -LINUX_EACCES;
+        }
         unsigned open_flags = solin_status_flags(flags) |
             (access == O_WRONLY ? SOLIN_FD_WRONLY : access == O_RDWR ? SOLIN_FD_RDWR : 0) |
             (flags & O_CREAT ? SOLIN_FD_CREAT : 0) | (flags & O_TRUNC ? SOLIN_FD_TRUNC : 0);
-        result = fd_open_file_mode(table, &path.disk, open_flags, mode);
+        uint32_t gid = creation_group(path.disk.parent);
+        if (process_user_id(true) && !process_in_group(gid, true))
+            mode &= ~02000u;
+        result = fd_open_file_mode(table, &path.disk, open_flags, mode, process_user_id(true), gid);
     }
     if (result >= 0)
         table->close_on_exec[result] = (flags & O_CLOEXEC) != 0;
@@ -633,7 +704,7 @@ static long linux_fstatat(struct fd_table *table, unsigned cwd, int dirfd, uintp
     } else {
         struct linux_path path;
         result = linux_lookup(table, cwd, dirfd, path_name, !(flags & AT_SYMLINK_NOFOLLOW),
-                              false, &path);
+                              false, true, &path);
         if (result < 0)
             return result;
         if (path.proc)
@@ -804,6 +875,8 @@ static long linux_chdir(struct fd_table *table, unsigned *cwd, uintptr_t target,
     }
     if (store_package_trial_hidden(slot))
         return -LINUX_EBUSY;
+    if (!linux_store_access(slot, 1, true))
+        return -LINUX_EACCES;
     *cwd = slot;
     return 0;
 }
@@ -813,24 +886,40 @@ static long linux_access(struct fd_table *table, unsigned cwd, int dirfd, uintpt
 {
     if ((mode & ~7u) || (flags & ~(AT_EACCESS | AT_SYMLINK_NOFOLLOW)))
         return -LINUX_EINVAL;
+    char filename[SOLIN_PATH_MAX];
+    long result = linux_get_name(name, filename);
+    if (result < 0)
+        return result;
     struct linux_path path;
-    long result = linux_existing_path(table, cwd, dirfd, name, !(flags & AT_SYMLINK_NOFOLLOW),
-                                      &path);
+    bool effective = flags & AT_EACCESS;
+    result = linux_lookup(table, cwd, dirfd, filename, !(flags & AT_SYMLINK_NOFOLLOW), false,
+                          effective, &path);
     if (result < 0)
         return result;
     if (path.proc) {
-        if (path.type == DEVFS_CHARACTER)
+        if (path.type == DEVFS_CHARACTER) {
+            struct pty *terminal = procfs_pts_terminal(path.proc);
+            if (terminal) {
+                unsigned permissions;
+                uint32_t uid, gid;
+                pty_get_permissions(terminal, &permissions, &uid, &gid);
+                if (!process_mode_access(permissions, uid, gid, mode, effective))
+                    return -LINUX_EACCES;
+            }
             return (mode & 1u) ? -LINUX_EACCES : 0;
+        }
         if (mode & 2u)
             return -LINUX_EROFS;
         return (mode & 1u) && path.type == PROCFS_FILE ? -LINUX_EACCES : 0;
     }
+    if (path.disk.slot == NO_SLOT)
+        return -LINUX_ENOENT;
     if ((mode & 1u) && !store_directory(path.disk.slot) && !store_symlink(path.disk.slot) &&
         !store_executable(path.disk.slot))
         return -LINUX_EACCES;
     if ((mode & 2u) && (kernel_boot_protected(&path.disk) || store_package_protected(&path.disk)))
         return -LINUX_EACCES;
-    return 0;
+    return linux_store_access(path.disk.slot, mode, effective) ? 0 : -LINUX_EACCES;
 }
 
 static long linux_readlinkat(struct fd_table *table, unsigned cwd, int dirfd, uintptr_t name,
@@ -874,7 +963,16 @@ static long linux_mkdirat(struct fd_table *table, unsigned cwd, int dirfd, uintp
         return -LINUX_EEXIST;
     if (protected_path(&path))
         return -LINUX_EBUSY;
-    return store_create_directory(&path, mode, wall_seconds()) ? 0 :
+    result = linux_mutation_access(&path);
+    if (result < 0)
+        return result;
+    struct store_metadata parent = store_metadata(path.parent);
+    uint32_t gid = creation_group(path.parent);
+    if (store_permissions(path.parent, parent) & 02000)
+        mode |= 02000u;
+    else if (process_user_id(true) && !process_in_group(gid, true))
+        mode &= ~02000u;
+    return store_create_directory(&path, mode, wall_seconds(), process_user_id(true), gid) ? 0 :
         linux_file_result(file_mutation_error());
 }
 
@@ -892,6 +990,9 @@ static long linux_unlinkat(struct fd_table *table, unsigned cwd, int dirfd, uint
     bool directory = store_directory(path.slot);
     if (directory != (flags == AT_REMOVEDIR))
         return directory ? -LINUX_EISDIR : -LINUX_ENOTDIR;
+    result = linux_mutation_access(&path);
+    if (result < 0)
+        return result;
     return linux_file_result(file_remove_path(&path));
 }
 
@@ -910,7 +1011,11 @@ static long linux_symlinkat(struct fd_table *table, unsigned cwd, uintptr_t targ
         return -LINUX_EEXIST;
     if (protected_path(&path))
         return -LINUX_EBUSY;
-    return store_create_symlink(&path, link, wall_seconds()) ? 0 :
+    result = linux_mutation_access(&path);
+    if (result < 0)
+        return result;
+    return store_create_symlink(&path, link, wall_seconds(), process_user_id(true),
+                                creation_group(path.parent)) ? 0 :
         linux_file_result(file_mutation_error());
 }
 
@@ -926,7 +1031,7 @@ static long metadata_path(struct fd_table *table, unsigned cwd, int dirfd, uintp
         if (result || !(flags & AT_EMPTY_PATH)) {
             struct linux_path resolved;
             result = linux_lookup(table, cwd, dirfd, buffer, !(flags & AT_SYMLINK_NOFOLLOW),
-                                  false, &resolved);
+                                  false, true, &resolved);
             if (result < 0)
                 return result;
             if (resolved.proc) {
@@ -970,17 +1075,35 @@ static long linux_chmod(struct fd_table *table, unsigned cwd, int dirfd, uintptr
     long result = metadata_path(table, cwd, dirfd, name, flags, &path, &terminal);
     if (result < 0)
         return result;
+    uint32_t caller = process_user_id(true);
+    mode &= 07777;
     if (terminal) {
-        pty_set_permissions(terminal, mode & 07777, UINT32_MAX, UINT32_MAX);
+        unsigned previous;
+        uint32_t uid, gid;
+        pty_get_permissions(terminal, &previous, &uid, &gid);
+        if (caller && caller != uid)
+            return -LINUX_EPERM;
+        pty_set_permissions(terminal, mode, UINT32_MAX, UINT32_MAX);
         return 0;
     }
     if (protected_path(&path) || path.slot == ROOT_SLOT)
         return -LINUX_EBUSY;
     struct store_metadata metadata = store_metadata(path.slot);
+    if (caller && caller != metadata.uid)
+        return -LINUX_EPERM;
     if (metadata.symlink)
         return -LINUX_EOPNOTSUPP;
-    metadata.mode = mode & 07777;
+    if (caller && !process_in_group(metadata.gid, true))
+        mode &= ~02000u;
+    metadata.mode = mode;
     return store_set_metadata(path.slot, &metadata) ? 0 : linux_file_result(file_mutation_error());
+}
+
+static bool may_change_owner(uint32_t current_uid, uint32_t current_gid, uint32_t uid, uint32_t gid)
+{
+    uint32_t caller = process_user_id(true);
+    return !caller || (caller == current_uid && (uid == UINT32_MAX || uid == caller) &&
+                       (gid == UINT32_MAX || gid == current_gid || process_in_group(gid, true)));
 }
 
 static long linux_chown(struct fd_table *table, unsigned cwd, int dirfd, uintptr_t name,
@@ -994,15 +1117,22 @@ static long linux_chown(struct fd_table *table, unsigned cwd, int dirfd, uintptr
     if (result < 0)
         return result;
     if (terminal) {
+        unsigned mode;
+        uint32_t uid, gid;
+        pty_get_permissions(terminal, &mode, &uid, &gid);
+        if (!may_change_owner(uid, gid, owner, group))
+            return -LINUX_EPERM;
         pty_set_permissions(terminal, UINT32_MAX, owner, group);
         return 0;
     }
+    struct store_metadata metadata = store_metadata(path.slot);
+    if (!may_change_owner(metadata.uid, metadata.gid, owner, group))
+        return -LINUX_EPERM;
     if (path.slot == ROOT_SLOT)
         return (!owner || owner == UINT32_MAX) && (!group || group == UINT32_MAX)
             ? 0 : -LINUX_EBUSY;
     if (protected_path(&path))
         return -LINUX_EBUSY;
-    struct store_metadata metadata = store_metadata(path.slot);
     uint32_t uid = owner == UINT32_MAX ? metadata.uid : owner;
     uint32_t gid = group == UINT32_MAX ? metadata.gid : group;
     if (metadata.uid == uid && metadata.gid == gid)
@@ -1041,9 +1171,16 @@ static long linux_utimensat(struct fd_table *table, unsigned cwd, int dirfd, uin
         return -LINUX_EROFS;
     if (protected_path(&path) || path.slot == ROOT_SLOT)
         return -LINUX_EBUSY;
+    struct store_metadata metadata = store_metadata(path.slot);
+    uint32_t uid = process_user_id(true);
+    if (uid && uid != metadata.uid) {
+        if (times[0].nanoseconds != UTIME_NOW || times[1].nanoseconds != UTIME_NOW)
+            return -LINUX_EPERM;
+        if (!linux_store_access(path.slot, 2, true))
+            return -LINUX_EACCES;
+    }
     if (times[1].nanoseconds == UTIME_OMIT)
         return 0;
-    struct store_metadata metadata = store_metadata(path.slot);
     metadata.modified = times[1].nanoseconds == UTIME_NOW ? wall_seconds() : times[1].seconds;
     metadata.nanoseconds = times[1].nanoseconds == UTIME_NOW ? 0 : times[1].nanoseconds;
     return store_set_metadata(path.slot, &metadata) ? 0 : linux_file_result(file_mutation_error());

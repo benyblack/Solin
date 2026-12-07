@@ -211,7 +211,7 @@ static long rename_compare(unsigned slot, uintptr_t expected, size_t size, uint8
     }
     if (size > SOLIN_FILE_COMPARE_LIMIT || (size && !user_range(expected, size, false)))
         return SOLIN_FILE_INVALID;
-    if (slot == NO_SLOT || store_directory(slot) || store_file_size(slot) != size)
+    if (slot == NO_SLOT || store_directory(slot) || store_symlink(slot) || store_file_size(slot) != size)
         return SOLIN_FILE_CHANGED;
     if (store_read_file(slot, scratch, size) != (int)size)
         return SOLIN_FILE_IO;
@@ -266,6 +266,8 @@ static long rename_checked(const struct path *source, const struct path *target,
     if (source->directory_alias || target->directory_alias)
         return SOLIN_FILE_DIRECTORY_ALIAS;
     if (scratch) {
+        if (expected && store_symlink(source->slot))
+            return SOLIN_FILE_INVALID;
         long result = rename_compare(target->slot, expected, size, scratch);
         if (result < 0)
             return result;
@@ -286,7 +288,8 @@ static long rename_checked(const struct path *source, const struct path *target,
             if (parent == source->slot)
                 return SOLIN_FILE_INVALID;
     }
-    return store_rename(source, target) ? 0 : file_mutation_error();
+    bool renamed = scratch && expected ? store_replace_file(source, target) : store_rename(source, target);
+    return renamed ? 0 : file_mutation_error();
 }
 
 long file_rename_paths(const struct path *source, const struct path *target)

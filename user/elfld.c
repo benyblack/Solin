@@ -28,6 +28,9 @@ static struct object objects[MAX_OBJECTS];
 static struct definition globals[MAX_GLOBALS];
 static unsigned nobj, nglobal, ngot;
 static uint64_t got_values[MAX_GOT], got_base;
+/* Keep some input data in the linker's static storage, leaving heap room for the output. */
+static _Alignas(16) unsigned char input_storage[96 * 1024];
+static size_t input_used;
 static uint64_t rx, rw, text_end, data_end, bss_end, stack_top;
 static size_t rw_offset, file_size;
 static unsigned char *image;
@@ -58,6 +61,15 @@ static bool prefix(const char *s, const char *p)
     return !*p;
 }
 
+static void *input_alloc(size_t bytes)
+{
+    size_t start = align_up(input_used, 16);
+    if (bytes > sizeof(input_storage) - start)
+        return user_alloc(bytes);
+    input_used = start + bytes;
+    return input_storage + start;
+}
+
 static bool load(const char *path)
 {
     context = path;
@@ -67,7 +79,7 @@ static bool load(const char *path)
     struct object *o = &objects[nobj++];
     o->path = path;
     o->size = st.size;
-    o->file = user_alloc(st.size);
+    o->file = input_alloc(st.size);
     if (!o->file || file_read(path, o->file, st.size) != st.size) return fail("cannot read object");
     Elf64_Ehdr *e = (void *)o->file;
     if ((e->e_ident[0] != 127 || e->e_ident[1] != 'E' || e->e_ident[2] != 'L' || e->e_ident[3] != 'F') || e->e_ident[EI_CLASS] != ELFCLASS64 ||
@@ -81,7 +93,7 @@ static bool load(const char *path)
     if (names->sh_type != SHT_STRTAB || !range(names->sh_offset, names->sh_size, o->size))
         return fail("bad section string table");
     o->count = e->e_shnum;
-    o->sections = user_alloc(o->count * sizeof(*o->sections));
+    o->sections = input_alloc(o->count * sizeof(*o->sections));
     if (!o->sections) return fail("out of memory");
     unsigned symtab = 0;
     for (unsigned i = 0; i < o->count; ++i) {

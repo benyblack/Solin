@@ -166,6 +166,7 @@ long fd_open_pty_master(struct fd_table *table, unsigned flags)
     struct pty *terminal = pty_create_linux();
     if (!terminal)
         return FD_PTY_FULL;
+    pty_set_permissions(terminal, UINT32_MAX, process_user_id(true), UINT32_MAX);
     *description = (struct fd_description){.kind = PTY_MASTER, .refs = 1, .flags = flags,
                                            .pty = terminal};
     table->entries[fd] = description;
@@ -270,7 +271,7 @@ void fd_close_all(struct fd_table *table)
 }
 
 long fd_open_file_mode(struct fd_table *table, const struct path *path, unsigned flags,
-                       unsigned mode)
+                       unsigned mode, uint32_t uid, uint32_t gid)
 {
     if (store_directory(path->slot))
         return SOLIN_FILE_IS_DIRECTORY;
@@ -287,7 +288,7 @@ long fd_open_file_mode(struct fd_table *table, const struct path *path, unsigned
     unsigned slot = path->slot;
     if (slot == NO_SLOT || (flags & SOLIN_FD_TRUNC)) {
         if (!(mode == STORE_DEFAULT_MODE ? store_write_file(path, "", 0, false, wall_seconds()) :
-              store_open_file(path, mode, wall_seconds())))
+              store_open_file(path, mode, wall_seconds(), uid, gid)))
             return file_mutation_error();
         if (slot == NO_SLOT) {
             struct path created;
@@ -306,7 +307,7 @@ long fd_open_file_mode(struct fd_table *table, const struct path *path, unsigned
 
 long fd_open_file(struct fd_table *table, const struct path *path, unsigned flags)
 {
-    return fd_open_file_mode(table, path, flags, STORE_DEFAULT_MODE);
+    return fd_open_file_mode(table, path, flags, STORE_DEFAULT_MODE, 0, 0);
 }
 
 long fd_open_directory(struct fd_table *table, unsigned slot, unsigned flags)
@@ -1624,6 +1625,8 @@ long fd_linux_socket_syscall(struct fd_table *table, unsigned long call, const u
         if (result < 0)
             return result;
         if (call == LINUX_SYS_BIND) {
+            if (address.port && address.port < 1024 && process_user_id(true))
+                return -LINUX_EACCES;
             result = stream ? tcp_bind(description->tcp, &address) : udp_bind(description->udp, &address);
         } else if (stream) {
             bool pending = !tcp_connect_ready(description->tcp);

@@ -15,11 +15,12 @@ AUTHORIZED = "/root/.ssh/authorized_keys"
 HOST_KEY = "/etc/dropbear/dropbear_ed25519_host_key"
 
 
-def install(volume, assets, public_key, *, check=True):
+def install(volume, assets, public_key, *, dev_key=None, check=True):
+    dev_mount = ["-v", f"{dev_key}:/input/dev_key:ro"] if dev_key else []
     return subprocess.run(DOCKER + ["-v", f"{volume}:/data",
                                    "-v", f"{assets}:/linux-ssh-apps:ro",
                                    "-v", f"{public_key}:/input/authorized_key:ro",
-                                   IMAGE, "install-dropbear"],
+                                   *dev_mount, IMAGE, "install-dropbear"],
                           check=check, capture_output=True, text=True, timeout=60)
 
 
@@ -85,6 +86,17 @@ def check(volume, assets, work):
     rejected = install(volume, assets, malformed, check=False)
     assert rejected.returncode and "one OpenSSH" in rejected.stderr, rejected.stderr
     assert disk_digest(volume) == digest, "Rejected enrollment changed the published disk"
+
+    for dev_key in (malformed, public[1]):
+        rejected = install(volume, assets, public[1], dev_key=dev_key, check=False)
+        assert rejected.returncode and disk_digest(volume) == digest
+    install(volume, assets, public[1], dev_key=public[0])
+    assert extract(volume, "/home/dev/.ssh/authorized_keys") == installed_key(public[0])
+    digest = disk_digest(volume)
+    rejected = install(volume, assets, public[0], check=False)
+    assert rejected.returncode and "distinct keys" in rejected.stderr and disk_digest(volume) == digest
+    install(volume, assets, public[1], dev_key=public[0])
+    assert fingerprint(volume) == initial
 
     with boot(volume) as guest:
         assert "disabled" in guest("svc disable sshd")

@@ -141,6 +141,10 @@ struct supplementary_groups {
     uint32_t ids[LINUX_GROUPS_MAX];
 };
 
+struct process_ids {
+    uint32_t real, effective, saved;
+};
+
 struct process {
     struct user_context context;
     struct fd_table descriptors;
@@ -171,6 +175,7 @@ struct process {
     bool linux_execed;
     unsigned stop_signal, wait_event;
     unsigned cwd, executable, umask;
+    struct process_ids uid, gid;
     struct supplementary_groups supplementary_groups;
     bool blocked, exited, terminal_raw, boot_shell;
     bool service_daemon;
@@ -282,6 +287,41 @@ size_t process_memory_reserved(void)
 static struct process *linux_process(struct process *task)
 {
     return task->thread_leader ? task->thread_leader : task;
+}
+
+uint32_t process_user_id(bool effective)
+{
+    struct process_ids ids = current ? linux_process(current)->uid : (struct process_ids){0};
+    return effective ? ids.effective : ids.real;
+}
+
+uint32_t process_group_id(bool effective)
+{
+    struct process_ids ids = current ? linux_process(current)->gid : (struct process_ids){0};
+    return effective ? ids.effective : ids.real;
+}
+
+bool process_in_group(uint32_t gid, bool effective)
+{
+    if (gid == process_group_id(effective))
+        return true;
+    if (current) {
+        const struct supplementary_groups *list = &linux_process(current)->supplementary_groups;
+        for (unsigned i = 0; i < list->count; ++i)
+            if (gid == list->ids[i])
+                return true;
+    }
+    return false;
+}
+
+bool process_mode_access(unsigned mode, uint32_t owner, uint32_t group,
+                         unsigned mask, bool effective)
+{
+    uint32_t uid = process_user_id(effective);
+    if (!uid)
+        return true;
+    unsigned shift = uid == owner ? 6 : process_in_group(group, effective) ? 3 : 0;
+    return ((mode >> shift) & mask) == mask;
 }
 
 static struct process *linux_memory_process(struct process *task)
@@ -1258,19 +1298,22 @@ bool procfs_process_get(uint64_t pid, struct procfs_process_info *info)
         return p != NULL;
 
     static const char states[] = {'R', 'R', 'S', 'Z'};
+    const struct process *leader = linux_process((struct process *)p);
     *info = (struct procfs_process_info){
         .parent = p->parent, .group = p->group, .session = p->session,
         .foreground_group = foreground_group,
         .started_ms = p->started_ms, .user_ticks = p->user_ticks,
         .system_ticks = p->system_ticks, .cwd = p->cwd, .executable = p->executable,
         .voluntary_switches = p->voluntary_switches, .involuntary_switches = p->involuntary_switches,
+        .uid = {leader->uid.real, leader->uid.effective, leader->uid.saved},
+        .gid = {leader->gid.real, leader->gid.effective, leader->gid.saved},
         .state = states[process_state(p)],
     };
     memcpy(info->name, p->name, sizeof(info->name));
     if (p->exited)
         return true;
 
-    if (linux_process((struct process *)p)->stop_signal)
+    if (leader->stop_signal)
         info->state = 'T';
     const struct pty *terminal = pty_find(p->terminal_id);
     if (terminal) {
@@ -1299,11 +1342,21 @@ bool procfs_process_get(uint64_t pid, struct procfs_process_info *info)
     return true;
 }
 
+bool procfs_process_can_inspect(uint64_t pid)
+{
+    struct process *target = find_process(pid);
+    if (!target || target->exited)
+        return false;
+    uint32_t uid = process_user_id(true);
+    const struct process_ids *ids = &linux_process(target)->uid;
+    return !uid || (uid == ids->real && uid == ids->effective && uid == ids->saved);
+}
+
 long procfs_process_fd_path(uint64_t pid, unsigned fd, char *buffer, size_t count)
 {
-    struct process *process = find_process(pid);
-    if (!process || process->exited)
+    if (!procfs_process_can_inspect(pid))
         return SOLIN_FILE_MISSING;
+    struct process *process = find_process(pid);
     const struct fd_table *table = &linux_process(process)->descriptors;
     struct fd_info info;
     if (fd_get_info(table, fd, &info) < 0)
@@ -1477,8 +1530,11 @@ static uintptr_t load_linux_stack(struct process *process, const struct program 
                                          AUX_PHNUM, program->phnum};
     const uintptr_t random_aux[] = {AUX_RANDOM, random};
     const uintptr_t auxv[] = {AUX_PAGESZ, SOLIN_PAGE_SIZE, AUX_BASE, interpreter_base, AUX_FLAGS, 0,
-                             AUX_ENTRY, program->entry, AUX_UID, 0, AUX_EUID, 0, AUX_GID, 0,
-                             AUX_EGID, 0, AUX_CLKTCK, PROCFS_CLOCK_TICKS, AUX_SECURE, 0, AUX_EXECFN, execfn,
+                             AUX_ENTRY, program->entry, AUX_UID, process->uid.real,
+                             AUX_EUID, process->uid.effective, AUX_GID, process->gid.real,
+                             AUX_EGID, process->gid.effective, AUX_CLKTCK, PROCFS_CLOCK_TICKS,
+                             AUX_SECURE, process->uid.real != process->uid.effective ||
+                                         process->gid.real != process->gid.effective, AUX_EXECFN, execfn,
                              AUX_NULL, 0};
     size_t phdr_bytes = program->phdr ? sizeof(program_headers) : 0;
     size_t random_bytes = random ? sizeof(random_aux) : 0;
@@ -1630,8 +1686,13 @@ static long resolve_script(const uint8_t *data, unsigned size, char line[SCRIPT_
         return SOLIN_FILE_NAME_TOO_LONG;
 
     struct path path;
-    if (process_follow(interpreter, false, &path) || path.slot == NO_SLOT)
+    if (process_user_id(true)) {
+        long result = linux_executable_name(linux_process(current)->cwd, interpreter, &path);
+        if (result < 0)
+            return result == -LINUX_EACCES ? SOLIN_PROCESS_EXEC_DENIED : SOLIN_FILE_MISSING;
+    } else if (process_follow(interpreter, false, &path) || path.slot == NO_SLOT) {
         return SOLIN_FILE_MISSING;
+    }
     unsigned prefix = *option ? 3 : 2;
     unsigned tail = *argc ? *argc - 1 : 0;
     if (prefix + tail > EXEC_ARG_MAX)
@@ -1681,6 +1742,8 @@ static long load_process_image(struct process *process, unsigned slot, unsigned 
     struct program program;
     if (!program_parse(staging, size, &program))
         return executable ? SOLIN_FILE_BAD_EXECUTABLE : SOLIN_PROCESS_NOT_EXECUTABLE;
+    if (program.abi == PROGRAM_SOLIN && process->uid.effective)
+        return SOLIN_PROCESS_EXEC_DENIED;
     if (program.abi == PROGRAM_SOLIN &&
         (depth || (!executable && !explicit_mode) || size > PROGRAM_MAX))
         return SOLIN_PROCESS_NOT_EXECUTABLE;
@@ -1704,8 +1767,14 @@ static long load_process_image(struct process *process, unsigned slot, unsigned 
     uintptr_t mmap_start = program.base + LINUX_MMAP_OFFSET;
     if (program.interpreter) {
         struct path path;
-        if (store_follow_at(ROOT_SLOT, program.interpreter, false, &path) || path.slot == NO_SLOT)
+        if (process_user_id(true)) {
+            long result = linux_executable_name(ROOT_SLOT, program.interpreter, &path);
+            if (result < 0)
+                return result == -LINUX_EACCES ? SOLIN_PROCESS_EXEC_DENIED : SOLIN_FILE_MISSING;
+        } else if (store_follow_at(ROOT_SLOT, program.interpreter, false, &path) ||
+                   path.slot == NO_SLOT) {
             return SOLIN_FILE_MISSING;
+        }
         if (store_package_trial_blocks_program(path.slot))
             return SOLIN_FILE_BUSY;
         if (store_directory(path.slot))
@@ -1774,6 +1843,9 @@ static long spawn_program(unsigned slot, unsigned argc, const char *const argv[]
     if (!process)
         return SOLIN_PROCESS_FULL;
 
+    struct process *parent = current ? linux_process(current) : NULL;
+    process->uid = parent ? parent->uid : (struct process_ids){0};
+    process->gid = parent ? parent->gid : (struct process_ids){0};
     long result = load_process_image(process, slot, argc, argv, 0, NULL, false, name);
     if (result < 0)
         return result;
@@ -2001,6 +2073,8 @@ static long linux_clone(const struct user_context *frame)
         .in_signal_handler = current->in_signal_handler,
         .cwd = leader->cwd,
         .umask = leader->umask,
+        .uid = leader->uid,
+        .gid = leader->gid,
         .executable = leader->executable,
         .terminal_raw = leader->terminal_raw,
         .argv_start = leader->argv_start,
@@ -2163,7 +2237,7 @@ static long linux_execve(struct user_context *frame)
         return -LINUX_EBUSY;
     uintptr_t name = frame->x[0];
     struct path path;
-    long result = linux_executable_path(&current->descriptors, current->cwd, name, &path);
+    long result = linux_executable_path(current->cwd, name, &path);
     if (result < 0)
         return result;
 
@@ -2181,6 +2255,8 @@ static long linux_execve(struct user_context *frame)
     if (result < 0)
         return linux_exec_error(result);
 
+    current->uid.saved = current->uid.effective;
+    current->gid.saved = current->gid.effective;
     memcpy(current->name, store_files()[path.slot].name, sizeof(current->name));
     current->linux_execed = true;
     fd_close_on_exec(&current->descriptors);
@@ -2625,7 +2701,7 @@ static long linux_terminal_ioctl(int fd, unsigned command, uintptr_t address)
         if (leader->terminal_id)
             return -LINUX_EPERM;
         if (pty_session(terminal)) {
-            if (address != 1)
+            if (address != 1 || leader->uid.effective)
                 return -LINUX_EPERM;
             process_pty_detach(terminal);
         }
@@ -3214,7 +3290,11 @@ static long linux_kill(int32_t selector, unsigned signal, bool thread)
         if (!linux_kill_target(target, leader, selector))
             continue;
         struct process *process = linux_process(target);
-        if (signal && (process->abi != PROGRAM_LINUX || process->pid == 1 || process->pid == service_manager)) {
+        bool foreign_uid = leader->uid.effective &&
+            leader->uid.effective != process->uid.real && leader->uid.effective != process->uid.saved &&
+            leader->uid.real != process->uid.real && leader->uid.real != process->uid.saved;
+        if (foreign_uid ||
+            (signal && (process->abi != PROGRAM_LINUX || process->pid == 1 || process->pid == service_manager))) {
             denied = true;
             continue;
         }
@@ -3287,6 +3367,8 @@ static long linux_supplementary_groups(struct process *leader, bool set, int32_t
     if (count < 0 || (set && count > LINUX_GROUPS_MAX))
         return -LINUX_EINVAL;
     if (set) {
+        if (leader->uid.effective)
+            return -LINUX_EPERM;
         size_t bytes = count * sizeof(list->ids[0]);
         if (bytes && !user_range(groups, bytes, false))
             return -LINUX_EFAULT;
@@ -3308,6 +3390,69 @@ static long linux_supplementary_groups(struct process *leader, bool set, int32_t
     return list->count;
 }
 
+static bool matching_id(const struct process_ids *ids, uint32_t id)
+{
+    return id == ids->real || id == ids->effective || id == ids->saved;
+}
+
+static long linux_set_id(struct process_ids *ids, uint32_t id, bool privileged)
+{
+    if (id == UINT32_MAX)
+        return -LINUX_EINVAL;
+    if (privileged)
+        *ids = (struct process_ids){id, id, id};
+    else if (id == ids->real || id == ids->saved)
+        ids->effective = id;
+    else
+        return -LINUX_EPERM;
+    return 0;
+}
+
+static long linux_set_re_ids(struct process_ids *ids, uint32_t real, uint32_t effective,
+                              bool privileged)
+{
+    if (!privileged &&
+        ((real != UINT32_MAX && real != ids->real && real != ids->effective) ||
+         (effective != UINT32_MAX && !matching_id(ids, effective))))
+        return -LINUX_EPERM;
+    bool save = real != UINT32_MAX || (effective != UINT32_MAX && effective != ids->real);
+    if (real != UINT32_MAX)
+        ids->real = real;
+    if (effective != UINT32_MAX)
+        ids->effective = effective;
+    if (save)
+        ids->saved = ids->effective;
+    return 0;
+}
+
+static long linux_set_res_ids(struct process_ids *ids, uint32_t real, uint32_t effective,
+                               uint32_t saved, bool privileged)
+{
+    if (!privileged &&
+        ((real != UINT32_MAX && !matching_id(ids, real)) ||
+         (effective != UINT32_MAX && !matching_id(ids, effective)) ||
+         (saved != UINT32_MAX && !matching_id(ids, saved))))
+        return -LINUX_EPERM;
+    if (real != UINT32_MAX)
+        ids->real = real;
+    if (effective != UINT32_MAX)
+        ids->effective = effective;
+    if (saved != UINT32_MAX)
+        ids->saved = saved;
+    return 0;
+}
+
+static long linux_get_res_ids(const struct process_ids *ids, const uint64_t addresses[3])
+{
+    const uint32_t values[] = {ids->real, ids->effective, ids->saved};
+    for (unsigned i = 0; i < 3; ++i) {
+        if (!user_range(addresses[i], sizeof(values[i]), true))
+            return -LINUX_EFAULT;
+        memcpy((void *)addresses[i], &values[i], sizeof(values[i]));
+    }
+    return 0;
+}
+
 static long linux_runtime_call(struct user_context *frame)
 {
     const uint64_t *a = frame->x;
@@ -3321,6 +3466,11 @@ static long linux_runtime_call(struct user_context *frame)
     case LINUX_SYS_GETRLIMIT:
         return a[1] ? linux_prlimit(0, a[0], 0, a[1]) : -LINUX_EFAULT;
     case LINUX_SYS_PRLIMIT64: return linux_prlimit(a[0], a[1], a[2], a[3]);
+    case LINUX_SYS_PRCTL:
+        // Solin has no process tracing or core dumps and always runs undumpable.
+        if (a[0] == LINUX_PR_GET_DUMPABLE || (a[0] == LINUX_PR_SET_DUMPABLE && a[1] == 0))
+            return 0;
+        return -LINUX_EINVAL;
     case LINUX_SYS_GETPID:
         return leader->pid;
     case LINUX_SYS_GETTID:
@@ -3362,20 +3512,22 @@ static long linux_runtime_call(struct user_context *frame)
             release_foreground(group);
         return leader->session;
     }
-    case LINUX_SYS_GETUID:
-    case LINUX_SYS_GETEUID:
-    case LINUX_SYS_GETGID:
-    case LINUX_SYS_GETEGID:
-        return 0; /* Solin is single-user. */
-    case LINUX_SYS_SETUID:
-    case LINUX_SYS_SETGID:
-        return (uint32_t)a[0] ? -LINUX_EPERM : 0;
+    case LINUX_SYS_GETUID: return leader->uid.real;
+    case LINUX_SYS_GETEUID: return leader->uid.effective;
+    case LINUX_SYS_GETGID: return leader->gid.real;
+    case LINUX_SYS_GETEGID: return leader->gid.effective;
+    case LINUX_SYS_SETUID: return linux_set_id(&leader->uid, a[0], !leader->uid.effective);
+    case LINUX_SYS_SETGID: return linux_set_id(&leader->gid, a[0], !leader->uid.effective);
+    case LINUX_SYS_SETREUID:
+        return linux_set_re_ids(&leader->uid, a[0], a[1], !leader->uid.effective);
+    case LINUX_SYS_SETREGID:
+        return linux_set_re_ids(&leader->gid, a[0], a[1], !leader->uid.effective);
     case LINUX_SYS_SETRESUID:
+        return linux_set_res_ids(&leader->uid, a[0], a[1], a[2], !leader->uid.effective);
     case LINUX_SYS_SETRESGID:
-        for (unsigned i = 0; i < 3; ++i)
-            if ((uint32_t)a[i] && (uint32_t)a[i] != UINT32_MAX)
-                return -LINUX_EPERM;
-        return 0;
+        return linux_set_res_ids(&leader->gid, a[0], a[1], a[2], !leader->uid.effective);
+    case LINUX_SYS_GETRESUID: return linux_get_res_ids(&leader->uid, a);
+    case LINUX_SYS_GETRESGID: return linux_get_res_ids(&leader->gid, a);
     case LINUX_SYS_GETGROUPS:
     case LINUX_SYS_SETGROUPS:
         return linux_supplementary_groups(leader, a[8] == LINUX_SYS_SETGROUPS, a[0], a[1]);
@@ -3477,7 +3629,18 @@ static long linux_dispatch(struct user_context *frame)
             return error;
         error = linux_disk_path(&leader->descriptors, leader->cwd, (int)frame->x[2],
                                 frame->x[3], &destination, false);
-        return error < 0 ? error : linux_file_result(file_rename_paths(&source, &destination));
+        if (error < 0)
+            return error;
+        error = linux_mutation_access(&source);
+        if (error < 0)
+            return error;
+        error = linux_mutation_access(&destination);
+        if (error < 0)
+            return error;
+        if (source.parent != destination.parent && store_directory(source.slot) &&
+            !linux_store_access(source.slot, 2, true))
+            return -LINUX_EACCES;
+        return linux_file_result(file_rename_paths(&source, &destination));
     }
     case LINUX_SYS_UMASK: {
         unsigned previous = leader->umask;
@@ -3514,6 +3677,9 @@ static long dispatch(struct user_context *frame)
 {
     if (current->abi == PROGRAM_LINUX)
         return linux_dispatch(frame);
+    /* Native calls can manage services, devices and the raw filesystem. */
+    if (current->uid.effective)
+        return -LINUX_EPERM;
 
     unsigned long call = frame->x[8];
     uintptr_t a0 = frame->x[0], a1 = frame->x[1], a2 = frame->x[2], a3 = frame->x[3];

@@ -44,6 +44,17 @@ if [ ! -f "$key" ] || [ -L "$key" ]; then
 fi
 /bin/busybox chmod 600 "$key"
 
+# A disk can boot an older guest-built or rollback kernel. Keep root access
+# available there and enable the second account only after an actual uid drop.
+group=root
+if [ -f "$config/dev-enabled" ]; then
+    if [ "$(/bin/busybox su -s /bin/dash dev -c '/bin/busybox id -u')" = 1000 ]; then
+        group=dev
+    else
+        echo 'sshd: This kernel cannot switch to dev. Serving root only.' >&2
+    fi
+fi
+
 # Leave argv slots for Dropbear to re-exec its session child.
-exec /bin/dropbear -FEsjkm -G root -p 0.0.0.0:22 \
+exec /bin/dropbear -FEsjkm -G "$group" -p 0.0.0.0:22 \
     -P "$config/dropbear.pid" -r "$key"

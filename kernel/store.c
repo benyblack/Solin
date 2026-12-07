@@ -505,6 +505,13 @@ struct store_metadata store_metadata(unsigned slot)
     return metadata;
 }
 
+unsigned store_permissions(unsigned slot, struct store_metadata metadata)
+{
+    if (metadata.mode != STORE_DEFAULT_MODE)
+        return metadata.mode;
+    return store_directory(slot) || store_executable(slot) ? 0755 : 0644;
+}
+
 bool store_symlink(unsigned slot)
 {
     return slot < FILE_COUNT && entry_extension(&store_files()[slot]).symlink;
@@ -547,8 +554,9 @@ static unsigned child(unsigned parent, const char *name)
     return mounted ? namespace_child(&namespaces[active], parent, name) : NO_SLOT;
 }
 
-const char *store_walk_at(unsigned directory, const char *name, bool allow_directory_suffix,
-                          bool follow, struct path *path, const char **suffix)
+const char *store_walk_at_checked(unsigned directory, const char *name, bool allow_directory_suffix,
+                                  bool follow, struct path *path, const char **suffix,
+                                  bool (*search)(unsigned, bool), bool effective)
 {
     *suffix = NULL;
     if (!*name)
@@ -557,7 +565,7 @@ const char *store_walk_at(unsigned directory, const char *name, bool allow_direc
         directory = ROOT_SLOT;
     *path = (struct path){.parent = directory, .slot = directory};
     /* Preserve exact spellings of old flat names, including embedded slashes. */
-    if (directory == ROOT_SLOT) {
+    if (directory == ROOT_SLOT && !search) {
         unsigned old = child(ROOT_SLOT, name);
         if (old != NO_SLOT) {
             path->slot = old;
@@ -570,6 +578,8 @@ const char *store_walk_at(unsigned directory, const char *name, bool allow_direc
     while (*name) {
         if (*name == '/') { ++name; continue; }
         directory = path->slot;
+        if (search && !search(directory, effective))
+            return STORE_SEARCH_DENIED;
         size_t length = 0;
         while (*name && *name != '/') {
             if (length == NAME_SIZE - 1)
@@ -604,6 +614,13 @@ const char *store_walk_at(unsigned directory, const char *name, bool allow_direc
         memcpy(path->name, store_files()[path->slot].name, NAME_SIZE);
     }
     return NULL;
+}
+
+const char *store_walk_at(unsigned directory, const char *name, bool allow_directory_suffix,
+                          bool follow, struct path *path, const char **suffix)
+{
+    return store_walk_at_checked(directory, name, allow_directory_suffix, follow, path,
+                                 suffix, NULL, true);
 }
 
 static const char *resolve_at(unsigned directory, const char *name, bool allow_directory_suffix,
@@ -1041,11 +1058,18 @@ bool store_remove(unsigned slot)
     return false;
 }
 
-bool store_rename(const struct path *source, const struct path *destination)
+static bool write_metadata(struct namespace_state *ns, unsigned slot,
+                           const struct store_metadata *metadata);
+
+static bool rename_entry(const struct path *source, const struct path *destination,
+                         bool preserve_permissions)
 {
     out_of_space = false;
     unsigned from = source->slot, to = destination->slot;
     if (from >= FILE_COUNT || !valid_target(source) || !valid_target(destination))
+        return false;
+    if (preserve_permissions &&
+        (to >= FILE_COUNT || store_directory(from) || store_symlink(from) || store_symlink(to)))
         return false;
     if (from == to)
         return true;
@@ -1059,6 +1083,15 @@ bool store_rename(const struct path *source, const struct path *destination)
     struct namespace_state *ns = edit();
     if (!ns)
         return false;
+    if (preserve_permissions) {
+        struct store_metadata existing = store_metadata(to);
+        struct store_metadata replacement = store_metadata(from);
+        replacement.mode = store_permissions(to, existing);
+        replacement.uid = existing.uid;
+        replacement.gid = existing.gid;
+        if (!write_metadata(ns, from, &replacement))
+            return false;
+    }
     if (to < FILE_COUNT) {
         if (!stage_unlink(to))
             return false;
@@ -1072,6 +1105,16 @@ bool store_rename(const struct path *source, const struct path *destination)
     if (to < FILE_COUNT)
         cancel_unlink(to);
     return false;
+}
+
+bool store_rename(const struct path *source, const struct path *destination)
+{
+    return rename_entry(source, destination, false);
+}
+
+bool store_replace_file(const struct path *source, const struct path *destination)
+{
+    return rename_entry(source, destination, true);
 }
 
 bool store_exchange_children(unsigned live, unsigned saved, unsigned next, unsigned marker,
@@ -1218,7 +1261,8 @@ static bool stage_payload(struct extent *e, const uint8_t *buffer)
     return save_map(e);
 }
 
-bool store_create_symlink(const struct path *path, const char *target, uint32_t now)
+bool store_create_symlink(const struct path *path, const char *target, uint32_t now,
+                          uint32_t uid, uint32_t gid)
 {
     unsigned size = strlen(target);
     out_of_space = false;
@@ -1230,12 +1274,15 @@ bool store_create_symlink(const struct path *path, const char *target, uint32_t 
     if (!ns || !stage_payload(&extent, (const uint8_t *)target) ||
         !set_entry(ns, path->parent, path->name, slot, "", false, extent, true, now))
         return false;
-    const struct store_metadata metadata = {.mode = 0777, .modified = now, .symlink = true};
+    const struct store_metadata metadata = {
+        .mode = 0777, .modified = now, .uid = uid, .gid = gid, .symlink = true,
+    };
     set_metadata(ns, slot, &metadata);
     return publish(ns, slot, NO_SLOT);
 }
 
-bool store_create_directory(const struct path *path, unsigned mode, uint32_t now)
+bool store_create_directory(const struct path *path, unsigned mode, uint32_t now,
+                            uint32_t uid, uint32_t gid)
 {
     out_of_space = false;
     if (!valid_target(path) || path->slot != NO_SLOT)
@@ -1245,19 +1292,14 @@ bool store_create_directory(const struct path *path, unsigned mode, uint32_t now
     if (!ns || !set_entry(ns, path->parent, path->name, slot, "", true,
                          (struct extent){0}, false, now))
         return false;
-    const struct store_metadata metadata = {.mode = mode, .modified = now};
+    const struct store_metadata metadata = {.mode = mode, .modified = now, .uid = uid, .gid = gid};
     set_metadata(ns, slot, &metadata);
     return publish(ns, slot, NO_SLOT);
 }
 
-bool store_set_metadata(unsigned slot, const struct store_metadata *metadata)
+static bool write_metadata(struct namespace_state *ns, unsigned slot,
+                           const struct store_metadata *metadata)
 {
-    out_of_space = false;
-    if (slot >= FILE_COUNT || !store_files()[slot].name[0])
-        return false;
-    struct namespace_state *ns = edit();
-    if (!ns)
-        return false;
     unsigned length = strlen(ns->files[slot].text);
     if (length >= ENTRY_EXTENSION_OFFSET) {
         struct extent extent = {.size = length};
@@ -1268,7 +1310,16 @@ bool store_set_metadata(unsigned slot, const struct store_metadata *metadata)
         memset(ns->files[slot].text, 0, LINE_SIZE);
     }
     set_metadata(ns, slot, metadata);
-    return publish(ns, slot, NO_SLOT);
+    return true;
+}
+
+bool store_set_metadata(unsigned slot, const struct store_metadata *metadata)
+{
+    out_of_space = false;
+    if (slot >= FILE_COUNT || !store_files()[slot].name[0])
+        return false;
+    struct namespace_state *ns = edit();
+    return ns && write_metadata(ns, slot, metadata) && publish(ns, slot, NO_SLOT);
 }
 
 static const char package_marker[] = ".solin-packages";
@@ -2325,13 +2376,22 @@ static bool write_file(const struct path *path, unsigned slot, const void *buffe
     if (!ns || !stage_payload(&extent, buffer))
         return false;
     unsigned old = path->slot;
+    if (!set_entry(ns, path->parent, path->name, slot, "", false, extent, !executable, now))
+        return false;
+    if (old < FILE_COUNT && !executable && !store_program_size(old)) {
+        struct store_metadata metadata = store_metadata(old);
+        if (!metadata.symlink && (metadata.uid || metadata.gid || metadata.mode != STORE_DEFAULT_MODE)) {
+            metadata.modified = now;
+            metadata.nanoseconds = 0;
+            set_metadata(ns, slot, &metadata);
+        }
+    }
     if (old == slot || old >= FILE_COUNT)
-        return put(ns, path, slot, "", false, extent, !executable, now);
+        return publish(ns, slot, NO_SLOT);
     if (!stage_unlink(old))
         return false;
     clear_entry(ns, old);
-    if (set_entry(ns, path->parent, path->name, slot, "", false, extent, !executable, now) &&
-        publish(ns, old, slot))
+    if (publish(ns, old, slot))
         return true;
     cancel_unlink(old);
     return false;
@@ -2362,7 +2422,7 @@ bool store_write_file(const struct path *path, const void *buffer, unsigned size
     return write_file_mode(path, buffer, size, executable, false, now);
 }
 
-bool store_open_file(const struct path *path, unsigned mode, uint32_t now)
+bool store_open_file(const struct path *path, unsigned mode, uint32_t now, uint32_t uid, uint32_t gid)
 {
     out_of_space = false;
     if (!valid_target(path) || store_directory(path->slot) || store_symlink(path->slot))
@@ -2373,7 +2433,7 @@ bool store_open_file(const struct path *path, unsigned mode, uint32_t now)
                          (struct extent){0}, true, now))
         return false;
     struct store_metadata metadata = path->slot == NO_SLOT
-        ? (struct store_metadata){.mode = mode} : store_metadata(path->slot);
+        ? (struct store_metadata){.mode = mode, .uid = uid, .gid = gid} : store_metadata(path->slot);
     if (path->slot != NO_SLOT && metadata.mode == STORE_DEFAULT_MODE)
         metadata.mode = store_executable(slot) ? 0755 : 0644;
     metadata.modified = now;

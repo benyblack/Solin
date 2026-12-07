@@ -46,8 +46,9 @@ long file_copy(const char *from, const char *to);
 /* Rename replaces the exact destination atomically. Check returns the count
    of allocated filesystem blocks, or a negative error on inconsistency. */
 long file_rename(const char *from, const char *to);
-/* Rename if the target matches the expected file (up to SOLIN_FILE_COMPARE_LIMIT).
-   A null expected pointer requires an absent target. */
+/* Replace a file whose content matches expected (up to SOLIN_FILE_COMPARE_LIMIT),
+   retaining its mode and owner and using the replacement's modification time.
+   A null expected pointer requires an absent target and performs an ordinary rename. */
 long file_rename_if(const char *from, const char *to, const void *expected, unsigned long size);
 /* Publish a data file atomically, rejecting destinations within the service data root. */
 long service_archive_write(const char *destination, const void *data, unsigned long size,

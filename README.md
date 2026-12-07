@@ -21,7 +21,7 @@ solin# poweroff
 
 ## SSH from your Mac
 
-Solin can boot an SSH server and accept a Mac OpenSSH client before anyone touches its console. To set up a separate disk, run these commands on the Mac. The installer enrolls the public key for the guest's single `root` account.
+Solin can boot an SSH server and accept a Mac OpenSSH client before anyone touches its console. To set up a separate disk, run these commands on the Mac. The installer enrolls the public key for the guest’s `root` account. You can also enroll a separate key for an unprivileged `dev` account.
 
 ```sh
 export SOLIN_VOLUME=solin-ssh-data
@@ -42,7 +42,63 @@ The login shell is Dash. Run `htop`, resize the terminal, use the arrows to sele
 
 Each disk generates its own Ed25519 host key inside Solin and keeps it across reboots. Use `svc status sshd` to see the service state and `svc log sshd` to read its log. To turn it off now and on future boots, run `svc stop sshd` and `svc disable sshd`. Running `make install-dropbear` again on the stopped disk replaces the authorized client key and enables the service. Custom client keys can be selected with `ssh -i path/to/private_key` on the Mac.
 
-To reproduce the three milestones on private factory and guest-built disks, run `make build` and then `uv run tests/ssh.py`. The test uses port 2222 by default. Pass `--port 2223` if it is in use. It checks native `uname`, key rejection, command exit status, interactive stock htop, and a cold boot with a pinned host key and a persistent file. `python3 tests/ssh_provision.py` also checks key replacement, file permissions, and service disablement.
+### Enroll a developer account
+
+Create a separate key for `dev` on the Mac. With the VM stopped and the same `SOLIN_VOLUME` exported, install both accounts. Install Git as well to host repositories on this disk.
+
+```sh
+ssh-keygen -t ed25519 -f "$HOME/.ssh/solin-dev"
+make install-dropbear SSH_PUBLIC_KEY="$HOME/.ssh/id_ed25519.pub" DEV_SSH_PUBLIC_KEY="$HOME/.ssh/solin-dev.pub"
+make install-git
+make gui SOLIN_SSH_PORT=2222
+```
+
+The `dev` shell starts in `/home/dev` with UID and GID 1000. Use Linux commands such as `busybox ls`, `busybox cat`, and `git` there. Native Solin programs currently require root. SolinFS checks ownership, directory traversal, reads, and writes in the kernel. Shell and SFTP sessions have the same access to files. Only root can read the SSH server’s host private key or enter root’s home directory. Reinstalling with both keys updates both enrollments. Supplying only the root key retains the existing dev enrollment.
+
+### Copy a file through the graphical Editor
+
+In a fresh working directory on the Mac, create a private journal and upload it using stock `scp`. The final colon selects the remote account’s home directory.
+
+```sh
+printf '%s' 'Journal from Mac' > journal.txt
+chmod 600 journal.txt
+scp -i "$HOME/.ssh/solin-dev" -P 2222 journal.txt dev@127.0.0.1:
+```
+
+Open **Files and Editor → home → dev → journal.txt**. Add a second line, type `Saved in Solin`, and save. The saved file keeps its dev ownership and mode 0600. Download the edit under a new name. The interactive Mac `sftp` client works on the same port.
+
+```sh
+scp -i "$HOME/.ssh/solin-dev" -P 2222 dev@127.0.0.1:journal.txt journal-returned.txt
+cat journal-returned.txt
+sftp -i "$HOME/.ssh/solin-dev" -P 2222 dev@127.0.0.1
+```
+
+![Solin Editor showing journal.txt with the Mac's first line and the second line saved in the guest](docs/ssh-journal.png)
+
+### Host a Git repository
+
+From another Mac terminal, run the following in a local Git repository with at least one commit. The guest stores the bare repository on its SolinFS disk.
+
+```sh
+ssh -i "$HOME/.ssh/solin-dev" -o IdentitiesOnly=yes -p 2222 dev@127.0.0.1 'git init --bare --initial-branch=main /home/dev/project.git'
+export GIT_SSH_COMMAND='ssh -i ~/.ssh/solin-dev -o IdentitiesOnly=yes'
+url=ssh://dev@127.0.0.1:2222/home/dev/project.git
+git push "$url" HEAD:refs/heads/main
+git clone "$url" solin-checkout
+```
+
+To reproduce the SSH milestones, run `make build` and the following tests. The first four commands use temporary keys and disks, run on factory and guest-built Solin, and accept a `--port` option.
+
+```sh
+uv run tests/ssh.py
+uv run tests/ssh_transfer.py --screenshots /tmp/solin-ssh-screens
+uv run tests/ssh_git.py
+uv run tests/ssh_users.py
+python3 tests/ssh_provision.py
+python3 tests/linux_credentials.py
+```
+
+The transfer test compares the edited journal and a 1,048,593-byte binary on both ends. The Git test compares both branches, their commits, an annotated tag, and binary contents after a cold boot. The account tests check separate keys, file permissions, persisted ownership, and access through SSH and SFTP.
 
 ## Run the graphical desktop
 
@@ -1108,7 +1164,7 @@ Updates write changed blocks before publishing a checksummed checkpoint. Two alt
 
 `make run` and `make install` use the Docker volume `solin-data`. Files survive reboot, shutdown, and image rebuilds. To use a separate disk, pass the same `SOLIN_VOLUME=solin-second` to both targets.
 
-The launcher converts earlier disk formats offline, including the previous 64-entry filesystem. It migrates into a temporary image and replaces the original after conversion and installation succeed. Upgrades refresh recognized stock tools and sources, preserve user replacements and deletions, and add the SDK and userland sources. When the confirmed kernel and any previous kernel are recognized factory versions, the launcher can stage the new kernel for a trial boot from either slot. It saves the complete pre-upgrade disk before rotating those slots. For a release 29 disk the backup is `/data/solin-before-v30.img`. For a release 28 disk the backup is `/data/solin-before-v29.img`. For a release 26 or 27 disk the backup is `/data/solin-before-v28.img`. The backup for a release 25 disk is `/data/solin-before-v26.img`. Earlier disks use `/data/solin-before-v25.img`. Custom kernels, pending trials and guest-managed releases keep their existing boot selection. Release 30 updates the factory kernel, native desktop applications, and guest-build sources for font rendering and saved text size. Release 31 refreshes the desktop and its font sources on existing factory disks, keeping the release 30 kernel and the saved text-size setting. Release 32 adds the kernel support for SSH sessions and a boot-time address for the launcher’s SSH network. Upgrading a recognized release 30 or 31 factory kernel saves the old disk at `/data/solin-before-v32.img`.
+The launcher converts earlier disk formats offline, including the previous 64-entry filesystem. It migrates into a temporary image and replaces the original after conversion and installation succeed. Upgrades refresh recognized stock tools and sources, preserve user replacements and deletions, and add the SDK and userland sources. When the confirmed kernel and any previous kernel are recognized factory versions, the launcher can stage the new kernel for a trial boot from either slot. It saves the complete pre-upgrade disk before rotating those slots. For a release 29 disk the backup is `/data/solin-before-v30.img`. For a release 28 disk the backup is `/data/solin-before-v29.img`. For a release 26 or 27 disk the backup is `/data/solin-before-v28.img`. The backup for a release 25 disk is `/data/solin-before-v26.img`. Earlier disks use `/data/solin-before-v25.img`. Custom kernels, pending trials and guest-managed releases keep their existing boot selection. Release 30 updates the factory kernel, native desktop applications, and guest-build sources for font rendering and saved text size. Release 31 refreshes the desktop and its font sources on existing factory disks, keeping the release 30 kernel and the saved text-size setting. Release 32 adds the kernel support for SSH sessions and a boot-time address for the launcher’s SSH network. Upgrading a recognized release 30 or 31 factory kernel saves the old disk at `/data/solin-before-v32.img`. Release 33 adds the SFTP and user credential support and updates the guest linker for the larger kernel. A recognized release 32 factory kernel gets a trial upgrade with a backup at `/data/solin-before-v33.img`. Re-run `make install-dropbear` on a stopped SSH disk to install the SFTP executable and updated service script. On a managed disk, boot the rebuilt release 33 kernel to enable dev access.
 
 ## How it boots
 

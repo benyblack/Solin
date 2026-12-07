@@ -4,7 +4,9 @@
 #include "program.h"
 #include "slots.h"
 #include "store.h"
+#include <errno.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
@@ -175,6 +177,43 @@ static bool inside_boot_tree(const struct path *path)
     return !strcmp(name, "boot");
 }
 
+/* Offline enrollment must never follow a link when setting an account's owner. */
+static int file_permissions(const char *name, const char *attributes)
+{
+    struct path path;
+    const char *suffix;
+    const char *reason = store_walk_at(ROOT_SLOT, name, false, false, &path, &suffix);
+    if (reason || suffix || path.slot == ROOT_SLOT)
+        return error("Choose a path with ordinary parent directories.");
+    if (path.slot == NO_SLOT)
+        return 3;
+    struct store_metadata metadata = store_metadata(path.slot);
+    if (!attributes) {
+        printf("%s %u:%u:%03o\n", metadata.symlink ? "link" : store_directory(path.slot) ? "dir" : "file",
+               metadata.uid, metadata.gid, store_permissions(path.slot, metadata));
+        return 0;
+    }
+    unsigned long fields[3];
+    if (metadata.symlink || inside_boot_tree(&path) || store_package_protected(&path) ||
+        strspn(attributes, "0123456789:") != strlen(attributes))
+        return error("Choose an ordinary unmanaged entry and supply UID:GID:MODE.");
+    for (unsigned i = 0; i < 3; ++i) {
+        char *end;
+        errno = 0;
+        fields[i] = strtoul(attributes, &end, i == 2 ? 8 : 10);
+        if (errno || end == attributes || fields[i] > (i == 2 ? 0777u : UINT32_MAX - 1) ||
+            *end != (i == 2 ? '\0' : ':'))
+            return error("Supply numeric UID:GID:MODE with mode in octal.");
+        if (i < 2)
+            attributes = end + 1;
+    }
+    metadata.uid = fields[0];
+    metadata.gid = fields[1];
+    metadata.mode = fields[2];
+    return store_set_metadata(path.slot, &metadata) && fclose(disk) == 0
+        ? 0 : error("Cannot update permissions.");
+}
+
 int main(int argc, char **argv)
 {
     if (argc >= 2 && strcmp(argv[1], "create") == 0 && (argc == 3 || argc == 4))
@@ -188,7 +227,8 @@ int main(int argc, char **argv)
     bool boot_install = argc == 4 && strcmp(argv[1], "boot-install") == 0;
     bool boot_seed_image = argc == 4 && strcmp(argv[1], "boot-seed") == 0;
     bool extract = strcmp(argv[1], "extract") == 0;
-    disk = fopen(argv[2], check || release || extract || status || upgrade_slot ? "rb" : "r+b");
+    bool attributes = argc == 4 && strcmp(argv[1], "stat") == 0;
+    disk = fopen(argv[2], check || release || extract || attributes || status || upgrade_slot ? "rb" : "r+b");
     if (!disk || fseek(disk, 0, SEEK_END) != 0)
         return error("Cannot open disk.");
     disk_bytes = ftell(disk);
@@ -206,6 +246,8 @@ int main(int argc, char **argv)
         return boot_status();
     if (!store_load())
         return error("Unrecognized or damaged disk.");
+    if (attributes || (argc == 5 && strcmp(argv[1], "set-permissions") == 0))
+        return file_permissions(argv[3], attributes ? NULL : argv[4]);
     if (boot_install || boot_seed_image)
         return install_kernel(argv[3], boot_seed_image);
     if (check) {
@@ -219,7 +261,7 @@ int main(int argc, char **argv)
         return 0;
     }
     if (argc == 3 && strcmp(argv[1], "mark-release") == 0)
-        return store_set_system_release(32) && fclose(disk) == 0 ? 0 : error("Cannot mark system release.");
+        return store_set_system_release(33) && fclose(disk) == 0 ? 0 : error("Cannot mark system release.");
     if (argc == 5 && strcmp(argv[1], "rename") == 0)
         return rename_file(argv[3], argv[4]);
     bool symlink = strcmp(argv[1], "symlink") == 0;
@@ -251,7 +293,7 @@ int main(int argc, char **argv)
         }
         if (inside_boot_tree(&path) || store_package_protected(&path))
             return error("Choose a link outside the boot tree and installed packages.");
-        return store_create_symlink(&path, target, (uint32_t)time(NULL)) && fclose(disk) == 0
+        return store_create_symlink(&path, target, (uint32_t)time(NULL), 0, 0) && fclose(disk) == 0
             ? 0 : error("Cannot create symlink.");
     }
     if (install_file && (inside_boot_tree(&path) || store_program_size(path.slot)))

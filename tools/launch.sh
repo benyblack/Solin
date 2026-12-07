@@ -28,15 +28,15 @@ edit_disk() (
         *:0) solin-seed "$pending" existing-userland || exit 1 ;;
         *:1) solin-seed "$pending" existing-shell || exit 1 ;;
         *:2) solin-seed "$pending" existing-native || exit 1 ;;
-        *:3|*:4|*:5|*:6|*:7|*:8|*:9|*:10|*:11|*:12|*:13|*:14|*:15|*:16|*:17|*:18|*:19|*:20|*:21|*:22|*:23|*:24|*:25|*:26|*:27|*:28|*:29|*:30|*:31)
+        *:3|*:4|*:5|*:6|*:7|*:8|*:9|*:10|*:11|*:12|*:13|*:14|*:15|*:16|*:17|*:18|*:19|*:20|*:21|*:22|*:23|*:24|*:25|*:26|*:27|*:28|*:29|*:30|*:31|*:32)
             solin-seed "$pending" "stock-v$release" || exit 1 ;;
-        *:32) ;;
+        *:33) ;;
         *) echo "Unsupported system release $release." >&2; exit 1 ;;
     esac
     if [ "$(stat -c %s "$pending")" = 134217728 ]; then
         disktool boot-seed "$pending" /solin.elf || exit 1
     fi
-    if [ "$release" -ge 3 ] && [ "$release" -lt 32 ] && [ "$bytes" != 134217728 ]; then
+    if [ "$release" -ge 3 ] && [ "$release" -lt 33 ] && [ "$bytes" != 134217728 ]; then
         # A previous upgrade may already have moved the confirmed kernel to B.
         # Only rotate factory slots, preserving custom kernels and managed releases.
         slot=$(disktool factory-upgrade-slot "$pending") || exit 1
@@ -63,6 +63,7 @@ edit_disk() (
                         28) backup=/data/solin-before-v29.img ;;
                         29) backup=/data/solin-before-v30.img ;;
                         30|31) backup=/data/solin-before-v32.img ;;
+                        32) backup=/data/solin-before-v33.img ;;
                     esac
                     if [ ! -e "$backup" ]; then
                         ln "$disk" "$backup" || exit 1
@@ -76,6 +77,11 @@ edit_disk() (
         destination=$1 input=$2
         if disktool extract "$pending" "$destination" > "$pending.dependency"; then
             cmp -s "$input" "$pending.dependency" || {
+                if [ "$destination" = /share/solin/sshd-start ] &&
+                   [ "$(sha256sum "$pending.dependency" | cut -d' ' -f1)" = 83294aa19e8be95b3fc0f054dfe91f90d68f4478194b8cc8eddadb8c0c0beaa5 ]; then
+                    disktool install-file "$pending" "$destination" "$input"
+                    return
+                fi
                 echo "A different file already exists at $destination." >&2; return 1;
             }
         else
@@ -118,7 +124,7 @@ edit_disk() (
         install-git-https) assets=/linux-runtime-apps; apps="busybox dash git" ;;
         install-python3) assets=/linux-runtime-apps; apps="sqlite3 python3" ;;
         install-runtime-apps) assets=/linux-runtime-apps; apps="nginx curl busybox dash git sqlite3 python3" ;;
-        install-dropbear) assets=/linux-ssh-apps; apps="busybox dash dropbear dropbearkey" ;;
+        install-dropbear) assets=/linux-ssh-apps; apps="busybox dash dropbear dropbearkey sftp-server" ;;
         *) apps="" ;;
     esac
     if [ -n "$apps" ]; then
@@ -133,12 +139,24 @@ edit_disk() (
                 install_dependency "/lib/$lib" "$assets/lib/$lib" || exit 1
             done < "$assets/deps/$app"
             case "$1:$app" in
+                install-dropbear:sftp-server)
+                    # The packaged Dropbear dispatches the SSH subsystem here.
+                    for directory in /usr /usr/lib /usr/lib/ssh; do
+                        disktool mkdir "$pending" "$directory" || exit 1
+                    done
+                    disktool install "$pending" /usr/lib/ssh/sftp-server "$assets/bin/$app" || exit 1 ;;
                 *:busybox|install-xterm:dash|install-xapps:dash|install-make:dash|install-git:dash|install-git-https:dash|install-dropbear:dash|install-python3:sqlite3)
                     install_dependency "/bin/$app" "$assets/bin/$app" install || exit 1 ;;
                 *) disktool install "$pending" "/bin/$app" "$assets/bin/$app" || exit 1 ;;
             esac
             case "$app" in
                 xterm|xmessage|xedit|xeyes) solin-seed "$pending" register-app "$app" || exit 1 ;;
+                git)
+                    # Alpine Git dispatches its SSH transport helpers by argv[0].
+                    for helper in git-upload-pack git-receive-pack; do
+                        disktool symlink "$pending" "/bin/$helper" git || exit 1
+                    done
+                    ;;
             esac
             if [ "$app" = xterm ]; then
                 disktool mkdir "$pending" /usr || exit 1
@@ -213,7 +231,7 @@ case $(stat -c %s "$disk") in
     8192|532480|67141632) edit_disk upgrade ;;
     *)
         release=$(disktool release "$disk")
-        if [ "$release" != 32 ]; then edit_disk upgrade; fi
+        if [ "$release" != 33 ]; then edit_disk upgrade; fi
         ;;
 esac
 qemu=qemu-system-aarch64
