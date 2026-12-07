@@ -1,0 +1,42 @@
+#ifndef SOLIN_USER_WINDOW_H
+#define SOLIN_USER_WINDOW_H
+
+#include "api.h"
+#include "window_abi.h"
+#include <stdbool.h>
+
+long window_call(unsigned op, unsigned id, unsigned long a0, unsigned long a1);
+
+static inline long window_open(unsigned width, unsigned height, const char *title)
+{
+    struct solin_window_open request = {.width = width, .height = height};
+    for (unsigned i = 0; i + 1 < sizeof(request.title) && title[i]; ++i)
+        request.title[i] = title[i];
+    return window_call(SOLIN_WINDOW_OPEN, 0, (unsigned long)&request, 0);
+}
+
+/* Present part of a surface. Commit batches of writes into one damage notification. */
+static inline long window_present(unsigned id, unsigned x, unsigned y, unsigned width,
+                                  unsigned height, const unsigned *pixels, unsigned stride, bool commit)
+{
+    struct solin_window_pixels request = {{x, y, width, height}, (unsigned *)pixels, stride};
+    return window_call(SOLIN_WINDOW_PRESENT, id, (unsigned long)&request, commit);
+}
+
+/* Button and motion positions are relative to the window content. */
+static inline long window_event_read(unsigned id, solin_gui_event_t *event, bool wait)
+{
+    return window_call(SOLIN_WINDOW_EVENT, id, (unsigned long)event, wait);
+}
+
+static inline long window_close(unsigned id)
+{
+    return window_call(SOLIN_WINDOW_DROP, id, 0, 0);
+}
+
+static inline long window_get_pointer(unsigned id, struct solin_window_pointer *out)
+{
+    return window_call(SOLIN_WINDOW_POINTER, id, (unsigned long)out, 0);
+}
+
+#endif

@@ -31,6 +31,7 @@ struct neighbor {
 /* Local TCP delivery is deferred so ACKs cannot re-enter an active sender. */
 enum { LOCAL_QUEUE_SIZE = 8 };
 static struct {
+    uint32_t address;
     unsigned length;
     uint8_t payload[IPV4_PAYLOAD_MAX];
 } local_queue[LOCAL_QUEUE_SIZE];
@@ -116,8 +117,9 @@ void ipv4_poll_local(void)
 {
     unsigned pending = local_count;
     while (pending--) {
-        tcp_receive(configuration.address, configuration.address,
-                    local_queue[local_head].payload, local_queue[local_head].length);
+        uint32_t address = local_queue[local_head].address;
+        if (address)
+            tcp_receive(address, address, local_queue[local_head].payload, local_queue[local_head].length);
         local_head = (local_head + 1) % LOCAL_QUEUE_SIZE;
         --local_count;
     }
@@ -146,7 +148,9 @@ int ipv4_configure(uint32_t address, uint32_t mask, uint32_t gateway)
     config.present = 1;
     if (configuration.configured != config.configured || configuration.address != config.address ||
         configuration.mask != config.mask || configuration.gateway != config.gateway) {
-        local_count = local_head = 0;
+        for (unsigned i = 0; i < LOCAL_QUEUE_SIZE; ++i)
+            if (local_queue[i].address != SOLIN_INADDR_LOOPBACK)
+                local_queue[i].address = 0;
         tcp_network_changed();
     }
     configuration = config;
@@ -318,23 +322,25 @@ int ipv4_route(uint32_t destination, uint32_t *hop)
 
 int ipv4_send(uint32_t destination, uint8_t protocol, const void *payload, unsigned bytes)
 {
-    uint32_t hop;
-    int result = ipv4_route(destination, &hop);
-    if (result < 0)
-        return result;
     if (bytes > IPV4_PAYLOAD_MAX)
         return SOLIN_NET_TOO_BIG;
-    if (destination == configuration.address && protocol == IPV4_PROTOCOL_UDP) {
-        udp_receive(destination, destination, payload, bytes);
-        return bytes;
-    }
-    if (destination == configuration.address && protocol == SOLIN_IPPROTO_TCP) {
+    if (protocol == SOLIN_IPPROTO_TCP && (destination == SOLIN_INADDR_LOOPBACK ||
+        (configuration.configured && destination == configuration.address))) {
         if (local_count == LOCAL_QUEUE_SIZE)
             return SOLIN_NET_AGAIN;
         unsigned tail = (local_head + local_count) % LOCAL_QUEUE_SIZE;
         memcpy(local_queue[tail].payload, payload, bytes);
+        local_queue[tail].address = destination;
         local_queue[tail].length = bytes;
         ++local_count;
+        return bytes;
+    }
+    uint32_t hop;
+    int result = ipv4_route(destination, &hop);
+    if (result < 0)
+        return result;
+    if (destination == configuration.address && protocol == IPV4_PROTOCOL_UDP) {
+        udp_receive(destination, destination, payload, bytes);
         return bytes;
     }
     uint8_t mac[6];

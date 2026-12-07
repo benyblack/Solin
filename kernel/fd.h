@@ -17,6 +17,7 @@ struct fd_lock_range {
 };
 
 struct fd_description;
+struct pty;
 struct fd_table {
     struct fd_description *entries[SOLIN_FD_MAX];
     bool close_on_exec[SOLIN_FD_MAX];
@@ -56,10 +57,13 @@ long fd_sync(const struct fd_table *table, int fd);
 long fd_record_lock(const struct fd_table *table, int fd, struct fd_lock_range *range, bool query);
 /* Operations that require a store-backed file (for example mmap). */
 long fd_file_pread(struct fd_table *table, int fd, void *buffer, size_t count, uint64_t offset);
+bool fd_is_tcp_stream(const struct fd_table *table, int fd);
 bool fd_can_write(const struct fd_table *table, int fd);
 long fd_write(struct fd_table *table, int fd, const void *buffer, size_t count);
 long fd_close(struct fd_table *table, int fd);
 long fd_pipe(struct fd_table *table, int out[2]);
+long fd_pty(struct fd_table *table, int out[2], unsigned rows, unsigned columns);
+struct pty *fd_pty_end(const struct fd_table *table, int fd, bool master);
 long fd_dup(struct fd_table *table, int fd, int start);
 long fd_dup_to(struct fd_table *table, int fd, int dest);
 long fd_get_info(const struct fd_table *table, int fd, struct fd_info *info);

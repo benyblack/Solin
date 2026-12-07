@@ -8,6 +8,7 @@
 #define SOLIN_SYS_FD_PIPE   14
 #define SOLIN_SYS_FD_ISATTY 15
 #define SOLIN_SYS_FD_SIZE   79
+#define SOLIN_SYS_FD_NONBLOCK 99
 
 #define SOLIN_FD_RDONLY 0
 #define SOLIN_FD_WRONLY 1
@@ -21,6 +22,7 @@ enum solin_fd_error {
     SOLIN_FD_BAD_FD = -30,
     SOLIN_FD_TABLE_FULL = -31,
     SOLIN_FD_BROKEN_PIPE = -32,
+    SOLIN_FD_WOULD_BLOCK = -33,
 };
 #endif
 

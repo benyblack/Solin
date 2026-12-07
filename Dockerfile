@@ -21,17 +21,17 @@ COPY kernel/memory.c /src/memory.c
 COPY user/ ./
 RUN gcc -E -P -I/include -x assembler-with-cpp link.ld.S -o link.ld && \
     mkdir /programs && \
-    for name in desktop hello ls spin ed cc init sh grep wc core ld as netstat ether ifconfig ping udp-echo udp-send tcp-echo tcp-send httpd greet-web fetch netup dhcp lookup health; do \
+    for name in hello ls spin ed cc init sh grep wc core ld as netstat ether ifconfig ping udp-echo udp-send tcp-echo tcp-send httpd greet-web fetch netup dhcp lookup health; do \
         gcc $CFLAGS $LDFLAGS -Wl,-T,link.ld start.S "$name.c" -o "/programs/$name.elf" || exit 1; \
     done && \
     gcc $CFLAGS $LDFLAGS -Wl,-T,link.ld start.S guest/cat.c guest/stream.c -o /programs/cat.elf && \
-    for name in elfld build-kernel build-userland pkg pkg-sign svc svcd; do \
+    for name in desktop editor terminal xserver elfld build-kernel build-userland pkg pkg-sign svc svcd; do \
         gcc $CFLAGS -DSOLIN_RAM_MIB=$SOLIN_RAM_MIB $LDFLAGS -Wl,-T,link.ld start.S "$name.c" memory.c -o "/programs/$name.elf" || exit 1; \
     done && \
     sh build-kcc.sh && \
     cp cc.c ld.c cc_*.h /programs/ && cp -r guest /programs/src && \
     mkdir -p /programs/user && \
-    cp start.S api.h stream.h desktop.c desktop_font.h init.c sh.c core.c ed.c grep.c wc.c ls.c hello.c greet.c greet-file.c greet-web.c greet.manifest greet-web.svc greet-web.manifest greet-web.txt spin.c netstat.c ether.c ifconfig.c ping.c udp-echo.c udp-send.c tcp-echo.c tcp-send.c httpd.c fetch.c lookup.c netup.c dhcp.c pkg.c pkg-sign.c pkg-*.h svc.c svcd.c svc-*.h service*.h health.c http-client.h net-config.h dns.h tcp-tools.h http-tools.h http-server.h socket-tools.h udp-tools.h ipv4_text.h userland.units /programs/user/ && \
+    cp start.S api.h stream.h window.h desktop.c editor.c terminal.c xserver.c desktop_font.h init.c sh.c core.c ed.c grep.c wc.c ls.c hello.c greet.c greet-file.c greet-web.c greet.manifest greet-web.svc greet-web.manifest greet-web.txt spin.c netstat.c ether.c ifconfig.c ping.c udp-echo.c udp-send.c tcp-echo.c tcp-send.c httpd.c fetch.c lookup.c netup.c dhcp.c pkg.c pkg-sign.c pkg-*.h svc.c svcd.c svc-*.h service*.h health.c http-client.h net-config.h dns.h tcp-tools.h http-tools.h http-server.h socket-tools.h udp-tools.h ipv4_text.h userland.units /programs/user/ && \
     cp -r guest /programs/user/
 
 # Ship the corresponding compiler sources and the same user-stage build recipe.
@@ -57,7 +57,7 @@ COPY --from=kernel /solin.elf /solin.elf
 COPY kernel/ /usr/share/solin/kernel/
 COPY boot/ /usr/share/solin/boot/
 COPY sdk/ include/ /usr/share/solin/include/
-COPY user/api.h user/stream.h /usr/share/solin/include/
+COPY user/api.h user/window.h user/stream.h /usr/share/solin/include/
 RUN disktool create /solin.img && solin-seed /solin.img && disktool boot-seed /solin.img /solin.elf
 
 FROM debian:trixie-slim

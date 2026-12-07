@@ -294,9 +294,12 @@ void tcp_poll(void)
 void tcp_network_changed(void)
 {
     for (unsigned i = 0; i < SOCKET_COUNT; ++i)
-        if (sockets[i].state >= TCP_SYN_SENT && sockets[i].state <= TCP_CONNECTED)
+        if (sockets[i].state >= TCP_SYN_SENT && sockets[i].state <= TCP_CONNECTED &&
+            sockets[i].local.address != SOLIN_INADDR_LOOPBACK)
             fail(&sockets[i], SOLIN_NET_DOWN);
-    memset(closed_connections, 0, sizeof(closed_connections));
+    for (unsigned i = 0; i < TIME_WAIT_COUNT; ++i)
+        if (closed_connections[i].local.address != SOLIN_INADDR_LOOPBACK)
+            closed_connections[i].deadline = 0;
 }
 
 struct tcp_socket *tcp_open(void)
@@ -386,7 +389,8 @@ long tcp_bind(struct tcp_socket *socket, const struct solin_sockaddr_in *local)
 {
     if (local->family != SOLIN_AF_INET || socket->state != TCP_IDLE || socket->local.port)
         return SOLIN_NET_INVALID;
-    if (local->address != SOLIN_INADDR_ANY && local->address != ipv4_address())
+    if (local->address != SOLIN_INADDR_ANY && local->address != SOLIN_INADDR_LOOPBACK &&
+        local->address != ipv4_address())
         return SOLIN_NET_ADDRESS_NOT_AVAILABLE;
     if (local->port && bind_conflict(socket, local->port))
         return SOLIN_NET_ADDRESS_IN_USE;
@@ -425,9 +429,10 @@ long tcp_connect(struct tcp_socket *socket, const struct solin_sockaddr_in *peer
     if (peer->family != SOLIN_AF_INET || !peer->port || !peer->address)
         return SOLIN_NET_INVALID;
     if (socket->state == TCP_IDLE) {
-        if (!ipv4_is_configured())
+        bool loopback = peer->address == SOLIN_INADDR_LOOPBACK;
+        if (!loopback && !ipv4_is_configured())
             return SOLIN_NET_DOWN;
-        uint32_t address = ipv4_address();
+        uint32_t address = loopback ? SOLIN_INADDR_LOOPBACK : ipv4_address();
         if (socket->bound_address != SOLIN_INADDR_ANY && socket->bound_address != address)
             return SOLIN_NET_ADDRESS_NOT_AVAILABLE;
         if (!socket->local.port) {

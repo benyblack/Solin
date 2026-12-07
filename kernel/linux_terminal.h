@@ -24,6 +24,7 @@ enum {
 };
 
 struct linux_termios console_get_termios(void);
+extern const struct linux_termios linux_default_termios;
 void console_set_termios(const struct linux_termios *mode);
 void console_flush_input(void);
 void console_terminal_putc(char c);

@@ -21,6 +21,7 @@
 /* DHCP client socket mode. On the wire its protocol is ordinary UDP. */
 #define SOLIN_IPPROTO_DHCP 256
 #define SOLIN_INADDR_ANY 0
+#define SOLIN_INADDR_LOOPBACK 0x7f000001
 #define SOLIN_UDP_MAX_PAYLOAD 1472
 
 #ifndef __ASSEMBLER__

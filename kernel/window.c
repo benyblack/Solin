@@ -1,0 +1,352 @@
+#include "window.h"
+#include "window_abi.h"
+#include "display.h"
+#include "fd.h"
+#include "gui_input.h"
+#include "solin.h"
+#include <string.h>
+
+enum { EVENT_CAPACITY = 64 };
+
+struct surface {
+    uint64_t owner;
+    unsigned id;
+    bool added, removed, closing;
+    struct solin_window_open window;
+    struct solin_window_position position;
+    struct solin_window_rect pending, damage;
+    unsigned head, event_count, close_after;
+    solin_gui_event_t events[EVENT_CAPACITY];
+};
+
+static uint64_t manager;
+static unsigned *backing;
+static unsigned next_id;
+static struct surface surfaces[SOLIN_WINDOW_MAX];
+static int pointer_x = SOLIN_DISPLAY_WIDTH / 2;
+static int pointer_y = SOLIN_DISPLAY_HEIGHT / 2;
+static unsigned pointer_buttons;
+static bool prefer_input;
+
+bool window_display_allowed(uint64_t pid)
+{
+    return !manager || manager == pid;
+}
+
+static struct surface *find(unsigned long id)
+{
+    for (unsigned i = 0; id && i < SOLIN_WINDOW_MAX; ++i)
+        if (surfaces[i].id == id && !surfaces[i].removed)
+            return &surfaces[i];
+    return NULL;
+}
+
+static void remove_window(struct surface *surface)
+{
+    if (surface->added)
+        surface->removed = true;
+    else
+        memset(surface, 0, sizeof(*surface));
+}
+
+void window_process_exit(uint64_t pid)
+{
+    if (manager == pid) {
+        manager = 0;
+        memset(surfaces, 0, sizeof(surfaces));
+        pointer_buttons = 0;
+        prefer_input = false;
+        return;
+    }
+    for (unsigned i = 0; i < SOLIN_WINDOW_MAX; ++i)
+        if (surfaces[i].owner == pid && !surfaces[i].removed)
+            remove_window(&surfaces[i]);
+}
+
+static unsigned *pixels_of(const struct surface *surface)
+{
+    return backing + (surface - surfaces) * (SOLIN_DISPLAY_WIDTH * SOLIN_DISPLAY_HEIGHT);
+}
+
+static long open_window(uint64_t pid, uintptr_t address)
+{
+    struct solin_window_open request;
+    if (!user_range(address, sizeof(request), false))
+        return SOLIN_DISPLAY_INVALID;
+    memcpy(&request, (const void *)address, sizeof(request));
+    if (!request.width || !request.height || request.width > SOLIN_DISPLAY_WIDTH ||
+        request.height > SOLIN_DISPLAY_HEIGHT)
+        return SOLIN_DISPLAY_INVALID;
+    request.title[sizeof(request.title) - 1] = 0;
+
+    for (unsigned i = 0; i < SOLIN_WINDOW_MAX; ++i) {
+        struct surface *surface = &surfaces[i];
+        if (surface->id)
+            continue;
+        unsigned id;
+        do {
+            id = ++next_id;
+        } while (!id || find(id));
+        surface->id = id;
+        surface->owner = pid;
+        surface->window = request;
+        memset(pixels_of(surface), 0, request.width * request.height * sizeof(unsigned));
+        return id;
+    }
+    return SOLIN_DISPLAY_UNAVAILABLE;
+}
+
+static void union_damage(struct solin_window_rect *out, struct solin_window_rect rect)
+{
+    if (!out->width) {
+        *out = rect;
+        return;
+    }
+    unsigned right = out->x + out->width;
+    unsigned bottom = out->y + out->height;
+    if (rect.x + rect.width > right)
+        right = rect.x + rect.width;
+    if (rect.y + rect.height > bottom)
+        bottom = rect.y + rect.height;
+    if (rect.x < out->x)
+        out->x = rect.x;
+    if (rect.y < out->y)
+        out->y = rect.y;
+    out->width = right - out->x;
+    out->height = bottom - out->y;
+}
+
+static long transfer_pixels(struct surface *surface, uintptr_t address, bool to_client, bool commit)
+{
+    struct solin_window_pixels request;
+    if (!user_range(address, sizeof(request), false))
+        return SOLIN_DISPLAY_INVALID;
+    memcpy(&request, (const void *)address, sizeof(request));
+    struct solin_window_rect rect = request.rect;
+    if (!rect.width || !rect.height || rect.x >= surface->window.width ||
+        rect.y >= surface->window.height || rect.width > surface->window.width - rect.x ||
+        rect.height > surface->window.height - rect.y || request.stride < rect.width ||
+        ((uintptr_t)request.pixels & (sizeof(unsigned) - 1)))
+        return SOLIN_DISPLAY_INVALID;
+    size_t bytes = ((size_t)(rect.height - 1) * request.stride + rect.width) * sizeof(unsigned);
+    if (!user_range((uintptr_t)request.pixels, bytes, to_client))
+        return SOLIN_DISPLAY_INVALID;
+    unsigned pitch = surface->window.width;
+    unsigned *surface_pixels = pixels_of(surface) + rect.y * pitch + rect.x;
+    for (unsigned y = 0; y < rect.height; ++y) {
+        unsigned *user_row = request.pixels + (size_t)y * request.stride;
+        unsigned *surface_row = surface_pixels + y * pitch;
+        if (to_client) {
+            for (unsigned x = 0; x < rect.width; ++x)
+                if (surface_row[x] != SOLIN_WINDOW_TRANSPARENT)
+                    user_row[x] = surface_row[x];
+        } else {
+            memcpy(surface_row, user_row, rect.width * sizeof(unsigned));
+        }
+    }
+    if (!to_client) {
+        union_damage(&surface->pending, rect);
+        if (commit) {
+            union_damage(&surface->damage, surface->pending);
+            surface->pending.width = 0;
+        }
+    }
+    return 0;
+}
+
+static long send_event(struct surface *surface, uintptr_t address)
+{
+    solin_gui_event_t event;
+    if (!user_range(address, sizeof(event), false))
+        return SOLIN_DISPLAY_INVALID;
+    memcpy(&event, (const void *)address, sizeof(event));
+    if (event.type == SOLIN_WINDOW_CLOSE) {
+        if (!surface->closing) {
+            surface->closing = true;
+            surface->close_after = surface->event_count;
+        }
+        return 0;
+    }
+    if (surface->event_count && (!surface->closing || surface->close_after < surface->event_count)) {
+        unsigned tail = (surface->head + surface->event_count - 1) % EVENT_CAPACITY;
+        if (event.type == SOLIN_GUI_MOTION && surface->events[tail].type == SOLIN_GUI_MOTION) {
+            surface->events[tail] = event;
+            return 0;
+        }
+    }
+    if (surface->event_count == EVENT_CAPACITY) {
+        if (event.type == SOLIN_GUI_MOTION)
+            return 0;
+        surface->head = (surface->head + 1) % EVENT_CAPACITY;
+        --surface->event_count;
+        if (surface->close_after)
+            --surface->close_after;
+    }
+    unsigned tail = (surface->head + surface->event_count) % EVENT_CAPACITY;
+    surface->events[tail] = event;
+    ++surface->event_count;
+    return 0;
+}
+
+static long read_event(struct surface *surface, uintptr_t address, bool wait)
+{
+    if (!user_range(address, sizeof(solin_gui_event_t), true))
+        return SOLIN_DISPLAY_INVALID;
+    solin_gui_event_t event = {0};
+    if (surface->closing && !surface->close_after) {
+        surface->closing = false;
+        event.type = SOLIN_WINDOW_CLOSE;
+        event.value = SOLIN_GUI_PRESS;
+    } else if (surface->event_count) {
+        event = surface->events[surface->head];
+        surface->head = (surface->head + 1) % EVENT_CAPACITY;
+        --surface->event_count;
+        if (surface->close_after)
+            --surface->close_after;
+    } else {
+        return wait ? SOLIN_FD_BLOCKED : 0;
+    }
+    memcpy((void *)address, &event, sizeof(event));
+    return 1;
+}
+
+static bool surface_pending(const struct surface *surface)
+{
+    return surface->id && (!surface->added || surface->removed || surface->damage.width);
+}
+
+bool window_ready(uint64_t pid, unsigned long op, unsigned long id)
+{
+    if (op == SOLIN_WINDOW_EVENT) {
+        struct surface *surface = find(id);
+        return !surface || surface->owner != pid || surface->closing || surface->event_count;
+    }
+
+    if (op != SOLIN_WINDOW_MANAGER_EVENT || manager != pid)
+        return true;
+    for (unsigned i = 0; i < SOLIN_WINDOW_MAX; ++i)
+        if (surface_pending(&surfaces[i]))
+            return true;
+    return gui_input_ready();
+}
+
+static int read_hardware(struct solin_window_manager_event *event)
+{
+    solin_gui_event_t *input = &event->input;
+    int result = gui_input_next(input);
+    if (result > 0) {
+        event->type = SOLIN_WINDOW_HARDWARE;
+        if (input->type == SOLIN_GUI_MOTION || input->type == SOLIN_GUI_BUTTON) {
+            pointer_x = input->x;
+            pointer_y = input->y;
+        }
+        if (input->type == SOLIN_GUI_BUTTON) {
+            unsigned bit = 1u << (input->key - 1);
+            if (input->value == SOLIN_GUI_PRESS)
+                pointer_buttons |= bit;
+            else
+                pointer_buttons &= ~bit;
+        }
+    }
+    return result;
+}
+
+static long manage_event(uintptr_t address)
+{
+    struct solin_window_manager_event event = {0};
+    if (!user_range(address, sizeof(event), true))
+        return SOLIN_DISPLAY_INVALID;
+
+    int result = 0;
+    if (prefer_input)
+        result = read_hardware(&event);
+    for (unsigned i = 0; result <= 0 && i < SOLIN_WINDOW_MAX; ++i) {
+        struct surface *surface = &surfaces[i];
+        if (!surface_pending(surface))
+            continue;
+        event.id = surface->id;
+        result = 1;
+        if (surface->removed) {
+            event.type = SOLIN_WINDOW_REMOVED;
+            memset(surface, 0, sizeof(*surface));
+        } else if (!surface->added) {
+            event.type = SOLIN_WINDOW_ADDED;
+            event.window = surface->window;
+            surface->added = true;
+        } else {
+            event.type = SOLIN_WINDOW_DAMAGE;
+            event.damage = surface->damage;
+            surface->damage.width = 0;
+        }
+    }
+    if (!result && !prefer_input)
+        result = read_hardware(&event);
+    if (result > 0) {
+        prefer_input = event.type != SOLIN_WINDOW_HARDWARE;
+        memcpy((void *)address, &event, sizeof(event));
+        return result;
+    }
+    return result ? result : SOLIN_FD_BLOCKED;
+}
+
+long window_syscall(unsigned long op, unsigned long id, unsigned long a0, unsigned long a1)
+{
+    uint64_t pid = process_current_pid();
+    if (op == SOLIN_WINDOW_CLAIM) {
+        if (manager)
+            return manager == pid ? 0 : SOLIN_DISPLAY_UNAVAILABLE;
+        struct solin_display_size size;
+        if (display_dimensions(&size) < 0)
+            return SOLIN_DISPLAY_UNAVAILABLE;
+        backing = user_window_backing(SOLIN_WINDOW_BACKING_SIZE);
+        if (!backing)
+            return SOLIN_DISPLAY_UNAVAILABLE;
+        manager = pid;
+        return 0;
+    }
+    if (!manager)
+        return SOLIN_DISPLAY_UNAVAILABLE;
+    if (op == SOLIN_WINDOW_OPEN)
+        return open_window(pid, a0);
+    if (op == SOLIN_WINDOW_MANAGER_EVENT)
+        return manager == pid ? manage_event(a0) : SOLIN_DISPLAY_INVALID;
+
+    struct surface *surface = find(id);
+    if (!surface)
+        return SOLIN_DISPLAY_UNAVAILABLE;
+    if (op == SOLIN_WINDOW_MANAGER_PIXELS || op == SOLIN_WINDOW_MANAGER_SEND ||
+        op == SOLIN_WINDOW_MANAGER_PLACE) {
+        if (manager != pid)
+            return SOLIN_DISPLAY_INVALID;
+        if (op == SOLIN_WINDOW_MANAGER_PIXELS)
+            return transfer_pixels(surface, a0, true, false);
+        if (op == SOLIN_WINDOW_MANAGER_SEND)
+            return send_event(surface, a0);
+        if (!user_range(a0, sizeof(surface->position), false))
+            return SOLIN_DISPLAY_INVALID;
+        memcpy(&surface->position, (const void *)a0, sizeof(surface->position));
+        return 0;
+    }
+    if (surface->owner != pid)
+        return SOLIN_DISPLAY_INVALID;
+    switch (op) {
+    case SOLIN_WINDOW_PRESENT:
+        return transfer_pixels(surface, a0, false, a1 != 0);
+    case SOLIN_WINDOW_EVENT:
+        return read_event(surface, a0, a1 != 0);
+    case SOLIN_WINDOW_DROP:
+        remove_window(surface);
+        return 0;
+    case SOLIN_WINDOW_POINTER: {
+        struct solin_window_pointer pointer = {
+            pointer_x, pointer_y, surface->position.x, surface->position.y, pointer_buttons,
+        };
+        if (!user_range(a0, sizeof(pointer), true))
+            return SOLIN_DISPLAY_INVALID;
+        memcpy((void *)a0, &pointer, sizeof(pointer));
+        return 0;
+    }
+    default:
+        return SOLIN_DISPLAY_INVALID;
+    }
+}

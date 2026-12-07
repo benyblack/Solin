@@ -21,7 +21,7 @@ from system_release import install
 
 ROOT = Path(__file__).resolve().parents[1]
 FONT = {" ": [0] * 7}
-for char, rows in re.findall(r"\['([A-Za-z0-9.!/])' - ' '\] = GLYPH\(([^)]+)\)",
+for char, rows in re.findall(r"\['([^'\\])' - ' '\] = GLYPH\(([^)]+)\)",
                              (ROOT / "user/desktop_font.h").read_text()):
     FONT[char] = [int(value, 16) for value in rows.split(",")]
 
@@ -36,8 +36,17 @@ def volume():
 
 
 def check_browser_link(url):
-    with urlopen(url, timeout=5) as page:
-        assert b"noVNC" in page.read()
+    # Docker can publish the host port before websockify begins serving HTTP.
+    deadline = time.monotonic() + 15
+    while True:
+        try:
+            with urlopen(url, timeout=5) as page:
+                assert b"noVNC" in page.read()
+            break
+        except OSError:
+            if time.monotonic() >= deadline:
+                raise
+            time.sleep(0.1)
     address = urlsplit(url)
     assert address.hostname == "127.0.0.1"
     with socket.create_connection((address.hostname, address.port), timeout=5) as sock:
@@ -150,14 +159,18 @@ def build_guest(disk):
         assert report.splitlines()[-1] == "ld /kbuild/solin.elf", report
         report = sh("build-userland", timeout=300)
         assert "Userland staged at /ubuild/bin." in report, report
-        built_hash = sh("pkg digest /ubuild/bin/desktop")
-        assert re.fullmatch(r"[a-f0-9]{64}\n", built_hash), built_hash
-        assert built_hash != sh("pkg digest /bin/desktop")
+        hashes = {}
+        for app in ("desktop", "editor", "terminal", "xserver"):
+            hashes[app] = sh(f"pkg digest /ubuild/bin/{app}")
+            assert re.fullmatch(r"[a-f0-9]{64}\n", hashes[app]), (app, hashes[app])
+            assert hashes[app] != sh(f"pkg digest /bin/{app}"), app
         install(sh, "/kbuild/solin.elf")
-        assert sh("mv /ubuild/bin/desktop /bin/desktop") == ""
+        for app in hashes:
+            assert sh(f"mv /ubuild/bin/{app} /bin/{app}") == ""
     with boot(disk) as sh:
         assert "Booting trial release." in sh.startup, sh.startup
-        assert sh("pkg digest /bin/desktop") == built_hash
+        for app, digest in hashes.items():
+            assert sh(f"pkg digest /bin/{app}") == digest, app
         assert sh("uname") == "Solin aarch64\n"
     assert disk_status(disk) == "confirmed B"
     assert extract(disk, "/boot/kernel-b.elf") == extract(disk, "/kbuild/solin.elf")

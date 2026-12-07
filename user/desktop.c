@@ -1,71 +1,48 @@
-#include "api.h"
+#include "window.h"
 #include "desktop_font.h"
-#include <stdbool.h>
 #include <stddef.h>
 
 enum {
     WIDTH = SOLIN_DISPLAY_WIDTH, HEIGHT = SOLIN_DISPLAY_HEIGHT,
-    BAND = 128, TEXT_LIMIT = 48 * 1024,
-    LIST_Y = 180, LIST_ROWS = 8, LIST_STEP = 26,
-    TEXT_X = 250, TEXT_Y = 183, TEXT_ROWS = 12, TEXT_STEP = 20,
-    TEXT_COLUMNS = 30, SCALE = 2, CELL = (GLYPH_WIDTH + 1) * SCALE,
-    NAME_COLUMNS = 30, CURSOR_SIZE = 16,
+    BAND = 128, BAR = 68, TITLE_HEIGHT = 22, CURSOR_SIZE = 16, MIN_FRAME_WIDTH = 52,
 };
 
 enum color {
     BACKGROUND = 0xe9eeec, HEADER = 0x182e35, PAPER = 0xffffff,
-    INK = 0x172b32, MUTED = 0x506267, EDGE = 0xb5c4c4,
-    ACCENT = 0x17675d, TINT = 0xd4eae3, HINT = 0xa6c8c0,
-    FIELD = 0xf6f8f6, DISABLED = 0xdde5e2, ERROR = 0x923b28,
+    INK = 0x172b32, EDGE = 0x789190, ACCENT = 0x17675d, HINT = 0xa6c8c0,
+    LAUNCHER = 0x29454b, INACTIVE = 0x506267, CLOSE = 0x923b28,
 };
 
-enum focus {
-    FILES, OPEN, UP, PREVIOUS, NEXT, NEW, EDITOR, SAVE, REVERT, MAIN_FOCUS_COUNT,
-    NAME = MAIN_FOCUS_COUNT, CREATE, CANCEL, FOCUS_COUNT,
+enum application { EDITOR, TERMINAL, XSERVER, XEYES, APP_COUNT };
+
+struct rect { int x, y, w, h; };
+
+static const struct {
+    const char *path, *title, *label;
+    struct rect button;
+} apps[APP_COUNT] = {
+    [EDITOR] = {"/bin/editor", "Files and Editor", "Files", {353, 22, 87, 30}},
+    [TERMINAL] = {"/bin/terminal", "Terminal", "Terminal", {447, 22, 87, 30}},
+    [XSERVER] = {"/bin/xserver", "", "", {0, 0, 0, 0}},
+    [XEYES] = {"/bin/xeyes", "xeyes", "Xeyes", {541, 22, 82, 30}},
 };
 
-struct rect {
-    int x, y, w, h;
+struct window {
+    unsigned id;
+    int width;
+    struct rect frame;
+    char title[SOLIN_WINDOW_TITLE_MAX];
 };
 
-static const struct rect controls[FOCUS_COUNT] = {
-    [FILES] = {23, LIST_Y, 190, LIST_ROWS * LIST_STEP},
-    [OPEN] = {24, 396, 80, 28}, [UP] = {162, 102, 48, 28},
-    [PREVIOUS] = {135, 396, 34, 28}, [NEXT] = {176, 396, 34, 28},
-    [NEW] = {487, 102, 52, 28}, [SAVE] = {550, 102, 58, 28},
-    [EDITOR] = {243, 173, 370, 249}, [REVERT] = {393, 102, 83, 28},
-    [NAME] = {126, 223, 388, 36}, [CREATE] = {417, 280, 97, 30},
-    [CANCEL] = {312, 280, 94, 30},
-};
-
-struct desktop {
+static struct desktop {
     unsigned *pixels;
     struct rect clip;
-    char directory[SOLIN_PATH_MAX];
-    struct solin_file_info_long rows[LIST_ROWS];
-    unsigned first_entry, row_count, selected;
-    bool more;
-
-    char document[SOLIN_PATH_MAX];
-    char *text, *saved, *scratch;
-    unsigned *line_starts;
-    unsigned size, saved_size, caret, line_count, first_line, first_column;
-    bool dirty;
-
-    enum focus focus;
-    bool naming;
-    char name[SOLIN_COMPONENT_MAX];
-    unsigned name_size;
-    const char *status;
-    bool error;
-    int mouse_x, mouse_y;
-};
-
-static struct desktop desktop = {
-    .directory = "/", .focus = FILES, .line_count = 1,
-    .status = "Enter to open   Tab to move focus",
-    .mouse_x = WIDTH / 2, .mouse_y = HEIGHT / 2,
-};
+    struct window windows[SOLIN_WINDOW_MAX];
+    unsigned count, focused, dragged, capture, capture_buttons;
+    bool xeyes_available;
+    long children[APP_COUNT];
+    int mouse_x, mouse_y, drag_dx, drag_dy;
+} desktop = {.mouse_x = WIDTH / 2, .mouse_y = HEIGHT / 2};
 
 static int min(int a, int b) { return a < b ? a : b; }
 static int max(int a, int b) { return a > b ? a : b; }
@@ -75,307 +52,80 @@ static bool contains(struct rect r, int x, int y)
     return x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h;
 }
 
-static void fill(struct desktop *d, struct rect r, unsigned color)
+static struct rect intersect(struct rect a, struct rect b)
 {
-    int left = max(r.x, d->clip.x);
-    int top = max(r.y, d->clip.y);
-    int right = min(r.x + r.w, d->clip.x + d->clip.w);
-    int bottom = min(r.y + r.h, d->clip.y + d->clip.h);
-    for (int y = top; y < bottom; ++y)
-        for (int x = left; x < right; ++x)
-            d->pixels[(y - d->clip.y) * d->clip.w + x - d->clip.x] = color;
+    int x = max(a.x, b.x), y = max(a.y, b.y);
+    int right = min(a.x + a.w, b.x + b.w);
+    int bottom = min(a.y + a.h, b.y + b.h);
+    return (struct rect){x, y, max(0, right - x), max(0, bottom - y)};
 }
 
-static void border(struct desktop *d, struct rect r, int width, unsigned color)
+static struct rect cover(struct rect a, struct rect b)
 {
-    fill(d, (struct rect){r.x, r.y, r.w, width}, color);
-    fill(d, (struct rect){r.x, r.y + r.h - width, r.w, width}, color);
-    fill(d, (struct rect){r.x, r.y, width, r.h}, color);
-    fill(d, (struct rect){r.x + r.w - width, r.y, width, r.h}, color);
+    int x = min(a.x, b.x), y = min(a.y, b.y);
+    return (struct rect){x, y, max(a.x + a.w, b.x + b.w) - x, max(a.y + a.h, b.y + b.h) - y};
 }
 
-static void glyph(struct desktop *d, int x, int y, unsigned char c, int scale, unsigned color)
+static struct rect titlebar(struct rect frame)
 {
-    if (y + GLYPH_HEIGHT * scale <= d->clip.y || y >= d->clip.y + d->clip.h ||
-        x + GLYPH_WIDTH * scale <= d->clip.x || x >= d->clip.x + d->clip.w)
+    return (struct rect){frame.x, frame.y, frame.w, TITLE_HEIGHT};
+}
+
+static struct rect close_button(struct rect frame)
+{
+    return (struct rect){frame.x + frame.w - 24, frame.y + 3, 21, 16};
+}
+
+static struct rect content(const struct window *w)
+{
+    struct rect frame = w->frame;
+    return (struct rect){frame.x + 1, frame.y + TITLE_HEIGHT, w->width,
+                         frame.h - TITLE_HEIGHT - 1};
+}
+
+static struct window *lookup(struct desktop *d, unsigned id)
+{
+    for (unsigned i = 0; id && i < d->count; ++i)
+        if (d->windows[i].id == id)
+            return &d->windows[i];
+    return NULL;
+}
+
+static bool equals(const char *a, const char *b)
+{
+    while (*a && *a == *b) {
+        ++a;
+        ++b;
+    }
+    return *a == *b;
+}
+
+static void fill(struct desktop *d, struct rect region, unsigned color)
+{
+    struct rect r = intersect(region, d->clip);
+    if (!r.w)
         return;
-    if (c < ' ' || c >= 127)
-        c = '?';
-    for (int row = 0; row < GLYPH_HEIGHT; ++row)
-        for (int col = 0; col < GLYPH_WIDTH; ++col)
-            if (desktop_font[c - ' '][row] & (1u << (GLYPH_WIDTH - 1 - col)))
-                fill(d, (struct rect){x + col * scale, y + row * scale, scale, scale}, color);
-}
-
-static unsigned length(const char *text)
-{
-    unsigned n = 0;
-    while (text[n])
-        ++n;
-    return n;
-}
-
-static void copy(char *out, const char *in, unsigned bytes)
-{
-    for (unsigned i = 0; i < bytes; ++i)
-        out[i] = in[i];
-}
-
-static void label(struct desktop *d, int x, int y, const char *s, int scale,
-                  unsigned color, unsigned limit)
-{
-    unsigned n = 0;
-    while (s[n] && s[n] != '\n')
-        ++n;
-    for (unsigned i = 0; i < n && i < limit; ++i) {
-        char c = n > limit && i + 3 >= limit ? '.' : s[i];
-        glyph(d, x + (int)i * (GLYPH_WIDTH + 1) * scale, y, c, scale, color);
+    for (int y = r.y; y < r.y + r.h; ++y) {
+        unsigned *row = d->pixels + (y - d->clip.y) * d->clip.w + r.x - d->clip.x;
+        for (int x = 0; x < r.w; ++x)
+            row[x] = color;
     }
 }
 
-static void say(struct desktop *d, const char *status, bool error)
+static void label(struct desktop *d, int x, int y, const char *s, int scale, unsigned color, int limit)
 {
-    d->status = status;
-    d->error = error;
-}
-
-static void file_error(struct desktop *d, long error)
-{
-    say(d, file_error_text(error), true);
-}
-
-static bool enabled(const struct desktop *d, enum focus control)
-{
-    switch (control) {
-    case FILES:
-    case OPEN: return d->row_count != 0;
-    case UP: return d->directory[1] != 0;
-    case PREVIOUS: return d->first_entry != 0;
-    case NEXT: return d->more;
-    case EDITOR:
-    case SAVE: return d->document[0] != 0;
-    case REVERT: return d->dirty;
-    default: return true;
-    }
-}
-
-static void button(struct desktop *d, enum focus control, const char *title, bool primary)
-{
-    struct rect r = controls[control];
-    bool active = enabled(d, control);
-    bool focus = d->focus == control;
-    fill(d, r, !active ? DISABLED : primary ? ACCENT : PAPER);
-    border(d, r, focus ? 2 : 1, focus || (primary && active) ? ACCENT : EDGE);
-    if (focus && primary && active)
-        border(d, (struct rect){r.x + 3, r.y + 3, r.w - 6, r.h - 6}, 1, PAPER);
-    label(d, r.x + (r.w - (int)length(title) * CELL) / 2 + 1, r.y + (r.h - 14) / 2,
-          title, SCALE, active && primary ? PAPER : active ? INK : MUTED, 10);
-}
-
-static void folder_icon(struct desktop *d, int x, int y)
-{
-    fill(d, (struct rect){x, y + 2, 8, 3}, ACCENT);
-    fill(d, (struct rect){x, y + 5, 16, 10}, ACCENT);
-    fill(d, (struct rect){x + 2, y + 7, 12, 6}, TINT);
-}
-
-static void file_icon(struct desktop *d, int x, int y, unsigned kind)
-{
-    if (kind == SOLIN_FILE_DIRECTORY) {
-        folder_icon(d, x, y);
-        return;
-    }
-    border(d, (struct rect){x + 2, y + 1, 12, 15}, 1, MUTED);
-    fill(d, (struct rect){x + 5, y + 6, 6, 1}, MUTED);
-    fill(d, (struct rect){x + 5, y + 10, 6, 1}, MUTED);
-}
-
-static void draw_files(struct desktop *d)
-{
-    fill(d, (struct rect){16, 90, 204, 343}, PAPER);
-    border(d, (struct rect){16, 90, 204, 343}, 1, EDGE);
-    label(d, 27, 109, "Files", SCALE, INK, 5);
-    button(d, UP, "Up", false);
-    fill(d, (struct rect){24, 138, 188, 31}, FIELD);
-    label(d, 30, 147, d->directory, SCALE, MUTED, 14);
-    for (unsigned i = 0; i < d->row_count; ++i) {
-        int y = LIST_Y + (int)i * LIST_STEP;
-        if (i == d->selected) {
-            struct rect row = {24, y, 188, LIST_STEP};
-            fill(d, row, TINT);
-            if (d->focus == FILES)
-                border(d, row, 2, ACCENT);
-        }
-        file_icon(d, 32, y + 5, d->rows[i].kind);
-        label(d, 55, y + 6, d->rows[i].name, SCALE, INK, 12);
-    }
-    if (!d->row_count)
-        label(d, 30, 187, "No entries", SCALE, MUTED, 12);
-    button(d, OPEN, "Open", false);
-    button(d, PREVIOUS, "<", false);
-    button(d, NEXT, ">", false);
-}
-
-static unsigned next_character(const struct desktop *d, unsigned at)
-{
-    if (at >= d->size)
-        return d->size;
-    unsigned char c = d->text[at++];
-    if (c >= 0xc2 && c <= 0xf4) {
-        unsigned extra = c < 0xe0 ? 1 : c < 0xf0 ? 2 : 3;
-        while (extra-- && at < d->size && ((unsigned char)d->text[at] & 0xc0) == 0x80)
-            ++at;
-    } else if (c == '\r' && at < d->size && d->text[at] == '\n') {
-        ++at;
-    }
-    return at;
-}
-
-static unsigned previous_character(const struct desktop *d, unsigned at)
-{
-    if (!at)
-        return 0;
-    unsigned start = at - 1;
-    if (d->text[start] == '\n' && start && d->text[start - 1] == '\r')
-        return start - 1;
-    while (start && at - start < 4 && ((unsigned char)d->text[start] & 0xc0) == 0x80)
-        --start;
-    return next_character(d, start) == at ? start : at - 1;
-}
-
-static void index_lines(struct desktop *d)
-{
-    d->line_count = 1;
-    for (unsigned i = 0; i < d->size;) {
-        char c = d->text[i];
-        i = next_character(d, i);
-        if (c == '\n' || c == '\r')
-            d->line_starts[d->line_count++] = i;
-    }
-}
-
-static unsigned line_at(const struct desktop *d, unsigned at)
-{
-    unsigned lo = 0, hi = d->line_count;
-    while (lo + 1 < hi) {
-        unsigned mid = lo + (hi - lo) / 2;
-        if (d->line_starts[mid] <= at)
-            lo = mid;
-        else
-            hi = mid;
-    }
-    return lo;
-}
-
-static unsigned line_end(const struct desktop *d, unsigned line)
-{
-    if (line + 1 == d->line_count)
-        return d->size;
-    return previous_character(d, d->line_starts[line + 1]);
-}
-
-static unsigned column_at(const struct desktop *d, unsigned line, unsigned at)
-{
-    unsigned column = 0;
-    for (unsigned i = d->line_starts[line]; i < at; i = next_character(d, i))
-        ++column;
-    return column;
-}
-
-static unsigned character_at(const struct desktop *d, unsigned line, unsigned column)
-{
-    unsigned at = d->line_starts[line], end = line_end(d, line);
-    while (column-- && at < end)
-        at = next_character(d, at);
-    return at;
-}
-
-static void follow_caret(struct desktop *d)
-{
-    unsigned line = line_at(d, d->caret);
-    unsigned column = column_at(d, line, d->caret);
-    if (line < d->first_line)
-        d->first_line = line;
-    else if (line >= d->first_line + TEXT_ROWS)
-        d->first_line = line - TEXT_ROWS + 1;
-    if (column < d->first_column)
-        d->first_column = column;
-    else if (column > d->first_column + TEXT_COLUMNS)
-        d->first_column = column - TEXT_COLUMNS;
-}
-
-static const char *base_name(const char *path)
-{
-    const char *name = path;
-    for (const char *p = path; *p; ++p)
-        if (*p == '/')
-            name = p + 1;
-    return name;
-}
-
-static void draw_document(struct desktop *d)
-{
-    if (!d->document[0]) {
-        label(d, TEXT_X, 190, "Open a file or choose New.", SCALE, MUTED, 30);
-        return;
-    }
-
-    unsigned caret_line = line_at(d, d->caret);
-    for (unsigned i = 0; i < TEXT_ROWS && d->first_line + i < d->line_count; ++i) {
-        int y = TEXT_Y + (int)i * TEXT_STEP;
-        if (y + 16 <= d->clip.y || y >= d->clip.y + d->clip.h)
+    for (int i = 0; s[i] && i < limit; ++i) {
+        unsigned char c = s[i];
+        if (c < ' ' || c >= 127)
+            c = '?';
+        int left = x + i * (GLYPH_WIDTH + 1) * scale;
+        if (!intersect(d->clip, (struct rect){left, y, GLYPH_WIDTH * scale, GLYPH_HEIGHT * scale}).w)
             continue;
-        unsigned line = d->first_line + i;
-        unsigned at = character_at(d, line, d->first_column);
-        unsigned end = line_end(d, line);
-        if (d->focus == EDITOR && caret_line == line)
-            fill(d, (struct rect){245, y - 2, 366, 18}, FIELD);
-        for (unsigned j = 0; at < end && j < TEXT_COLUMNS; ++j) {
-            unsigned char c = d->text[at];
-            glyph(d, TEXT_X + (int)j * CELL, y, c == '\t' ? ' ' : c, SCALE, INK);
-            at = next_character(d, at);
-        }
-        if (d->focus == EDITOR && caret_line == line) {
-            unsigned col = column_at(d, line, d->caret) - d->first_column;
-            fill(d, (struct rect){TEXT_X + (int)col * CELL - 2, y - 1, 2, 16}, ACCENT);
-        }
+        for (int row = 0; row < GLYPH_HEIGHT; ++row)
+            for (int col = 0; col < GLYPH_WIDTH; ++col)
+                if (desktop_font[c - ' '][row] & (1u << (GLYPH_WIDTH - 1 - col)))
+                    fill(d, (struct rect){left + col * scale, y + row * scale, scale, scale}, color);
     }
-}
-
-static void draw_editor(struct desktop *d)
-{
-    struct rect panel = {232, 90, 392, 343};
-    fill(d, panel, PAPER);
-    border(d, panel, 1, EDGE);
-    label(d, 246, 109, "Editor", SCALE, INK, 8);
-    button(d, REVERT, "Revert", false);
-    button(d, NEW, "New", false);
-    button(d, SAVE, "Save", true);
-    fill(d, (struct rect){243, 138, 370, 31}, FIELD);
-    label(d, TEXT_X, 147, d->document[0] ? base_name(d->document) : "No file open", SCALE, MUTED, 28);
-    if (d->dirty)
-        label(d, 593, 147, "*", SCALE, ERROR, 1);
-    border(d, controls[EDITOR], d->focus == EDITOR ? 2 : 1, d->focus == EDITOR ? ACCENT : EDGE);
-    draw_document(d);
-}
-
-static void draw_dialog(struct desktop *d)
-{
-    struct rect dialog = {109, 162, 422, 164};
-    fill(d, (struct rect){115, 169, 422, 164}, EDGE);
-    fill(d, dialog, PAPER);
-    border(d, dialog, 2, ACCENT);
-    label(d, 126, 179, "New text file", SCALE, INK, 25);
-    label(d, 126, 202, d->directory, SCALE, MUTED, 32);
-    struct rect field = controls[NAME];
-    fill(d, field, FIELD);
-    border(d, field, d->focus == NAME ? 2 : 1, d->focus == NAME ? ACCENT : EDGE);
-    unsigned first = d->name_size > NAME_COLUMNS ? d->name_size - NAME_COLUMNS : 0;
-    label(d, 136, 234, d->name + first, SCALE, INK, NAME_COLUMNS);
-    if (d->focus == NAME)
-        fill(d, (struct rect){134 + (int)(d->name_size - first) * CELL, 233, 2, 16}, ACCENT);
-    button(d, CANCEL, "Cancel", false);
-    button(d, CREATE, "Create", true);
 }
 
 static void draw_pointer(struct desktop *d)
@@ -390,418 +140,211 @@ static void draw_pointer(struct desktop *d)
                 fill(d, (struct rect){d->mouse_x + x, d->mouse_y + y, 1, 1}, arrow[y][x] == '#' ? INK : PAPER);
 }
 
+static void draw_window(struct desktop *d, const struct window *w)
+{
+    struct rect area = content(w);
+    struct rect clipped = intersect(area, d->clip);
+    struct rect title = titlebar(w->frame);
+    struct rect close = close_button(w->frame);
+    fill(d, title, w->id == d->focused ? ACCENT : INACTIVE);
+    label(d, title.x + 9, title.y + 7, w->title, 1, PAPER, max(0, (title.w - 36) / 6));
+    fill(d, close, CLOSE);
+    label(d, close.x + 8, close.y + 5, "x", 1, PAPER, 1);
+    fill(d, (struct rect){w->frame.x, area.y, 1, area.h}, EDGE);
+    int pad = w->frame.w - area.w - 2;
+    fill(d, (struct rect){area.x + area.w, area.y, pad, area.h}, BACKGROUND);
+    fill(d, (struct rect){area.x + area.w + pad, area.y, 1, area.h}, EDGE);
+    fill(d, (struct rect){w->frame.x, area.y + area.h, w->frame.w, 1}, EDGE);
+    if (!clipped.w || !clipped.h)
+        return;
+
+    unsigned *pixels = d->pixels + (clipped.y - d->clip.y) * d->clip.w + clipped.x - d->clip.x;
+    struct solin_window_pixels request = {
+        {clipped.x - area.x, clipped.y - area.y, clipped.w, clipped.h}, pixels, d->clip.w,
+    };
+    /* A client can die between two bands. Its removal event redraws the overlap. */
+    window_call(SOLIN_WINDOW_MANAGER_PIXELS, w->id, (unsigned long)&request, 0);
+}
+
 static void draw(struct desktop *d)
 {
     fill(d, (struct rect){0, 0, WIDTH, HEIGHT}, BACKGROUND);
-    fill(d, (struct rect){0, 0, WIDTH, 76}, HEADER);
+    fill(d, (struct rect){0, 0, WIDTH, BAR}, HEADER);
     fill(d, (struct rect){16, 22, 4, 33}, HINT);
     label(d, 31, 28, "Hello from Solin", 3, PAPER, 30);
-    draw_files(d);
-    draw_editor(d);
-    fill(d, (struct rect){0, 445, WIDTH, 1}, EDGE);
-    label(d, 17, 457, d->status, SCALE, d->error ? ERROR : MUTED, 50);
-    if (d->naming)
-        draw_dialog(d);
+    for (unsigned i = 0; i < APP_COUNT; ++i) {
+        struct rect r = apps[i].button;
+        if (r.w && (i != XEYES || d->xeyes_available)) {
+            fill(d, r, LAUNCHER);
+            label(d, r.x + 9, r.y + 12, apps[i].label, 1, PAPER, 12);
+        }
+    }
+    for (unsigned i = 0; i < d->count; ++i)
+        draw_window(d, &d->windows[i]);
     draw_pointer(d);
 }
 
 static bool repaint(struct desktop *d, struct rect region)
 {
-    int right = min(region.x + region.w, WIDTH);
-    int bottom = min(region.y + region.h, HEIGHT);
-    int x = max(region.x, 0);
-    for (int y = max(region.y, 0); y < bottom && x < right; y += BAND) {
-        d->clip = (struct rect){x, y, right - x, min(BAND, bottom - y)};
-        draw(d);
-        if (display_present(x, y, d->clip.w, d->clip.h, d->pixels, d->clip.w) < 0)
-            return false;
-    }
-    return true;
-}
-
-static bool join_path(const char *directory, const char *name, char path[SOLIN_PATH_MAX])
-{
-    unsigned prefix = length(directory), suffix = length(name);
-    unsigned separator = prefix > 1;
-    if (prefix + separator + suffix >= SOLIN_PATH_MAX)
-        return false;
-    copy(path, directory, prefix);
-    if (separator)
-        path[prefix++] = '/';
-    copy(path + prefix, name, suffix + 1);
-    return true;
-}
-
-static void refresh(struct desktop *d)
-{
-    struct solin_file_info_long info;
-    d->row_count = 0;
-    d->more = false;
-    long result;
-    while ((result = file_stat_long(d->directory, &info, d->first_entry + d->row_count)) > 0) {
-        if (d->row_count == LIST_ROWS) {
-            d->more = true;
-            break;
-        }
-        struct solin_file_info_long *row = &d->rows[d->row_count++];
-        row->kind = info.kind;
-        copy(row->name, info.name, sizeof(row->name));
-    }
-    if (d->selected >= d->row_count)
-        d->selected = d->row_count ? d->row_count - 1 : 0;
-    if (result < 0)
-        file_error(d, result);
-}
-
-static void navigate(struct desktop *d, const char *directory)
-{
-    copy(d->directory, directory, length(directory) + 1);
-    d->first_entry = d->selected = 0;
-    d->focus = FILES;
-    say(d, "Enter to open   Tab to move focus", false);
-    refresh(d);
-}
-
-static void go_up(struct desktop *d)
-{
-    char parent[SOLIN_PATH_MAX];
-    unsigned keep = base_name(d->directory) - d->directory;
-    keep = keep > 1 ? keep - 1 : 1;
-    copy(parent, d->directory, keep);
-    parent[keep] = 0;
-    navigate(d, parent);
-}
-
-static void choose_page(struct desktop *d, bool next)
-{
-    if (next)
-        d->first_entry += LIST_ROWS;
-    else
-        d->first_entry -= LIST_ROWS;
-    d->selected = next ? 0 : LIST_ROWS - 1;
-    d->focus = FILES;
-    refresh(d);
-}
-
-static void set_document(struct desktop *d, const char *path, unsigned size)
-{
-    copy(d->document, path, length(path) + 1);
-    copy(d->text, d->scratch, size);
-    copy(d->saved, d->scratch, size);
-    d->size = d->saved_size = size;
-    d->caret = d->first_line = d->first_column = 0;
-    d->dirty = false;
-    d->focus = EDITOR;
-    index_lines(d);
-}
-
-static bool can_leave(struct desktop *d)
-{
-    if (!d->dirty)
-        return true;
-    say(d, "Save or revert changes first.", true);
-    return false;
-}
-
-static void open_selected(struct desktop *d)
-{
-    if (d->selected >= d->row_count)
-        return;
-    char path[SOLIN_PATH_MAX];
-    if (!join_path(d->directory, d->rows[d->selected].name, path)) {
-        file_error(d, SOLIN_FILE_NAME_TOO_LONG);
-        return;
-    }
-    struct solin_file_info_long info;
-    long result = file_stat_long(path, &info, SOLIN_FILE_SELF);
-    if (result < 0) {
-        refresh(d);
-        file_error(d, result);
-    } else if (info.kind == SOLIN_FILE_DIRECTORY) {
-        navigate(d, path);
-    } else if (info.kind != SOLIN_FILE_DATA) {
-        say(d, "Choose a text file.", true);
-    } else if (can_leave(d)) {
-        long size = file_read(path, d->scratch, TEXT_LIMIT);
-        if (size == SOLIN_FILE_BUFFER_SMALL)
-            say(d, "This editor supports files up to 48 KiB.", true);
-        else if (size < 0)
-            file_error(d, size);
-        else {
-            for (long i = 0; i < size; ++i) {
-                unsigned char c = d->scratch[i];
-                if (c < ' ' && c != '\t' && c != '\n' && c != '\r') {
-                    say(d, "This file contains binary data.", true);
-                    return;
-                }
-            }
-            set_document(d, path, (unsigned)size);
-            say(d, "Opened file.", false);
-        }
-    }
-}
-
-static long publish(const char *path, const char *text, unsigned size,
-                    const char *expected, unsigned expected_size)
-{
-    /* Claim a private staging directory so simultaneous saves cannot share a file. */
-    char directory[] = "/.desktop-0000000000000000";
-    char stage[sizeof(directory) + sizeof("/text") - 1];
-    const char hex[] = "0123456789abcdef";
-    static unsigned serial;
-    long result = SOLIN_FILE_EXISTS;
-    for (unsigned retries = 0; retries < 4 && result == SOLIN_FILE_EXISTS; ++retries) {
-        unsigned long id = system_uptime_ms() << 16 | (++serial & 0xffffu);
-        for (unsigned i = 0; i < 16; ++i)
-            directory[sizeof(directory) - 2 - i] = hex[(id >> (4 * i)) & 15u];
-        result = file_mkdir(directory);
-    }
-    if (result < 0)
-        return result;
-    copy(stage, directory, sizeof(directory) - 1);
-    copy(stage + sizeof(directory) - 1, "/text", sizeof("/text"));
-    result = file_write(stage, text, size, 0);
-    if (result >= 0)
-        result = file_rename_if(stage, path, expected, expected_size);
-    if (result < 0)
-        file_remove(stage);
-    file_remove(directory);
-    return result;
-}
-
-static void save(struct desktop *d)
-{
-    if (!d->document[0])
-        return;
-    if (!d->dirty) {
-        say(d, "No unsaved changes.", false);
-        return;
-    }
-    long result = publish(d->document, d->text, d->size, d->saved, d->saved_size);
-    if (result == SOLIN_FILE_CHANGED)
-        say(d, "The file changed on disk. Edits are still open.", true);
-    else if (result < 0)
-        file_error(d, result);
-    else {
-        copy(d->saved, d->text, d->size);
-        d->saved_size = d->size;
-        d->dirty = false;
-        say(d, "Saved file.", false);
-        refresh(d);
-    }
-}
-
-static void revert(struct desktop *d)
-{
-    copy(d->text, d->saved, d->saved_size);
-    d->size = d->saved_size;
-    d->caret = 0;
-    d->dirty = false;
-    d->focus = EDITOR;
-    index_lines(d);
-    follow_caret(d);
-    say(d, "Restored saved text.", false);
-}
-
-static void create(struct desktop *d)
-{
-    if (!d->name_size || (d->name[0] == '.' &&
-        (d->name_size == 1 || (d->name_size == 2 && d->name[1] == '.')))) {
-        say(d, "Enter a file name.", true);
-        d->focus = NAME;
-        return;
-    }
-    char path[SOLIN_PATH_MAX];
-    if (!join_path(d->directory, d->name, path)) {
-        file_error(d, SOLIN_FILE_NAME_TOO_LONG);
-        d->focus = NAME;
-        return;
-    }
-    long result = publish(path, "", 0, NULL, 0);
-    if (result < 0) {
-        file_error(d, result == SOLIN_FILE_CHANGED ? SOLIN_FILE_EXISTS : result);
-        d->focus = NAME;
-        return;
-    }
-    d->naming = false;
-    set_document(d, path, 0);
-    say(d, "Created file.", false);
-    refresh(d);
-}
-
-static void begin_new(struct desktop *d)
-{
-    if (!can_leave(d))
-        return;
-    d->name_size = 0;
-    d->name[0] = 0;
-    d->naming = true;
-    d->focus = NAME;
-    say(d, "Enter a name for the new file.", false);
-}
-
-static void cancel_new(struct desktop *d)
-{
-    d->naming = false;
-    d->focus = NEW;
-    say(d, "New file canceled.", false);
-}
-
-static void activate(struct desktop *d)
-{
-    switch (d->focus) {
-    case FILES:
-    case OPEN: open_selected(d); break;
-    case UP: go_up(d); break;
-    case PREVIOUS: choose_page(d, false); break;
-    case NEXT: choose_page(d, true); break;
-    case NEW: begin_new(d); break;
-    case SAVE: save(d); break;
-    case REVERT: revert(d); break;
-    case NAME:
-    case CREATE: create(d); break;
-    case CANCEL: cancel_new(d); break;
-    default: break;
-    }
-}
-
-static void next_focus(struct desktop *d)
-{
-    if (d->naming) {
-        d->focus = d->focus == CANCEL ? NAME : d->focus + 1;
-        return;
-    }
-    do {
-        d->focus = (d->focus + 1) % MAIN_FOCUS_COUNT;
-    } while (!enabled(d, d->focus));
-}
-
-static bool edit(struct desktop *d, unsigned key)
-{
-    unsigned caret = d->caret;
-    unsigned line = line_at(d, caret);
-    if (key == SOLIN_GUI_LEFT)
-        d->caret = previous_character(d, caret);
-    else if (key == SOLIN_GUI_RIGHT)
-        d->caret = next_character(d, caret);
-    else if (key == SOLIN_GUI_HOME)
-        d->caret = d->line_starts[line];
-    else if (key == SOLIN_GUI_END)
-        d->caret = line_end(d, line);
-    else if (key == SOLIN_GUI_UP || key == SOLIN_GUI_DOWN) {
-        int target = (int)line + (key == SOLIN_GUI_UP ? -1 : 1);
-        if (target >= 0 && (unsigned)target < d->line_count)
-            d->caret = character_at(d, target, column_at(d, line, caret));
-    } else if (key == '\b' || key == SOLIN_GUI_DELETE) {
-        unsigned from = key == '\b' ? previous_character(d, caret) : caret;
-        unsigned to = key == '\b' ? caret : next_character(d, caret);
-        if (from != to) {
-            copy(d->text + from, d->text + to, d->size - to);
-            d->size -= to - from;
-            d->caret = from;
-            d->dirty = true;
-            index_lines(d);
-        }
-    } else if ((key >= ' ' && key < 127) || key == '\n' || key == '\r') {
-        if (d->size == TEXT_LIMIT) {
-            say(d, "This editor supports files up to 48 KiB.", true);
-            return true;
-        }
-        for (unsigned i = d->size; i > caret; --i)
-            d->text[i] = d->text[i - 1];
-        d->text[d->caret++] = key == '\r' ? '\n' : (char)key;
-        ++d->size;
-        d->dirty = true;
-        index_lines(d);
-    } else
-        return false;
-    if (d->dirty)
-        say(d, "Unsaved changes   Ctrl+S to save", false);
-    follow_caret(d);
-    return true;
-}
-
-static bool type_name(struct desktop *d, unsigned key)
-{
-    if (key == '\b' && d->name_size)
-        d->name[--d->name_size] = 0;
-    else if (key >= ' ' && key < 127) {
-        if (key == '/' || d->name_size + 1 >= sizeof(d->name)) {
-            say(d, key == '/' ? "Use a name without slashes." : "The file name is too long.", true);
-            return true;
-        }
-        d->name[d->name_size++] = (char)key;
-        d->name[d->name_size] = 0;
-    } else
-        return false;
-    say(d, "Enter a name for the new file.", false);
-    return true;
-}
-
-static bool keypress(struct desktop *d, unsigned key, bool repeat)
-{
-    if (key == '\t') {
-        if (repeat)
-            return false;
-        next_focus(d);
-    } else if (d->naming && key == SOLIN_GUI_ESCAPE) {
-        cancel_new(d);
-    } else if (!d->naming && key == 19) {
-        if (repeat || !enabled(d, SAVE))
-            return false;
-        save(d);
-    } else if (d->focus == EDITOR) {
-        return edit(d, key);
-    } else if (key == '\n' || key == '\r') {
-        if (repeat || !enabled(d, d->focus))
-            return false;
-        activate(d);
-    } else if (d->focus == NAME) {
-        return type_name(d, key);
-    } else if (d->focus == FILES && key == SOLIN_GUI_UP) {
-        if (d->selected)
-            --d->selected;
-        else if (d->first_entry)
-            choose_page(d, false);
-        else
-            return false;
-    } else if (d->focus == FILES && key == SOLIN_GUI_DOWN) {
-        if (d->selected + 1 < d->row_count)
-            ++d->selected;
-        else if (d->more)
-            choose_page(d, true);
-        else
-            return false;
-    } else
-        return false;
-    return true;
-}
-
-static bool click(struct desktop *d, int x, int y)
-{
-    enum focus start = d->naming ? NAME : FILES;
-    enum focus end = d->naming ? FOCUS_COUNT : MAIN_FOCUS_COUNT;
-    for (enum focus i = start; i < end; ++i) {
-        if (!enabled(d, i) || !contains(controls[i], x, y))
-            continue;
-        if (i == FILES) {
-            unsigned row = (y - LIST_Y) / LIST_STEP;
-            if (row >= d->row_count)
+    struct rect r = intersect(region, (struct rect){0, 0, WIDTH, HEIGHT});
+    if (r.w) {
+        for (int y = r.y; y < r.y + r.h; y += BAND) {
+            d->clip = (struct rect){r.x, y, r.w, min(BAND, r.y + r.h - y)};
+            draw(d);
+            if (display_present(r.x, y, r.w, d->clip.h, d->pixels, r.w) < 0)
                 return false;
-            d->selected = row;
-            say(d, "Enter to open   Tab to move focus", false);
-        } else if (i == EDITOR) {
-            unsigned line = min(d->line_count - 1, d->first_line + max(0, y - TEXT_Y) / TEXT_STEP);
-            unsigned column = d->first_column + max(0, x - TEXT_X + CELL / 2) / CELL;
-            d->caret = character_at(d, line, column);
-            follow_caret(d);
         }
-        d->focus = i;
-        if (i != FILES && i != EDITOR && i != NAME)
-            activate(d);
-        return true;
     }
-    return false;
+    return true;
+}
+
+static void send(unsigned id, solin_gui_event_t event)
+{
+    if (id)
+        window_call(SOLIN_WINDOW_MANAGER_SEND, id, (unsigned long)&event, 0);
+}
+
+static void place(const struct window *w)
+{
+    struct rect r = content(w);
+    struct solin_window_position position = {r.x, r.y};
+    window_call(SOLIN_WINDOW_MANAGER_PLACE, w->id, (unsigned long)&position, 0);
+}
+
+static bool focus(struct desktop *d, unsigned id)
+{
+    if (d->focused == id && (!id || (d->count && d->windows[d->count - 1].id == id)))
+        return true;
+    struct window *target = lookup(d, id);
+    struct window *previous = lookup(d, d->focused);
+    struct rect previous_title = previous ? titlebar(previous->frame) : (struct rect){0};
+    if (d->focused != id) {
+        send(d->focused, (solin_gui_event_t){.type = SOLIN_WINDOW_FOCUS, .value = SOLIN_GUI_RELEASE});
+        d->focused = id;
+        send(id, (solin_gui_event_t){.type = SOLIN_WINDOW_FOCUS, .value = SOLIN_GUI_PRESS});
+    }
+    if (target) {
+        struct window raised = *target;
+        for (struct window *w = target; w + 1 < d->windows + d->count; ++w)
+            *w = *(w + 1);
+        d->windows[d->count - 1] = raised;
+        if (!repaint(d, raised.frame))
+            return false;
+    }
+    return repaint(d, previous_title);
+}
+
+static bool add(struct desktop *d, const struct solin_window_manager_event *event)
+{
+    if (d->count == SOLIN_WINDOW_MAX)
+        return false;
+    const struct solin_window_open *window = &event->window;
+    struct window *w = &d->windows[d->count++];
+    w->id = event->id;
+    w->width = window->width;
+    for (unsigned i = 0; i < sizeof(w->title); ++i)
+        w->title[i] = window->title[i];
+
+    struct rect frame = {341, 219, max(MIN_FRAME_WIDTH, w->width + 2),
+                         window->height + TITLE_HEIGHT + 1};
+    if (equals(w->title, apps[EDITOR].title)) {
+        frame.x = -1;
+        frame.y = BAR;
+    } else if (equals(w->title, apps[TERMINAL].title)) {
+        frame.x = 85;
+        frame.y = 130;
+    } else {
+        frame.x = max(0, min(frame.x, WIDTH - frame.w));
+        frame.y = max(BAR, min(frame.y, HEIGHT - frame.h));
+    }
+    w->frame = frame;
+    place(w);
+    return focus(d, w->id);
+}
+
+static bool remove_window(struct desktop *d, unsigned id)
+{
+    struct window *w = lookup(d, id);
+    if (!w)
+        return true;
+    struct rect old = w->frame;
+    for (; w + 1 < d->windows + d->count; ++w)
+        *w = *(w + 1);
+    --d->count;
+    if (d->dragged == id)
+        d->dragged = 0;
+    if (d->capture == id) {
+        d->capture = 0;
+        d->capture_buttons = 0;
+    }
+    if (d->focused == id) {
+        d->focused = 0;
+        if (d->count && !focus(d, d->windows[d->count - 1].id))
+            return false;
+    }
+    return repaint(d, old);
+}
+
+static bool repaint_surface(struct desktop *d, unsigned id, struct solin_window_rect damage)
+{
+    struct window *w = lookup(d, id);
+    if (!w)
+        return true;
+    struct rect area = content(w);
+    return repaint(d, (struct rect){area.x + (int)damage.x, area.y + (int)damage.y,
+                                    damage.width, damage.height});
+}
+
+static void reap(struct desktop *d)
+{
+    for (unsigned i = 0; i < APP_COUNT; ++i) {
+        if (d->children[i] > 0) {
+            int status;
+            if (process_wait(d->children[i], &status, SOLIN_WAIT_NOHANG) != 0)
+                d->children[i] = 0;
+        }
+    }
+}
+
+static bool launch(struct desktop *d, enum application app)
+{
+    const char *path = apps[app].path;
+    if (app != XSERVER) {
+        for (unsigned i = 0; i < d->count; ++i)
+            if (equals(d->windows[i].title, apps[app].title))
+                return focus(d, d->windows[i].id);
+    }
+    if (d->children[app] > 0)
+        return true;
+    if (app == XEYES && !launch(d, XSERVER))
+        return false;
+    const char *const args[] = {path, "-display", "127.0.0.1:0", "+shape"};
+    const struct solin_spawn_options options = {-1, 1, 2, 0, 0};
+    long pid = process_spawn(path, app == XEYES ? 4 : 1, args, &options);
+    if (pid > 0)
+        d->children[app] = pid;
+    else if (app != XSERVER)
+        print("desktop: application could not start.\n");
+    return true;
+}
+
+static unsigned hit(struct desktop *d, int x, int y)
+{
+    for (unsigned i = d->count; i > 0; --i)
+        if (contains(d->windows[i - 1].frame, x, y))
+            return d->windows[i - 1].id;
+    return 0;
+}
+
+static void send_pointer(struct desktop *d, unsigned id, solin_gui_event_t event)
+{
+    const struct window *w = lookup(d, id);
+    if (w) {
+        struct rect area = content(w);
+        event.x -= area.x;
+        event.y -= area.y;
+        send(id, event);
+    }
 }
 
 static bool move_pointer(struct desktop *d, int x, int y)
@@ -809,45 +352,114 @@ static bool move_pointer(struct desktop *d, int x, int y)
     if (x == d->mouse_x && y == d->mouse_y)
         return true;
     struct rect old = {d->mouse_x, d->mouse_y, CURSOR_SIZE, CURSOR_SIZE};
+    struct rect now = {x, y, CURSOR_SIZE, CURSOR_SIZE};
     d->mouse_x = x;
     d->mouse_y = y;
-    return repaint(d, old) && repaint(d, (struct rect){x, y, CURSOR_SIZE, CURSOR_SIZE});
+    struct window *drag = lookup(d, d->dragged);
+    if (drag) {
+        struct rect former = drag->frame;
+        drag->frame.x = max(32 - former.w, min(WIDTH - 32, x - d->drag_dx));
+        drag->frame.y = max(BAR, min(HEIGHT - TITLE_HEIGHT, y - d->drag_dy));
+        place(drag);
+        return repaint(d, cover(cover(former, drag->frame), cover(old, now)));
+    }
+    return repaint(d, old) && repaint(d, now);
+}
+
+static bool pointer_button(struct desktop *d, solin_gui_event_t event)
+{
+    unsigned bit = 1u << (event.key - 1);
+    bool primary = event.key == SOLIN_GUI_BUTTON_PRIMARY;
+    if (event.value == SOLIN_GUI_RELEASE) {
+        if (primary)
+            d->dragged = 0;
+        if (d->capture_buttons & bit) {
+            send_pointer(d, d->capture, event);
+            d->capture_buttons &= ~bit;
+            if (!d->capture_buttons)
+                d->capture = 0;
+        }
+        return true;
+    }
+    if (d->dragged)
+        return true;
+    if (d->capture) {
+        d->capture_buttons |= bit;
+        send_pointer(d, d->capture, event);
+        return true;
+    }
+    unsigned id = hit(d, event.x, event.y);
+    if (!id && primary) {
+        for (unsigned i = 0; i < APP_COUNT; ++i)
+            if ((i != XEYES || d->xeyes_available) && contains(apps[i].button, event.x, event.y))
+                return launch(d, i);
+    }
+    if (!focus(d, id))
+        return false;
+    const struct window *w = lookup(d, id);
+    if (!w)
+        return true;
+    if (contains(content(w), event.x, event.y)) {
+        d->capture = id;
+        d->capture_buttons |= bit;
+        send_pointer(d, id, event);
+    } else if (primary && contains(close_button(w->frame), event.x, event.y)) {
+        send(id, (solin_gui_event_t){.type = SOLIN_WINDOW_CLOSE, .value = SOLIN_GUI_PRESS});
+    } else if (primary && contains(titlebar(w->frame), event.x, event.y)) {
+        d->dragged = id;
+        d->drag_dx = event.x - w->frame.x;
+        d->drag_dy = event.y - w->frame.y;
+    }
+    return true;
+}
+
+static bool hardware(struct desktop *d, solin_gui_event_t event)
+{
+    if (event.type == SOLIN_GUI_KEY) {
+        send(d->focused, event);
+        return true;
+    }
+    if (!move_pointer(d, event.x, event.y))
+        return false;
+    if (event.type == SOLIN_GUI_BUTTON)
+        return pointer_button(d, event);
+    if (!d->dragged) {
+        unsigned id = d->capture ? d->capture : hit(d, event.x, event.y);
+        const struct window *w = lookup(d, id);
+        if (d->capture || (w && contains(content(w), event.x, event.y)))
+            send_pointer(d, id, event);
+    }
+    return true;
 }
 
 int main(void)
 {
     struct desktop *d = &desktop;
-    struct solin_display_size display;
-    if (display_size(&display) < 0 || display.width != WIDTH || display.height != HEIGHT) {
-        print("desktop: display unavailable.\n");
+    if (window_call(SOLIN_WINDOW_CLAIM, 0, 0, 0) < 0) {
+        print("desktop: display session unavailable.\n");
         return 1;
     }
     d->pixels = user_alloc(WIDTH * BAND * sizeof(*d->pixels));
-    d->text = user_alloc(TEXT_LIMIT);
-    d->saved = user_alloc(TEXT_LIMIT);
-    d->scratch = user_alloc(TEXT_LIMIT);
-    d->line_starts = user_alloc((TEXT_LIMIT + 1) * sizeof(*d->line_starts));
-    if (!d->pixels || !d->text || !d->saved || !d->scratch || !d->line_starts) {
+    if (!d->pixels) {
         print("desktop: out of memory.\n");
         return 1;
     }
-    d->line_starts[0] = 0;
-    refresh(d);
-    if (repaint(d, (struct rect){0, 0, WIDTH, HEIGHT})) {
-        solin_gui_event_t event;
-        while (gui_event_read(&event) > 0) {
-            bool redraw = false;
-            if (event.type == SOLIN_GUI_MOTION || event.type == SOLIN_GUI_BUTTON) {
-                if (!move_pointer(d, event.x, event.y))
-                    break;
-                if (event.type == SOLIN_GUI_BUTTON && event.key == SOLIN_GUI_BUTTON_PRIMARY &&
-                    event.value == SOLIN_GUI_PRESS)
-                    redraw = click(d, event.x, event.y);
-            } else if (event.type == SOLIN_GUI_KEY && event.value != SOLIN_GUI_RELEASE) {
-                redraw = keypress(d, event.key, event.value == SOLIN_GUI_REPEAT);
-            }
-            if (redraw && !repaint(d, (struct rect){0, 90, WIDTH, HEIGHT - 90}))
-                break;
+    struct solin_file_info xeyes;
+    d->xeyes_available = file_stat(apps[XEYES].path, &xeyes, SOLIN_FILE_SELF) >= 0 &&
+                        xeyes.kind == SOLIN_FILE_EXECUTABLE;
+    if (!repaint(d, (struct rect){0, 0, WIDTH, HEIGHT}) || !launch(d, EDITOR) ||
+        (d->xeyes_available && !launch(d, XSERVER)))
+        return 1;
+
+    struct solin_window_manager_event event;
+    bool running = true;
+    while (running && window_call(SOLIN_WINDOW_MANAGER_EVENT, 0, (unsigned long)&event, 0) > 0) {
+        reap(d);
+        switch (event.type) {
+        case SOLIN_WINDOW_ADDED: running = add(d, &event); break;
+        case SOLIN_WINDOW_REMOVED: running = remove_window(d, event.id); break;
+        case SOLIN_WINDOW_DAMAGE: running = repaint_surface(d, event.id, event.damage); break;
+        case SOLIN_WINDOW_HARDWARE: running = hardware(d, event.input); break;
         }
     }
     print("desktop: graphics session ended.\n");

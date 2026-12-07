@@ -5,6 +5,7 @@
 #include "linux_abi.h"
 #include "linux_terminal.h"
 #include "procfs.h"
+#include "pty.h"
 #include "rng.h"
 #include "solin.h"
 #include "store.h"
@@ -16,7 +17,7 @@
 enum { DESCRIPTION_COUNT = SOLIN_PROCESS_MAX * SOLIN_FD_MAX, PIPE_COUNT = 16, PIPE_BYTES = 4096 };
 enum fd_kind {
     REGULAR, DIRECTORY, CONSOLE_IN, CONSOLE_OUT, PIPE_IN, PIPE_OUT, UDP_SOCKET, TCP_SOCKET,
-    SERVICE_LOG, PROC_FILE, PROC_DIRECTORY, EPOLL, EVENTFD
+    SERVICE_LOG, PROC_FILE, PROC_DIRECTORY, EPOLL, EVENTFD, PTY_MASTER, PTY_SLAVE
 };
 
 struct pipe {
@@ -62,6 +63,7 @@ struct fd_description {
         struct tcp_socket *tcp;
         struct service_log *log;
         struct epoll *epoll;
+        struct pty *pty;
         struct { uint64_t count; bool semaphore; } event;
     };
 };
@@ -117,6 +119,41 @@ static struct fd_description *find_description(unsigned start)
 static bool is_console(const struct fd_description *description)
 {
     return description->kind == CONSOLE_IN || description->kind == CONSOLE_OUT;
+}
+
+static bool is_pty(const struct fd_description *description)
+{
+    return description->kind == PTY_MASTER || description->kind == PTY_SLAVE;
+}
+
+struct pty *fd_pty_end(const struct fd_table *table, int fd, bool master)
+{
+    const struct fd_description *description = lookup(table, fd);
+    return description && description->kind == (master ? PTY_MASTER : PTY_SLAVE) ?
+           description->pty : NULL;
+}
+
+long fd_pty(struct fd_table *table, int out[2], unsigned rows, unsigned columns)
+{
+    int master = find_fd(table, 0);
+    int slave = master < 0 ? -1 : find_fd(table, master + 1);
+    struct fd_description *front = find_description(0);
+    struct fd_description *back = front ? find_description(front - descriptions + 1) : NULL;
+    if (slave < 0 || !back)
+        return SOLIN_FD_TABLE_FULL;
+
+    struct pty *terminal = pty_create(rows, columns);
+    if (!terminal)
+        return SOLIN_FD_TABLE_FULL;
+    *front = (struct fd_description){.kind = PTY_MASTER, .refs = 1, .flags = SOLIN_FD_RDWR | FD_NONBLOCK,
+                                     .pty = terminal};
+    *back = (struct fd_description){.kind = PTY_SLAVE, .refs = 1, .flags = SOLIN_FD_RDWR,
+                                    .pty = terminal};
+    table->entries[master] = front;
+    table->entries[slave] = back;
+    out[0] = master;
+    out[1] = slave;
+    return 0;
 }
 
 void fd_init_stdio(struct fd_table *table, bool console_input)
@@ -177,6 +214,8 @@ long fd_close(struct fd_table *table, int fd)
     case DIRECTORY: store_stream_drop(description->file.slot); break;
     case PIPE_IN: description->pipe->reader = false; break;
     case PIPE_OUT: description->pipe->writer = false; break;
+    case PTY_MASTER:
+    case PTY_SLAVE: pty_close(description->pty, description->kind == PTY_MASTER); break;
     case UDP_SOCKET: udp_close(description->udp); break;
     case TCP_SOCKET: tcp_close(description->tcp); break;
     case EPOLL: description->epoll->used = false; break;
@@ -315,7 +354,9 @@ long fd_get_info(const struct fd_table *table, int fd, struct fd_info *info)
         break;
     case DIRECTORY: info->type = FD_DIRECTORY; break;
     case CONSOLE_IN:
-    case CONSOLE_OUT: info->type = FD_TERMINAL; break;
+    case CONSOLE_OUT:
+    case PTY_MASTER:
+    case PTY_SLAVE: info->type = FD_TERMINAL; break;
     case PIPE_IN:
     case PIPE_OUT: info->type = FD_PIPE; break;
     case UDP_SOCKET:
@@ -645,6 +686,13 @@ long fd_read(struct fd_table *table, int fd, void *buffer, size_t count, bool co
     }
     if (description->kind == PIPE_IN)
         return pipe_read(description->pipe, buffer, count);
+    if (is_pty(description)) {
+        bool master = description->kind == PTY_MASTER;
+        if (!master && !console_input && pty_session(description->pty) &&
+            pty_master_open(description->pty))
+            return SOLIN_FD_BLOCKED;
+        return pty_read_end(description->pty, master, buffer, count);
+    }
     if (description->kind == TCP_SOCKET)
         return tcp_read(description->tcp, buffer, count, false);
     if (description->kind == UDP_SOCKET) {
@@ -701,6 +749,12 @@ static struct fd_description *writable_description(const struct fd_table *table,
          !(description->flags & (SOLIN_FD_WRONLY | SOLIN_FD_RDWR))))
         return NULL;
     return description;
+}
+
+bool fd_is_tcp_stream(const struct fd_table *table, int fd)
+{
+    const struct fd_description *description = lookup(table, fd);
+    return description && description->kind == TCP_SOCKET;
 }
 
 bool fd_can_write(const struct fd_table *table, int fd)
@@ -793,6 +847,8 @@ long fd_write(struct fd_table *table, int fd, const void *buffer, size_t count)
     }
     if (description->kind == PIPE_OUT)
         return pipe_write(description->pipe, buffer, count);
+    if (is_pty(description))
+        return pty_write_end(description->pty, description->kind == PTY_MASTER, buffer, count);
     if (description->kind == TCP_SOCKET)
         return tcp_write(description->tcp, buffer, count);
     if (description->kind == UDP_SOCKET)
@@ -822,6 +878,14 @@ bool fd_ready(struct fd_table *table, int fd, bool writing, bool console_input)
         return !description->pipe->writer || description->pipe->length;
     if (!writing && description->kind == CONSOLE_IN)
         return console_input && console_input_ready();
+    if (is_pty(description)) {
+        bool master = description->kind == PTY_MASTER;
+        bool readable = console_input || !pty_session(description->pty);
+        unsigned events = pty_poll(description->pty, master, readable);
+        unsigned mask = (writing ? LINUX_POLLOUT : LINUX_POLLIN) | LINUX_POLLHUP;
+        return (events & mask) || (!writing && !master && readable &&
+                                  pty_read_timed_out(description->pty));
+    }
     if (description->kind == TCP_SOCKET)
         return tcp_ready(description->tcp, writing);
     if (description->kind == UDP_SOCKET && (description->flags & SOLIN_FD_RDWR))
@@ -841,6 +905,11 @@ static unsigned poll_description(const struct fd_description *description, unsig
         break;
     case CONSOLE_OUT:
         available = LINUX_POLLOUT | LINUX_POLLWRNORM;
+        break;
+    case PTY_MASTER:
+    case PTY_SLAVE:
+        available = pty_poll(description->pty, description->kind == PTY_MASTER,
+                             console_input || !pty_session(description->pty));
         break;
     case PIPE_IN:
         available = description->pipe->length ? LINUX_POLLIN | LINUX_POLLRDNORM : 0;
@@ -1063,6 +1132,14 @@ long fd_linux_epoll_collect(struct fd_table *table, int epfd, uintptr_t output, 
     return count;
 }
 
+static long native_fd_result(const struct fd_table *table, int fd, long result)
+{
+    const struct fd_description *description = lookup(table, fd);
+    if (result == SOLIN_FD_BLOCKED && description && (description->flags & FD_NONBLOCK))
+        return SOLIN_FD_WOULD_BLOCK;
+    return result;
+}
+
 long fd_syscall(struct fd_table *table, unsigned long call, uintptr_t a0, uintptr_t a1,
                 uintptr_t a2, bool console_input)
 {
@@ -1093,13 +1170,22 @@ long fd_syscall(struct fd_table *table, unsigned long call, uintptr_t a0, uintpt
     if (a0 >= SOLIN_FD_MAX)
         return SOLIN_FD_BAD_FD;
     switch (call) {
+    case SOLIN_SYS_FD_NONBLOCK: {
+        struct fd_description *description = lookup(table, a0);
+        if (!description)
+            return SOLIN_FD_BAD_FD;
+        if (a1 > 1)
+            return SOLIN_FILE_INVALID;
+        return fd_set_flags(table, a0,
+            (description->flags & ~FD_NONBLOCK) | (a1 ? FD_NONBLOCK : 0));
+    }
     case SOLIN_SYS_FD_READ:
         if (user_range(a1, a2, true))
-            return fd_read(table, a0, (void *)a1, a2, console_input);
+            return native_fd_result(table, a0, fd_read(table, a0, (void *)a1, a2, console_input));
         return SOLIN_FILE_INVALID;
     case SOLIN_SYS_FD_WRITE:
         if (user_range(a1, a2, false))
-            return fd_write(table, a0, (const void *)a1, a2);
+            return native_fd_result(table, a0, fd_write(table, a0, (const void *)a1, a2));
         return SOLIN_FILE_INVALID;
     case SOLIN_SYS_FD_CLOSE:
         return fd_close(table, a0);
@@ -1111,7 +1197,7 @@ long fd_syscall(struct fd_table *table, unsigned long call, uintptr_t a0, uintpt
     }
     case SOLIN_SYS_FD_ISATTY: {
         struct fd_description *description = lookup(table, a0);
-        return description ? is_console(description) : SOLIN_FD_BAD_FD;
+        return description ? is_console(description) || is_pty(description) : SOLIN_FD_BAD_FD;
     }
     default:
         return SOLIN_FILE_INVALID;
@@ -1234,7 +1320,7 @@ long fd_socket_syscall(struct fd_table *table, unsigned long call, uintptr_t a0,
         long result = socket_accept(table, description->tcp, &peer);
         if (result >= 0 && a1)
             memcpy((void *)a1, &peer, sizeof(peer));
-        return result;
+        return native_fd_result(table, a0, result);
     }
     case SOLIN_SYS_CONNECT:
         if (description->kind != TCP_SOCKET || !user_range(a1, sizeof(peer), false))

@@ -1068,6 +1068,44 @@ static long linux_iov(struct fd_table *table, int fd, uintptr_t address, size_t 
     return completed;
 }
 
+/* AArch64 Linux msghdr, including the ABI's padding after the two 32-bit fields. */
+struct linux_msghdr {
+    uint64_t name;
+    uint32_t name_length, pad1;
+    uint64_t iov, iov_count, control, control_size;
+    uint32_t flags, pad2;
+};
+_Static_assert(sizeof(struct linux_msghdr) == 56, "Linux msghdr layout");
+
+static long linux_recvmsg(struct fd_table *table, int fd, uintptr_t address, unsigned flags)
+{
+    enum { MSG_DONTWAIT = 0x40, MSG_CMSG_CLOEXEC = 0x40000000 };
+    struct linux_msghdr message;
+    if (fd_get_flags(table, fd) < 0)
+        return -LINUX_EBADF;
+    if (!fd_is_tcp_stream(table, fd)) {
+        struct fd_info info;
+        return fd_get_info(table, fd, &info) == 0 && info.type == FD_SOCKET ?
+               -LINUX_EOPNOTSUPP : -LINUX_ENOTSOCK;
+    }
+    if (flags & ~(MSG_DONTWAIT | MSG_CMSG_CLOEXEC))
+        return -LINUX_EOPNOTSUPP;
+    if (!user_range(address, sizeof(message), true))
+        return -LINUX_EFAULT;
+    memcpy(&message, (const void *)address, sizeof(message));
+    long result = linux_iov(table, fd, message.iov, message.iov_count, false, false);
+    if (result == SOLIN_FD_BLOCKED && (flags & MSG_DONTWAIT))
+        return -LINUX_EAGAIN;
+    if (result >= 0) {
+        /* Connected TCP delivers bytes without ancillary data or a sender address. */
+        message.name_length = 0;
+        message.control_size = 0;
+        message.flags = 0;
+        memcpy((void *)address, &message, sizeof(message));
+    }
+    return result;
+}
+
 static long linux_sendfile(struct fd_table *table, int out_fd, int in_fd, uintptr_t address,
                            size_t count)
 {
@@ -1109,6 +1147,7 @@ bool linux_files_ready(struct fd_table *table, unsigned long call, int fd, bool 
 {
     switch (call) {
     case LINUX_SYS_READ:
+    case LINUX_SYS_RECVMSG:
     case LINUX_SYS_READV:
         return fd_ready(table, fd, false, console_input);
     case LINUX_SYS_WRITE:
@@ -1154,6 +1193,7 @@ long linux_files_syscall(struct fd_table *table, unsigned *cwd, unsigned umask, 
     case LINUX_SYS_READ:
     case LINUX_SYS_WRITE:
         return linux_io(table, (int)a0, a1, a2, call == LINUX_SYS_WRITE, console_input);
+    case LINUX_SYS_RECVMSG: return linux_recvmsg(table, (int)a0, a1, a2);
     case LINUX_SYS_READV:
     case LINUX_SYS_WRITEV:
         return linux_iov(table, (int)a0, a1, a2, call == LINUX_SYS_WRITEV, console_input);

@@ -4,6 +4,10 @@
 #include "user_abi.h"
 #include "gui_abi.h"
 
+long pty_open(int pair[2], unsigned rows, unsigned columns);
+long pty_resize(int master, unsigned rows, unsigned columns);
+long pty_read(int master, void *buffer, unsigned long size, unsigned wait_ms);
+
 long display_size(struct solin_display_size *out);
 /* Present a rectangle of XRGB8888 pixels. The source stride is in pixels. */
 long display_present(unsigned x, unsigned y, unsigned width, unsigned height,
@@ -17,6 +21,7 @@ long console_read(char *buf, unsigned long cap);
 long process_list(void);
 /* Exit with status 124 at the deadline, including during blocked I/O. Zero cancels. */
 long process_alarm(unsigned milliseconds);
+long process_delay(unsigned milliseconds);
 long process_service_listens(unsigned long root_pid, unsigned port, unsigned wait_for_listener);
 void *user_alloc(unsigned long bytes);
 
@@ -98,6 +103,8 @@ long fd_close(int fd);
 long fd_pipe(int ends[2]);
 long fd_isatty(int fd);
 long fd_size(int fd);
+/* Read, write, and accept return SOLIN_FD_WOULD_BLOCK instead of waiting. */
+long fd_nonblock(int fd, unsigned enabled);
 
 /* File calls return byte counts, or a negative solin_file_error. Reads return
    the entire file without a terminator. Writes take data (0) or an ELF (1). */

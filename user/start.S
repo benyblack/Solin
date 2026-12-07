@@ -1,5 +1,6 @@
 #include <user_abi.h>
 #include <gui_abi.h>
+#include <window_abi.h>
 
 .section .text.start, "ax"
 .global _start
@@ -24,6 +25,7 @@ syscall console_write, SOLIN_SYS_WRITE
 syscall console_read, SOLIN_SYS_CONSOLE_READ
 syscall process_list, SOLIN_SYS_PS
 syscall process_alarm, SOLIN_SYS_PROCESS_ALARM
+syscall process_delay, SOLIN_SYS_PROCESS_DELAY
 syscall process_service_listens, SOLIN_SYS_SERVICE_LISTENS
 syscall file_read, SOLIN_SYS_FILE_READ
 syscall file_write, SOLIN_SYS_FILE_WRITE
@@ -38,6 +40,7 @@ syscall fd_close, SOLIN_SYS_FD_CLOSE
 syscall fd_pipe, SOLIN_SYS_FD_PIPE
 syscall fd_isatty, SOLIN_SYS_FD_ISATTY
 syscall fd_size, SOLIN_SYS_FD_SIZE
+syscall fd_nonblock, SOLIN_SYS_FD_NONBLOCK
 syscall process_spawn, SOLIN_SYS_SPAWN
 syscall process_wait, SOLIN_SYS_WAIT
 syscall process_kill, SOLIN_SYS_KILL
@@ -91,3 +94,7 @@ syscall solin_service_control, SOLIN_SYS_SERVICE_CONTROL
 syscall display_size, SOLIN_SYS_DISPLAY_SIZE
 syscall display_present, SOLIN_SYS_DISPLAY_PRESENT
 syscall gui_event_read, SOLIN_SYS_GUI_INPUT
+syscall window_call, SOLIN_SYS_WINDOW
+syscall pty_open, SOLIN_SYS_PTY_OPEN
+syscall pty_resize, SOLIN_SYS_PTY_RESIZE
+syscall pty_read, SOLIN_SYS_PTY_READ

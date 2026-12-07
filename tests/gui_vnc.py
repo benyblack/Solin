@@ -81,17 +81,27 @@ class Screen:
         Path(path).write_bytes(b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", header) +
                                chunk(b"IDAT", zlib.compress(rgb, 9)) + chunk(b"IEND", b""))
 
+    def pointer(self, x, y, buttons=0):
+        self.socket.sendall(struct.pack(">BBHH", 5, buttons, x, y))
+        time.sleep(0.035)
+
     def click(self, x, y):
         for buttons in (0, 1, 0):
-            self.socket.sendall(struct.pack(">BBHH", 5, buttons, x, y))
-            time.sleep(0.035)
+            self.pointer(x, y, buttons)
 
-    def key(self, symbol, shift=False):
-        for key, pressed in ([(0xffe1, 1)] if shift else []) + [(symbol, 1), (symbol, 0)] + (
-                [(0xffe1, 0)] if shift else []):
+    def drag(self, start, end):
+        self.pointer(*start)
+        self.pointer(*start, buttons=1)
+        self.pointer(*end, buttons=1)
+        self.pointer(*end)
+
+    def key(self, symbol, shift=False, control=False):
+        modifiers = ([0xffe1] if shift else []) + ([0xffe3] if control else [])
+        for key, pressed in ([(m, 1) for m in modifiers] + [(symbol, 1), (symbol, 0)] +
+                             [(m, 0) for m in reversed(modifiers)]):
             self.socket.sendall(struct.pack(">BBxxI", 4, pressed, key))
         time.sleep(0.035)
 
     def type_text(self, text):
         for ch in text:
-            self.key(ord(ch), shift=ch.isupper())
+            self.key(ord(ch), shift=ch.isupper() or ch in '~!@#$%^&*()_+{}|:"<>?')

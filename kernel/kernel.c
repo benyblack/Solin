@@ -60,7 +60,7 @@ static size_t input_head, input_count;
 static uint64_t input_full_since;
 static bool input_overflow;
 
-static const struct linux_termios standard_termios = {
+const struct linux_termios linux_default_termios = {
     .iflag = LINUX_ICRNL | LINUX_IXON,
     .oflag = LINUX_OPOST | LINUX_ONLCR,
     .cflag = 0xbf, /* B38400 | CS8 | CREAD */
@@ -73,7 +73,7 @@ static bool linux_terminal;
 
 struct linux_termios console_get_termios(void)
 {
-    return linux_terminal ? termios : standard_termios;
+    return linux_terminal ? termios : linux_default_termios;
 }
 
 void console_set_termios(const struct linux_termios *mode)

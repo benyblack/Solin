@@ -9,7 +9,7 @@
 #define CACHE "/ubuild/cache/"
 #define HASH_START UINT64_C(14695981039346656037)
 
-enum { RULE_LIMIT = 80, HEADER_INPUT_LIMIT = 40, LINK_INPUT_LIMIT = SOLIN_ARG_MAX - 3, EXEC_LIMIT = 512 * 1024 };
+enum { RULE_LIMIT = 96, HEADER_INPUT_LIMIT = 40, LINK_INPUT_LIMIT = SOLIN_ARG_MAX - 3, EXEC_LIMIT = 512 * 1024 };
 enum action { ASSEMBLE, COMPILE, LINK, ALIAS };
 static const char *const actions[] = {"as", "cc", "ld", "alias"};
 
@@ -27,7 +27,7 @@ struct rule {
     uint64_t artifact;
 };
 
-static char manifest[12288];
+static char manifest[16384];
 static struct rule rules[RULE_LIMIT];
 static unsigned count;
 static uint64_t tools[ALIAS];

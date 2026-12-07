@@ -5,11 +5,13 @@ kernel/block.c
 kernel/netdev.c
 kernel/rng.c
 kernel/display.c
+kernel/window.c
 kernel/gui_input.c
 kernel/ipv4.c
 kernel/udp.c
 kernel/tcp.c
 kernel/fd.c
+kernel/pty.c
 kernel/linux_files.c
 kernel/file_syscalls.c
 kernel/kernel.c

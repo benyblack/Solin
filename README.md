@@ -27,11 +27,38 @@ Docker assigns free localhost ports for the browser and raw VNC. For example, `m
 
 ![Solin desktop with notes.txt selected in Files and Hello from Solin visible in Editor](docs/desktop.png)
 
-Choose **New**, type `notes.txt`, and press Enter. Type `Hello from Solin`, choose **Save**, and run `cat /notes.txt` at the serial prompt. Run `poweroff`, start `make gui` again, select the file in Files, and choose **Open**. The arrow buttons page through directories. Tab moves focus, Enter activates the focused control, and Ctrl+S saves from the editor.
+In **Files and Editor**, choose **New**, type `notes.txt`, and press Enter. Type `Hello from Solin` and choose **Save**. Click **Terminal** and type:
 
-The desktop runs as a native user program in `/bin/desktop`. It draws a fixed 640×480 display through the VirtIO GPU and receives keyboard and absolute pointer events through VirtIO input. The first release uses a US keyboard layout, an ASCII bitmap font and a 48 KiB limit per text file. It checks for changes made by another program before saving. Use the default 384 MiB VM for graphics.
+```text
+solin# cat /notes.txt
+Hello from Solin
+```
 
-To run the acceptance test, use `python3 tests/gui.py --screenshots /tmp/solin-gui`. It starts the public `make gui` target with disposable disks, drives the VNC keyboard and pointer, checks the rendered text, and compares the saved file byte for byte. It repeats after building a kernel, core userland and desktop inside Solin. Like the network tools, the desktop is a separately installed application. To activate a rebuilt desktop, run `build-userland`, then `mv /ubuild/bin/desktop /bin/desktop` from a serial-only boot before starting `make gui`.
+Terminal runs `/bin/sh` on its own 80×24 pseudoterminal. Commands, pipes and foreground jobs use Solin’s normal process and file-descriptor APIs. Ctrl+C interrupts the graphical foreground job. The serial shell stays available. Click a window to focus it, drag its title bar to move it, and click its **x** to close it. The launch buttons raise an open window or start a fresh process. Terminal and Files and Editor have separate processes, so closing Terminal keeps an unsaved document in Editor.
+
+To try stock ARM64 Linux applications, power off the VM and install them on the disk you use for graphics:
+
+```sh
+make install-htop install-xeyes SOLIN_VOLUME=solin-gui-data
+make gui SOLIN_VOLUME=solin-gui-data
+```
+
+Type `htop` in Terminal to see live processes. Use the arrow keys to select a row and press `q` to return to the shell. The **Xeyes** launcher runs the unchanged Alpine `xeyes` 1.3.0 binary with `+shape`. Move the pointer across the desktop to see both eyes follow it. The Linux client connects to Solin’s native `/bin/xserver` through X11 over loopback TCP at `127.0.0.1:6000`. The server implements the core drawing, property, input and window operations used by this client. The browser on the host displays the guest framebuffer through noVNC.
+
+![Solin Terminal displaying Hello from Solin with the Linux xeyes window looking toward the pointer](docs/desktop-apps.png)
+
+Xlib may print locale and XInput extension warnings when launching xeyes. The client tracks the pointer using the core X11 query. To see its diagnostics in Terminal, type `xeyes +shape` there and close the window to return to the prompt.
+
+The native desktop supports three simultaneous windows on a 640×480 VirtIO GPU display. Use the default 384 MiB VM for graphics. Files and Editor uses a US keyboard layout, an ASCII bitmap font and a 48 KiB limit per text file. Tab moves between controls, Enter activates the selected control, and Ctrl+S saves. Editor checks for changes on disk before overwriting a file.
+
+Run the two VNC acceptance suites with disposable factory and guest-built disks:
+
+```sh
+python3 tests/gui.py --screenshots /tmp/solin-gui
+python3 tests/gui_apps.py --screenshots /tmp/solin-gui
+```
+
+The suites check rendered text, keyboard and pointer input, saved file contents, window cleanup and the identity of the Linux binaries. The guest-built runs compile the kernel and userland inside Solin, activate the matched release and replace the four optional GUI programs (`desktop`, `editor`, `terminal`, and `xserver`) with their staged executables from `/ubuild/bin`.
 
 ## Connect two Solin VMs
 

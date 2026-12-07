@@ -1,7 +1,10 @@
 # Declare objects first with their source and all headers they read.
-as start /user/start.S /include/user_abi.h /include/service_abi.h /include/process_abi.h /include/fd_abi.h /include/net_abi.h /include/netdev_abi.h /include/ipv4_abi.h /include/gui_abi.h /include/gui_input_abi.h
+as start /user/start.S /include/user_abi.h /include/service_abi.h /include/process_abi.h /include/fd_abi.h /include/net_abi.h /include/netdev_abi.h /include/ipv4_abi.h /include/gui_abi.h /include/gui_input_abi.h /include/window_abi.h
 cc memory /kernel/memory.c /include/stddef.h /include/stdint.h
-cc desktop /user/desktop.c /user/desktop_font.h /user/api.h /include/gui_abi.h /include/gui_input_abi.h /include/user_abi.h /include/service_abi.h /include/process_abi.h /include/fd_abi.h /include/net_abi.h /include/netdev_abi.h /include/ipv4_abi.h /include/stdint.h /include/string.h /include/stdbool.h /include/stddef.h
+cc desktop /user/desktop.c /user/desktop_font.h /user/api.h /include/gui_abi.h /include/gui_input_abi.h /include/user_abi.h /include/service_abi.h /include/process_abi.h /include/fd_abi.h /include/net_abi.h /include/netdev_abi.h /include/ipv4_abi.h /include/stdint.h /include/string.h /include/stdbool.h /include/stddef.h /user/window.h /include/window_abi.h
+cc editor /user/editor.c /user/desktop_font.h /user/api.h /include/gui_abi.h /include/gui_input_abi.h /include/user_abi.h /include/service_abi.h /include/process_abi.h /include/fd_abi.h /include/net_abi.h /include/netdev_abi.h /include/ipv4_abi.h /include/stdint.h /include/string.h /include/stdbool.h /include/stddef.h /user/window.h /include/window_abi.h
+cc terminal /user/terminal.c /user/desktop_font.h /user/api.h /include/gui_abi.h /include/gui_input_abi.h /include/user_abi.h /include/service_abi.h /include/process_abi.h /include/fd_abi.h /include/net_abi.h /include/netdev_abi.h /include/ipv4_abi.h /include/stdint.h /include/string.h /include/stdbool.h /include/stddef.h /user/window.h /include/window_abi.h
+cc xserver /user/xserver.c /user/api.h /include/gui_abi.h /include/gui_input_abi.h /include/user_abi.h /include/service_abi.h /include/process_abi.h /include/fd_abi.h /include/net_abi.h /include/netdev_abi.h /include/ipv4_abi.h /include/stdint.h /include/string.h /include/stdbool.h /include/stddef.h /user/window.h /include/window_abi.h
 cc init /user/init.c /user/service_runtime.h /user/api.h /include/user_abi.h /include/service_abi.h /include/process_abi.h /include/fd_abi.h /include/net_abi.h /include/netdev_abi.h /include/ipv4_abi.h /include/stdint.h /include/gui_abi.h /include/gui_input_abi.h
 cc svc /user/svc.c /user/service.h /user/stream.h /include/package_paths.h /include/string.h /include/stddef.h /include/stdbool.h /user/service_runtime.h /user/api.h /include/user_abi.h /include/service_abi.h /include/process_abi.h /include/fd_abi.h /include/net_abi.h /include/netdev_abi.h /include/ipv4_abi.h /include/stdint.h /include/elf.h /include/package_sha256.h /include/program_format.h /user/pkg-format.h /user/pkg-sha256.h /user/socket-tools.h /user/svc-archive.h /user/svc-backup.h /include/gui_abi.h /include/gui_input_abi.h
 cc svcd /user/svcd.c /user/service.h /user/stream.h /include/package_paths.h /include/string.h /include/stddef.h /include/stdbool.h /user/service_runtime.h /user/api.h /include/user_abi.h /include/service_abi.h /include/process_abi.h /include/fd_abi.h /include/net_abi.h /include/netdev_abi.h /include/ipv4_abi.h /include/stdint.h /user/socket-tools.h /include/gui_abi.h /include/gui_input_abi.h
@@ -38,6 +41,9 @@ cc pkg /user/pkg.c /user/pkg-trial.h /user/service.h /user/service_runtime.h /us
 
 # Link targets from named objects, then install aliases of linked targets.
 ld desktop start desktop memory
+ld editor start editor memory
+ld terminal start terminal memory
+ld xserver start xserver memory
 ld init start memory init
 ld svc start memory svc
 ld svcd start memory svcd
