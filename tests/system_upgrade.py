@@ -13,7 +13,7 @@ def image_digest(volume, name):
     ], text=True).split()[0]
 
 
-def upgrade(old_image):
+def upgrade(old_image, occupied_slots=False):
     volume = subprocess.check_output(["docker", "volume", "create"], text=True).strip()
     try:
         shell_tools.IMAGE = old_image
@@ -36,6 +36,18 @@ def upgrade(old_image):
             "docker", "run", "--rm", "-v", volume + ":/data:ro", "--entrypoint",
             "disktool", IMAGE, "release", "/data/solin.img",
         ], text=True))
+        if occupied_slots:
+            subprocess.run([
+                "docker", "run", "--rm", "-v", volume + ":/data", "--entrypoint",
+                "disktool", old_image, "boot-install", "/data/solin.img", "/solin.elf",
+            ], check=True)
+            with boot(volume) as sh:
+                assert "Booting trial kernel." in sh.startup, sh.startup
+            state = subprocess.check_output([
+                "docker", "run", "--rm", "-v", volume + ":/data:ro", "--entrypoint",
+                "disktool", IMAGE, "boot-status", "/data/solin.img",
+            ], text=True)
+            assert state.strip() == "confirmed B", state
         original = image_digest(volume, "solin.img")
         shell_tools.IMAGE = IMAGE
         with boot(volume) as sh:
@@ -71,6 +83,8 @@ def upgrade(old_image):
             assert sh("cat /upgrade-note") == "original\n" and "consistent" in sh("fsck")
         if old_release < 16:
             assert image_digest(volume, "solin-before-v16.img") == original
+        if occupied_slots:
+            assert image_digest(volume, "solin-before-v25.img") == original
     finally:
         shell_tools.IMAGE = IMAGE
         subprocess.run(["docker", "volume", "rm", volume], check=True, stdout=subprocess.DEVNULL)
@@ -79,5 +93,8 @@ def upgrade(old_image):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("old_image")
-    upgrade(parser.parse_args().old_image)
+    parser.add_argument("--occupied-slots", action="store_true",
+                        help="Also populate and confirm slot B before upgrading")
+    args = parser.parse_args()
+    upgrade(args.old_image, args.occupied_slots)
     print("Disk upgrade preserved edits, deletion, and data, then built and booted a matched release.")

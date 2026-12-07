@@ -1,0 +1,3 @@
+Checkerboard
+native
+/bin/checker

@@ -1,5 +1,6 @@
 #include "arch.h"
 #include "display.h"
+#include "gpu_stream.h"
 #include "window.h"
 #include "window_abi.h"
 #include "audio.h"
@@ -57,10 +58,9 @@ enum {
 #define IMAGE_STAGING_BASE (POOL_BASE + SOLIN_PROCESS_MAX * LINUX_WINDOW_SIZE)
 #define IMAGE_STAGING_SIZE (2 * FILE_MAX)
 #define DISPLAY_BASE (IMAGE_STAGING_BASE + IMAGE_STAGING_SIZE)
-#define HAVE_DISPLAY_RAM (DISPLAY_BASE + BLOCK_SIZE <= RAM_BASE + SOLIN_RAM_MIB * 1024ul * 1024)
-#define WINDOW_BASE (DISPLAY_BASE + BLOCK_SIZE)
-#define WINDOW_POOL_SIZE (2 * BLOCK_SIZE)
-#define HAVE_WINDOW_RAM (WINDOW_BASE + WINDOW_POOL_SIZE <= RAM_BASE + SOLIN_RAM_MIB * 1024ul * 1024)
+#define RAM_END (RAM_BASE + SOLIN_RAM_MIB * 1024ul * 1024)
+#define GRAPHICS_POOL_END (DISPLAY_BASE + 6 * BLOCK_SIZE)
+#define GRAPHICS_LIMIT (GRAPHICS_POOL_END < RAM_END ? GRAPHICS_POOL_END : RAM_END)
 static size_t display_backing_size, window_backing_size;
 #define LEGACY_STACK_BASE (SOLIN_USER_TEXT + 4 * SOLIN_PAGE_SIZE)
 #define LEGACY_STACK_SIZE (4 * SOLIN_PAGE_SIZE)
@@ -187,12 +187,18 @@ void user_init(void)
 
     /* The second RAM block is the native process window. Kernel data and backing memory
        live above it and remain privileged in every address space. */
-    /* Leave the next frame privileged in every address space for optional scanout. */
-    uintptr_t limit = HAVE_WINDOW_RAM ? WINDOW_BASE + WINDOW_POOL_SIZE :
-                      DISPLAY_BASE + (HAVE_DISPLAY_RAM ? BLOCK_SIZE : 0);
-    for (uintptr_t address = RAM_BASE + 2 * BLOCK_SIZE; address < limit; address += BLOCK_SIZE)
+    for (uintptr_t address = RAM_BASE + 2 * BLOCK_SIZE;
+         address + BLOCK_SIZE <= GRAPHICS_LIMIT; address += BLOCK_SIZE)
         kernel_tables.regions[(address - RAM_BASE) / BLOCK_SIZE] =
             address | BLOCK | normal_ram | PRIV_XN | USER_XN;
+
+#if SOLIN_RAM_MIB >= 400
+    _Static_assert(GRAPHICS_POOL_END <= RAM_END - GPU_MAILBOX_BYTES, "separate graphics pools");
+    for (uintptr_t address = RAM_END - GPU_MAILBOX_BYTES; address < RAM_END; address += BLOCK_SIZE)
+        kernel_tables.regions[(address - RAM_BASE) / BLOCK_SIZE] =
+            address | BLOCK | normal_ram | PRIV_XN | USER_XN;
+    gpu_stream_init(RAM_END - GPU_MAILBOX_BYTES);
+#endif
 
     for (unsigned i = 0; i < SOLIN_PROCESS_MAX; ++i) {
         processes[i].tables = &process_tables[i];
@@ -207,9 +213,15 @@ void user_init(void)
     arch_enable_translation(control | 1);
 }
 
+bool user_graphics_fits(size_t display_bytes, size_t window_bytes)
+{
+    size_t capacity = (GRAPHICS_LIMIT - DISPLAY_BASE) / BLOCK_SIZE * BLOCK_SIZE;
+    return display_bytes <= capacity && window_bytes <= capacity - display_bytes;
+}
+
 void *user_display_backing(size_t bytes)
 {
-    if (!HAVE_DISPLAY_RAM || !bytes || bytes > BLOCK_SIZE)
+    if (!bytes || !user_graphics_fits(bytes, 0))
         return NULL;
     display_backing_size = bytes;
     return (void *)DISPLAY_BASE;
@@ -217,16 +229,16 @@ void *user_display_backing(size_t bytes)
 
 void *user_window_backing(size_t bytes)
 {
-    if (!HAVE_WINDOW_RAM || !bytes || bytes > WINDOW_POOL_SIZE)
+    if (!display_backing_size || !bytes || !user_graphics_fits(display_backing_size, bytes))
         return NULL;
     window_backing_size = bytes;
-    return (void *)WINDOW_BASE;
+    return (void *)(DISPLAY_BASE + display_backing_size);
 }
 
 size_t process_memory_reserved(void)
 {
     return BLOCK_SIZE + SOLIN_PROCESS_MAX * LINUX_WINDOW_SIZE + IMAGE_STAGING_SIZE +
-           display_backing_size + window_backing_size;
+           display_backing_size + window_backing_size + gpu_stream_reserved();
 }
 
 static struct process *linux_process(struct process *task)
@@ -578,6 +590,7 @@ static void clear_linux_tid(struct process *task)
 
 static void finish_process(struct process *process, int status)
 {
+    gpu_stream_release(process - processes);
     window_process_exit(process->pid);
     audio_reset(process->pid);
     if (process->pid == 1 || process->boot_shell)
@@ -3397,6 +3410,10 @@ static long dispatch(struct user_context *frame)
     switch (call) {
     case SOLIN_SYS_WINDOW:
         return window_syscall(a0, a1, a2, a3);
+    case SOLIN_SYS_GPU_STREAM:
+        if (a0 > 3 || ((a0 == 1 || a0 == 2) && (!a2 || !user_range(a1, a2, a0 == 2))))
+            return SOLIN_FILE_INVALID;
+        return gpu_stream_io(current - processes, a0, (void *)a1, a2);
     case SOLIN_SYS_AUDIO:
         if (a0 == SOLIN_AUDIO_RESET)
             return audio_reset(current->pid);
@@ -3418,9 +3435,12 @@ static long dispatch(struct user_context *frame)
     case SOLIN_SYS_DISPLAY_PRESENT: {
         if (!window_display_allowed(current->pid))
             return SOLIN_DISPLAY_INVALID;
+        struct solin_display_size size;
+        if (display_dimensions(&size) < 0)
+            return SOLIN_DISPLAY_UNAVAILABLE;
         uintptr_t pixels = frame->x[4], stride = frame->x[5];
-        if (!a2 || !a3 || a0 >= SOLIN_DISPLAY_WIDTH || a1 >= SOLIN_DISPLAY_HEIGHT ||
-            a2 > SOLIN_DISPLAY_WIDTH - a0 || a3 > SOLIN_DISPLAY_HEIGHT - a1 ||
+        if (!a2 || !a3 || a0 >= size.width || a1 >= size.height ||
+            a2 > size.width - a0 || a3 > size.height - a1 ||
             stride < a2 || stride > UINT32_MAX || (pixels & 3))
             return SOLIN_DISPLAY_INVALID;
         size_t bytes = ((a3 - 1) * stride + a2) * sizeof(uint32_t);
@@ -3830,6 +3850,24 @@ static void expire_process_alarm(struct process *process)
     linux_queue_signal(process, NULL, LINUX_SIGALRM);
 }
 
+/* Keep the normal scheduler quantum, but honor an earlier native sleep
+ * deadline. Short waits for an asynchronous graphics transfer otherwise
+ * cost a whole 10 ms quantum for each ring refill. */
+static void arm_scheduler_timer(void)
+{
+    uint64_t now = uptime_millis();
+    unsigned delay = 10;
+    for (unsigned i = 0; i < SOLIN_PROCESS_MAX; ++i) {
+        struct process *p = &processes[i];
+        if (!p->pid || p->exited || !p->blocked || !p->delay_deadline)
+            continue;
+        uint64_t remaining = p->delay_deadline > now ? p->delay_deadline - now : 1;
+        if (remaining < delay)
+            delay = remaining;
+    }
+    arch_timer_arm(timer_frequency() * delay / 1000);
+}
+
 static bool process_step(void)
 {
     for (unsigned i = 0; i < SOLIN_PROCESS_MAX; ++i) {
@@ -3871,7 +3909,7 @@ static bool process_step(void)
         scheduler_next = (index + 1) % SOLIN_PROCESS_MAX;
         if (deliver_linux_signal(&process->context)) {
             console_rx_irq(console_buffer_ready());
-            timer_arm();
+            arm_scheduler_timer();
             user_resumed_at = timer_ticks();
             user_resume(&process->context);
             timer_stop();
@@ -3944,7 +3982,7 @@ void process_boot(void)
             bool rx = console_buffer_ready();
             console_rx_irq(rx);
             if (!rx || netdev_present() || timed_process_pending())
-                timer_arm();
+                arm_scheduler_timer();
             uint64_t idle_started = timer_ticks();
             console_wait();
             cpu_idle_ticks += timer_ticks() - idle_started;

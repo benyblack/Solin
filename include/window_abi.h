@@ -10,10 +10,13 @@
 /* MANAGER_PIXELS read mode. A return of 1 guarantees the whole rectangle
    was copied. Otherwise the compositor redraws it from the background. */
 #define SOLIN_WINDOW_READ_OPAQUE 1u
+/* Preserve the transparency sentinel when reading an uncomposited texture. */
+#define SOLIN_WINDOW_READ_RAW 2u
 
 #ifndef __ASSEMBLER__
 #include "gui_abi.h"
 
+/* Buffer size for callers targeting the original 640x480 display. */
 #define SOLIN_WINDOW_BACKING_SIZE \
     (SOLIN_WINDOW_MAX * SOLIN_DISPLAY_WIDTH * SOLIN_DISPLAY_HEIGHT * sizeof(unsigned))
 
@@ -35,12 +38,19 @@ enum solin_window_operation {
     SOLIN_WINDOW_CLIPBOARD_STATE,  /* Selection and output solin_clipboard_state. */
     SOLIN_WINDOW_CLIPBOARD_OWNER,  /* Selection, external ownership, unconditional clear. */
     SOLIN_WINDOW_CLIPBOARD_RESULT, /* Bridge supplies a conversion for the pending token. */
+    SOLIN_WINDOW_FULLSCREEN,      /* Client requests a fullscreen transition. */
+};
+
+enum solin_window_resize_mode {
+    SOLIN_WINDOW_RESIZE_NORMAL,
+    SOLIN_WINDOW_RESIZE_FULLSCREEN,
+    SOLIN_WINDOW_RESIZE_RESTORE,
 };
 
 enum solin_window_event_type {
     SOLIN_WINDOW_CLOSE = SOLIN_GUI_KEY + 1,
     SOLIN_WINDOW_FOCUS,
-    SOLIN_WINDOW_RESIZE, /* x and y are the new content width and height. */
+    SOLIN_WINDOW_RESIZE, /* x/y are the new size and value indicates fullscreen. */
     SOLIN_WINDOW_CLIPBOARD, /* key is the selection and value is the transfer token. */
 };
 
@@ -73,6 +83,7 @@ enum solin_window_manager_event_type {
     SOLIN_WINDOW_REMOVED,
     SOLIN_WINDOW_DAMAGE,
     SOLIN_WINDOW_HARDWARE,
+    SOLIN_WINDOW_FULLSCREEN_REQUEST, /* input.value indicates requested state. */
 };
 
 struct solin_window_open {

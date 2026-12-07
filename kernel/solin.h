@@ -25,6 +25,7 @@ bool process_uses_executable(unsigned slot);
 uint64_t process_current_pid(void);
 size_t process_memory_reserved(void);
 void *user_display_backing(size_t bytes);
+bool user_graphics_fits(size_t display_bytes, size_t window_bytes);
 void *user_window_backing(size_t bytes);
 void reboot(void);
 void console_putc(char c);
@@ -39,7 +40,6 @@ void poweroff(void);
 void user_init(void);
 void process_boot(void);
 bool user_range(uintptr_t address, size_t bytes, bool writable);
-void timer_arm(void);
 void timer_stop(void);
 void acknowledge_irq(void);
 

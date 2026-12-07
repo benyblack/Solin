@@ -7,6 +7,7 @@
 #include "ipv4_abi.h"
 #include "service_abi.h"
 
+#define SOLIN_SYS_GPU_STREAM 102
 #define SOLIN_SYS_WRITE 1
 #define SOLIN_SYS_EXIT  2
 #define SOLIN_SYS_PS    3

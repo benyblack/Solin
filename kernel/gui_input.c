@@ -1,4 +1,5 @@
 #include "arch.h"
+#include "display.h"
 #include "gui_abi.h"
 #include "gui_input.h"
 #include "solin.h"
@@ -312,8 +313,10 @@ static unsigned scale_axis(const struct axis *axis, unsigned pixels)
 
 static void publish_pointer(void)
 {
-    unsigned x = scale_axis(&axes[ABS_X], SOLIN_DISPLAY_WIDTH);
-    unsigned y = scale_axis(&axes[ABS_Y], SOLIN_DISPLAY_HEIGHT);
+    struct solin_display_size size = {SOLIN_DISPLAY_WIDTH, SOLIN_DISPLAY_HEIGHT};
+    display_dimensions(&size);
+    unsigned x = scale_axis(&axes[ABS_X], size.width);
+    unsigned y = scale_axis(&axes[ABS_Y], size.height);
     if (x != pointer_x || y != pointer_y) {
         pointer_x = x;
         pointer_y = y;

@@ -8,6 +8,7 @@ long pty_open(int pair[2], unsigned rows, unsigned columns);
 long pty_resize(int master, unsigned rows, unsigned columns);
 long pty_read(int master, void *buffer, unsigned long size, unsigned wait_ms);
 
+long gpu_stream(unsigned op, void *data, unsigned count);
 long display_size(struct solin_display_size *out);
 /* Present a rectangle of XRGB8888 pixels. The source stride is in pixels. */
 long display_present(unsigned x, unsigned y, unsigned width, unsigned height,

@@ -1,6 +1,7 @@
 #include "arch.h"
 #include "display.h"
 #include "solin.h"
+#include "window_abi.h"
 #include <string.h>
 
 /* Modern VirtIO MMIO control queue. Every request completes synchronously. */
@@ -14,8 +15,9 @@ enum {
     STATUS_FAILED = 128,
     CONTROL_QUEUE = 0, QUEUE_SIZE = 8, NEXT = 1, DEVICE_WRITES = 2, NO_INTERRUPT = 1,
     GPU_DEVICE = 16, RESOURCE = 1, SCANOUT = 0, B8G8R8X8_UNORM = 2,
-    RESOURCE_CREATE_2D = 0x101, SET_SCANOUT = 0x103, RESOURCE_FLUSH = 0x104,
-    TRANSFER_TO_HOST_2D = 0x105, RESOURCE_ATTACH_BACKING = 0x106, OK_NODATA = 0x1100,
+    GET_DISPLAY_INFO = 0x100, RESOURCE_CREATE_2D = 0x101, SET_SCANOUT = 0x103, RESOURCE_FLUSH = 0x104,
+    TRANSFER_TO_HOST_2D = 0x105, RESOURCE_ATTACH_BACKING = 0x106,
+    OK_NODATA = 0x1100, OK_DISPLAY_INFO = 0x1101, MAX_SCANOUTS = 16,
 };
 
 struct descriptor { uint64_t address; uint32_t bytes; uint16_t flags, next; };
@@ -48,15 +50,19 @@ static volatile struct {
     struct { uint32_t id, bytes; } ring[QUEUE_SIZE];
 } used;
 static union {
+    struct gpu_header header;
     struct gpu_create create;
     struct gpu_backing backing;
     struct gpu_scanout scanout;
     struct gpu_transfer transfer;
     struct gpu_flush flush;
 } request;
-static volatile struct gpu_header response;
-static uint32_t (*backing)[SOLIN_DISPLAY_WIDTH];
-static const size_t backing_bytes = SOLIN_DISPLAY_HEIGHT * SOLIN_DISPLAY_WIDTH * sizeof(uint32_t);
+static volatile struct {
+    struct gpu_header header;
+    struct { struct gpu_rect rect; uint32_t enabled, flags; } modes[MAX_SCANOUTS];
+} response;
+static uint32_t *backing;
+static struct solin_display_size dimensions = {SOLIN_DISPLAY_WIDTH, SOLIN_DISPLAY_HEIGHT};
 
 static void set_address(unsigned reg, uintptr_t address)
 {
@@ -104,13 +110,13 @@ static bool configure_queue(void)
     return true;
 }
 
-static bool submit(unsigned bytes)
+static bool submit_response(unsigned bytes, unsigned capacity, unsigned response_type)
 {
     uint16_t index = avail.index;
     unsigned slot = index % QUEUE_SIZE;
-    response.type = 0;
+    response.header.type = 0;
     desc[0] = (struct descriptor){(uintptr_t)&request, bytes, NEXT, 1};
-    desc[1] = (struct descriptor){(uintptr_t)&response, sizeof(response), DEVICE_WRITES, 0};
+    desc[1] = (struct descriptor){(uintptr_t)&response, capacity, DEVICE_WRITES, 0};
     avail.ring[slot] = 0;
     arch_barrier();
     avail.index = (uint16_t)(index + 1);
@@ -123,12 +129,17 @@ static bool submit(unsigned bytes)
     arch_barrier();
     REG(INT_ACK) = REG(INT_STATUS) & 3;
     return used.index == (uint16_t)(index + 1) && used.ring[slot].id == 0 &&
-           used.ring[slot].bytes == sizeof(response) && response.type == OK_NODATA;
+           used.ring[slot].bytes == capacity && response.header.type == response_type;
+}
+
+static bool submit(unsigned bytes)
+{
+    return submit_response(bytes, sizeof(response.header), OK_NODATA);
 }
 
 static bool flush(struct gpu_rect rect)
 {
-    uint64_t offset = ((uint64_t)rect.y * SOLIN_DISPLAY_WIDTH + rect.x) * sizeof(uint32_t);
+    uint64_t offset = ((uint64_t)rect.y * dimensions.width + rect.x) * sizeof(uint32_t);
     request.transfer = (struct gpu_transfer){.header = {.type = TRANSFER_TO_HOST_2D}, .rect = rect,
                                             .offset = offset, .id = RESOURCE};
     if (!submit(sizeof(request.transfer)))
@@ -137,9 +148,9 @@ static bool flush(struct gpu_rect rect)
     return submit(sizeof(request.flush));
 }
 
-static bool configure_scanout(void)
+static bool configure_scanout(size_t backing_bytes)
 {
-    const struct gpu_rect screen = {0, 0, SOLIN_DISPLAY_WIDTH, SOLIN_DISPLAY_HEIGHT};
+    const struct gpu_rect screen = {0, 0, dimensions.width, dimensions.height};
     request.create = (struct gpu_create){.header = {.type = RESOURCE_CREATE_2D}, .id = RESOURCE,
                                          .format = B8G8R8X8_UNORM, .width = screen.width,
                                          .height = screen.height};
@@ -155,17 +166,33 @@ static bool configure_scanout(void)
     return submit(sizeof(request.scanout)) && flush(screen);
 }
 
+static size_t choose_scanout(void)
+{
+    request.header = (struct gpu_header){.type = GET_DISPLAY_INFO};
+    size_t high_bytes = SOLIN_DISPLAY_MAX_WIDTH * SOLIN_DISPLAY_MAX_HEIGHT * sizeof(uint32_t);
+    if (submit_response(sizeof(request.header), sizeof(response), OK_DISPLAY_INFO) &&
+        response.modes[SCANOUT].enabled &&
+        response.modes[SCANOUT].rect.width == SOLIN_DISPLAY_MAX_WIDTH &&
+        response.modes[SCANOUT].rect.height == SOLIN_DISPLAY_MAX_HEIGHT &&
+        user_graphics_fits(high_bytes, SOLIN_WINDOW_MAX * high_bytes))
+        dimensions = (struct solin_display_size){SOLIN_DISPLAY_MAX_WIDTH, SOLIN_DISPLAY_MAX_HEIGHT};
+    return dimensions.width * dimensions.height * sizeof(uint32_t);
+}
+
 void display_init(void)
 {
     for (base = MMIO_FIRST; base < MMIO_END; base += MMIO_STEP) {
         if (REG(MAGIC) != 0x74726976 || REG(VERSION) != 2 || REG(DEVICE) != GPU_DEVICE)
             continue;
-        backing = user_display_backing(backing_bytes);
-        if (backing)
-            memset(backing, 0, backing_bytes);
-        if (backing && configure_queue() && configure_scanout())
-            ready = true;
-        else {
+        if (configure_queue()) {
+            size_t bytes = choose_scanout();
+            backing = user_display_backing(bytes);
+            if (backing) {
+                memset(backing, 0, bytes);
+                ready = configure_scanout(bytes);
+            }
+        }
+        if (!ready) {
             fail();
             console_print("Display unavailable.\n");
         }
@@ -177,7 +204,7 @@ int display_dimensions(struct solin_display_size *out)
 {
     if (!ready)
         return SOLIN_DISPLAY_UNAVAILABLE;
-    *out = (struct solin_display_size){SOLIN_DISPLAY_WIDTH, SOLIN_DISPLAY_HEIGHT};
+    *out = dimensions;
     return 0;
 }
 
@@ -187,7 +214,7 @@ int display_draw(unsigned x, unsigned y, unsigned width, unsigned height,
     if (!ready)
         return SOLIN_DISPLAY_UNAVAILABLE;
     for (unsigned row = 0; row < height; ++row)
-        memcpy(&backing[y + row][x], (const unsigned char *)pixels + (size_t)row * stride * sizeof(*pixels),
+        memcpy(backing + (y + row) * dimensions.width + x, pixels + (size_t)row * stride,
                width * sizeof(*pixels));
     if (!flush((struct gpu_rect){x, y, width, height})) {
         fail();

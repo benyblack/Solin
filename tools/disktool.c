@@ -184,15 +184,24 @@ int main(int argc, char **argv)
     bool check = argc == 3 && strcmp(argv[1], "check") == 0;
     bool release = argc == 3 && strcmp(argv[1], "release") == 0;
     bool status = argc == 3 && strcmp(argv[1], "boot-status") == 0;
+    bool upgrade_slot = argc == 3 && strcmp(argv[1], "factory-upgrade-slot") == 0;
     bool boot_install = argc == 4 && strcmp(argv[1], "boot-install") == 0;
     bool boot_seed_image = argc == 4 && strcmp(argv[1], "boot-seed") == 0;
     bool extract = strcmp(argv[1], "extract") == 0;
-    disk = fopen(argv[2], check || release || extract || status ? "rb" : "r+b");
+    disk = fopen(argv[2], check || release || extract || status || upgrade_slot ? "rb" : "r+b");
     if (!disk || fseek(disk, 0, SEEK_END) != 0)
         return error("Cannot open disk.");
     disk_bytes = ftell(disk);
     if (disk_bytes != DISK_BYTES && disk_bytes != BOOT_DISK_BYTES)
         return error("Unrecognized or damaged disk.");
+    if (upgrade_slot) {
+        struct boot_state state;
+        if (!boot_read_state(&state))
+            return error("Boot metadata unavailable.");
+        if (state.phase == BOOT_CONFIRMED && !state.managed_userland)
+            puts(state.confirmed ? "b" : "a");
+        return 0;
+    }
     if (status)
         return boot_status();
     if (!store_load())
@@ -210,7 +219,7 @@ int main(int argc, char **argv)
         return 0;
     }
     if (argc == 3 && strcmp(argv[1], "mark-release") == 0)
-        return store_set_system_release(22) && fclose(disk) == 0 ? 0 : error("Cannot mark system release.");
+        return store_set_system_release(25) && fclose(disk) == 0 ? 0 : error("Cannot mark system release.");
     if (argc == 5 && strcmp(argv[1], "rename") == 0)
         return rename_file(argv[3], argv[4]);
     bool symlink = strcmp(argv[1], "symlink") == 0;

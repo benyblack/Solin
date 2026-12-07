@@ -44,6 +44,11 @@ static inline long window_close(unsigned id)
     return window_call(SOLIN_WINDOW_DROP, id, 0, 0);
 }
 
+static inline long window_set_fullscreen(unsigned id, bool enabled)
+{
+    return window_call(SOLIN_WINDOW_FULLSCREEN, id, enabled, 0);
+}
+
 static inline long window_get_pointer(unsigned id, struct solin_window_pointer *out)
 {
     return window_call(SOLIN_WINDOW_POINTER, id, (unsigned long)out, 0);

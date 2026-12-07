@@ -99,15 +99,67 @@ To edit a file with the stock ARM64 **xedit**, select a text file in **Files**, 
 
 ![Stock ARM64 xedit confirming that it saved the edited SolinFS file](docs/desktop-xedit.png)
 
-The native desktop supports three simultaneous windows on a 640×480 VirtIO GPU display. Use the default 384 MiB VM for graphics. Files and Editor uses a US keyboard layout, an ASCII bitmap font and a 48 KiB limit per text file. Tab moves between controls, Enter activates the selected control, and Ctrl+S saves. Editor checks for changes on disk before overwriting a file.
+The native desktop supports three simultaneous windows. The VirtIO GPU display defaults to 640×480. Use `make gui SOLIN_RESOLUTION=1024x768` for the larger desktop. The default VM has 400 MiB of RAM. Files and Editor uses a US keyboard layout, an ASCII bitmap font and a 48 KiB limit per text file. Tab moves between controls, Enter activates the selected control, and Ctrl+S saves. Editor checks for changes on disk before overwriting a file.
+
+### Draw a triangle on the Mac GPU
+
+On an Apple silicon Mac with Docker Desktop, Python 3 and the Swift compiler installed, run:
+
+```sh
+make gui SOLIN_GPU=metal
+```
+
+Open **Applications → Triangle**. The Solin app rotates three colored vertices and sends their positions over a private VM connection to a native macOS Metal renderer. The GPU rasterizes each triangle into a 96×96 texture. Solin reads the pixels back and displays them at 2× size in a regular desktop window. Press Esc to close it. Triangle uses the original private TCP connection to the renderer.
+
+![The triangle rotating in a Solin window on the Mac GPU](docs/desktop-metal-triangle.gif)
+
+The host renderer prints its Metal device name and IORegistry identity. For a trace of completed frames, set `SOLIN_GPU_LOG=/tmp/solin-metal.jsonl` on the same make command. To rebuild the guest and match visible frames against the GPU readback on both builds, run:
+
+```sh
+python3 tests/gui_triangle.py --screenshots /tmp/solin-triangle
+```
+
+### Metal textures and desktop composition
+
+```sh
+make gui SOLIN_GPU=metal SOLIN_RESOLUTION=1024x768
+```
+
+Open **Applications → Checkerboard**. The app uploads a 64×64 texture once. The arrow keys move the image and the minus and plus keys change its size. Run `checker --bench` at the Solin shell to time drawing and reading back 320×240, 640×480 and 1024×768 frames. `checker --bench-tcp` runs the same workload over the triangle demo's TCP connection. Each size gets a warm-up and five timed draws.
+
+![Checkerboard after moving and scaling the texture in guest-built Solin](docs/desktop-metal-checkerboard.png)
+
+On an Apple M5 Max, the guest measured these median round trips with frame tracing enabled. Each draw returns the entire frame to Solin. Host load affects the timings.
+
+| Frame size | Factory, shared memory | Guest-built, shared memory | Factory, TCP | Guest-built, TCP |
+| --- | ---: | ---: | ---: | ---: |
+| 320×240 | 6 ms | 6 ms | 408 ms | 243 ms |
+| 640×480 | 15 ms | 15 ms | 1,180 ms | 662 ms |
+| 1024×768 | 35 ms | 38 ms | 2,957 ms | 919 ms |
+
+Guest applications can include `/user/graphics.h` to upload packed RGB or planar YUV420 textures, update a rectangle, and draw layers with position, size and opacity. Texture IDs belong to the session returned by `graphics_open()`. The draw returns BGRA pixels that an app can present in its window. The [Checkerboard source](user/checker.c) shows the complete draw and cleanup sequence.
+
+In Metal mode the desktop keeps window contents in GPU textures. It updates changed regions and reuses the textures when windows move in front of one another. Each application has its own graphics session. The container transfers commands and pixels between the Mac and privileged byte buffers in the VM's RAM. Solin presents the result on its VirtIO GPU display, so the browser and raw VNC clients see the same desktop. With `SOLIN_GPU=off`, the guest draws the desktop on the CPU.
+
+![A resized Terminal running htop in front of Movie Player at 1024×768](docs/desktop-metal-compositor.png)
+
+Run the graphics acceptance suites on an Apple silicon Mac. The movie tests also use FFmpeg, Playwright and Chromium or Google Chrome. The browser captures audio on a silent output.
+
+```sh
+python3 tests/gui_texture.py --screenshots /tmp/solin-textures
+python3 tests/gui_movie_gpu.py --screenshots /tmp/solin-movie-gpu
+python3 tests/gui_compositor.py --screenshots /tmp/solin-compositor
+```
+
+On the Apple M5 Max, the ten-second windowed MPEG showed all 250 frames on factory. Movie Player used 820 ms of guest CPU with software rendering and 810 ms with Metal. The guest-built player used 2,390 ms for 250 frames in software and 2,010 ms for 248 frames with Metal. These are Movie Player process times. They exclude the desktop, host renderer and browser. The browser test holds PCM delivery for 300 ms during fullscreen playback and checks all ten rendered audio cues. At 1024×768 the compositor test drags Terminal away from a playing movie, checks that the exposed pixels keep changing, then resizes a live `htop` session from 24 to 30 rows.
 
 ### Play a movie
 
-Run `make gui`. In **Files**, open **movies**, select **demo.mpg**, then choose **Open**. The ten-second clip has a moving landscape, a frame counter and a flash with a short tone every second. Click **Pause**, press Space to resume, and choose **Replay** when the clip ends. Escape closes the player. **Applications → Movie Player** opens the same clip.
+Run `make gui`. In **Files**, open **movies**, select **demo.mpg**, then choose **Open**. The ten-second clip has a moving landscape, a frame counter and a flash with a short tone every second. Click **Pause**, press Space to resume, and choose **Replay** when the clip ends. Press **F** to enter fullscreen. **Esc** restores the window, and **Esc** in the window closes the player. The movie keeps its aspect ratio and playhead during the transition. **Applications → Movie Player** opens the same clip.
 
 ![Movie Player showing the demo landscape opened from Files](docs/desktop-movie.png)
 
-The native ARM64 player reads MPEG-1 video up to 352×288 and MP2 audio from SolinFS. Solin decodes the video into its window and sends 48 kHz stereo PCM through a dedicated VirtIO console to the browser. Click inside the desktop to enable sound. A raw VNC client receives the picture only. Audio blocks carry guest presentation timestamps so a delayed block can be trimmed. Browser frame timing depends on VNC refresh and host load. The MPEG decoder is PL_MPEG, revision `c871f2be022ece7ef4f64230b4fb8e1fb9eb6023`. The [vendored source and MIT license](user/movie_pl_mpeg.h) are included with the guest sources.
+The native ARM64 player reads MPEG-1 video up to 352×288 and MP2 audio from SolinFS. Solin decodes MPEG in the guest. With Metal enabled, the Mac GPU converts the YUV planes to RGB and scales the video. Solin sends 48 kHz stereo PCM through a dedicated VirtIO console to the browser. Click inside the desktop to enable sound. A raw VNC client receives the picture only. Audio blocks carry guest presentation timestamps so a delayed block can be trimmed. Browser frame timing depends on VNC refresh and host load. The MPEG decoder is PL_MPEG, revision `c871f2be022ece7ef4f64230b4fb8e1fb9eb6023`. The [vendored source and MIT license](user/movie_pl_mpeg.h) are included with the guest sources.
 
 To play a longer H.264/AAC MP4 from the host, power off the VM and run:
 
@@ -115,13 +167,15 @@ To play a longer H.264/AAC MP4 from the host, power off the VM and run:
 make gui SOLIN_FILM="/path/to/movie.mp4"
 ```
 
-Open **Applications → Play Shared Film**. Click the timeline to seek or press Left or Right to move five seconds. The launcher installs an optional static ARM64 Linux decoder on the selected Solin volume. The guest reads the chosen host file over a private HTTP connection with byte ranges, so the file can exceed SolinFS’s per-file limit. FFmpeg 7.1.3 decodes the film **inside Solin** and supplies timestamped frames and PCM to the native player. The video fits a 320×240 area. The hour-long test film is 160×90 at 12 fps. A short local MP4 can also be opened from Files after installing the helper with `make install-film`. To export the helper and its corresponding source and build recipe, run:
+Open **Applications → Play Shared Film**. Click the timeline to seek or press Left or Right to move five seconds. The launcher installs an optional static ARM64 Linux decoder on the selected Solin volume. The guest reads the chosen host file over a private HTTP connection with byte ranges, so the file can exceed SolinFS’s per-file limit. FFmpeg 7.1.3 decodes the film **inside Solin** and supplies timestamped frames and PCM to the native player. The window fits the video inside a 320×240 area. In fullscreen, Metal can scale the RGB frames produced by the guest FFmpeg decoder. The hour-long test film is 160×90 at 12 fps. A short local MP4 can also be opened from Files after installing the helper with `make install-film`. To export the helper and its corresponding source and build recipe, run:
 
 ```sh
 docker build --platform linux/arm64 -f tools/linux-film.Dockerfile --output type=local,dest=./film-assets .
 ```
 
 ![Guest-built Solin playing the shared MP4 near the one-hour mark](docs/desktop-film.png)
+
+![Solin displaying a 16:9 MP4 scaled by Metal inside a 640×480 fullscreen window](docs/desktop-metal-widescreen.png)
 
 The VNC acceptance suites create disposable factory and guest-built disks.
 
@@ -132,7 +186,7 @@ python3 tests/gui_xapps.py --screenshots /tmp/solin-gui
 python3 tests/gui_desktop_apps.py --screenshots /tmp/solin-gui
 ```
 
-The suites check rendered text, keyboard and pointer input, saved file contents, window cleanup and the identity of the Linux binaries. The guest-built runs compile the kernel and userland inside Solin, activate the matched release and replace the five optional GUI programs (`desktop`, `editor`, `terminal`, `xserver`, and `movie`) and the network setup tool (`netup`) with their staged executables from `/ubuild/bin`.
+The suites check rendered text, keyboard and pointer input, saved file contents, window cleanup and the identity of the Linux binaries. The guest-built runs compile the kernel and userland inside Solin, activate the matched release and replace the seven optional GUI programs (`desktop`, `editor`, `terminal`, `xserver`, `movie`, `triangle`, and `checker`) and the network setup tool (`netup`) with their staged executables from `/ubuild/bin`.
 
 For movie acceptance, the ten-second clip ships on every new disk. Generate the one-hour fixture once on the host with FFmpeg (including libx264). The browser tests use Python Playwright and Chromium or Google Chrome. They render the guest audio to a silent output and measure its samples without using your speakers. The long-play test watches the complete film and counts the audio cues over about an hour per build.
 
@@ -439,7 +493,7 @@ solin# busybox sh -c '/bin/busybox cat /message | /bin/busybox wc -c'
 
 `busybox ls -1 --color=never /lib` lists the installed loader and library. Both the replacement and the executables survive a cold boot.
 
-**Compatibility limits.** The default VM has 384 MiB of RAM and gives each Linux process a 32 MiB address window. Smaller builds use an 8 MiB window and need at least 114 MiB of RAM. Use the default build for the distribution applications below. The kernel supports fixed-address executables at the GNU and LLD layouts, position-independent executables with an interpreter, private file and anonymous mappings, a 512 KiB guarded Linux stack, thread-local storage for musl pthreads, and ARM64 floating-point and vector registers. It translates file descriptors, directory reads, pipes, fork-style `clone`, the shared-memory vfork used by musl's `posix_spawn`, executable interpreter scripts, `pselect6`, `execve`, `wait4`, and child-exit signal handlers, including the `SA_SIGINFO` form. Linux threads share memory and file descriptors and each uses one of the eleven task slots. Futex wait and wake support musl's thread synchronization. `/proc` lists process leaders and currently reports a thread count of one per process. SolinFS path and file limits still apply. Unknown Linux system calls return `-ENOSYS`. Process-shared memory mappings, general signal handling and IPv6 sockets remain outside this subset. Start a new executable from a single-threaded process. Glibc programs and the full BusyBox applet collection are unverified.
+**Compatibility limits.** The default VM has 400 MiB of RAM and gives each Linux process a 32 MiB address window. Smaller builds use an 8 MiB window and need at least 114 MiB of RAM. Use the default build for the distribution applications below. The kernel supports fixed-address executables at the GNU and LLD layouts, position-independent executables with an interpreter, private file and anonymous mappings, a 512 KiB guarded Linux stack, thread-local storage for musl pthreads, and ARM64 floating-point and vector registers. It translates file descriptors, directory reads, pipes, fork-style `clone`, the shared-memory vfork used by musl's `posix_spawn`, executable interpreter scripts, `pselect6`, `execve`, `wait4`, and child-exit signal handlers, including the `SA_SIGINFO` form. Linux threads share memory and file descriptors and each uses one of the eleven task slots. Futex wait and wake support musl's thread synchronization. `/proc` lists process leaders and currently reports a thread count of one per process. SolinFS path and file limits still apply. Unknown Linux system calls return `-ENOSYS`. Process-shared memory mappings, general signal handling and IPv6 sockets remain outside this subset. Start a new executable from a single-threaded process. Glibc programs and the full BusyBox applet collection are unverified.
 
 ### Run interactive htop
 
@@ -904,7 +958,7 @@ Updates write changed blocks before publishing a checksummed checkpoint. Two alt
 
 `make run` and `make install` use the Docker volume `solin-data`. Files survive reboot, shutdown, and image rebuilds. To use a separate disk, pass the same `SOLIN_VOLUME=solin-second` to both targets.
 
-The launcher converts earlier disk formats offline, including the previous 64-entry filesystem. It migrates into a temporary image and replaces the original after conversion and installation succeed. Upgrades refresh recognized stock tools and sources, preserve user replacements and deletions, and add the SDK and userland sources. On milestone-12, milestone-15, milestone-18, milestone-21, milestone-24, milestone-27, milestone-30, milestone-33, and milestone-36 disks with a sole, unmodified factory kernel, the launcher stages the new kernel for a trial boot. If your disk already has a custom kernel or a previous kernel slot, boot your updated kernel with `build-kernel`, `kernel-install /kbuild/solin.elf`, and `reboot` before using `release-install`.
+The launcher converts earlier disk formats offline, including the previous 64-entry filesystem. It migrates into a temporary image and replaces the original after conversion and installation succeed. Upgrades refresh recognized stock tools and sources, preserve user replacements and deletions, and add the SDK and userland sources. When the confirmed kernel and any previous kernel are recognized factory versions, the launcher can stage the new kernel for a trial boot from either slot. It saves the complete pre-upgrade disk at `/data/solin-before-v25.img` before rotating those slots. Custom kernels, pending trials and guest-managed releases keep their existing boot selection.
 
 ## How it boots
 

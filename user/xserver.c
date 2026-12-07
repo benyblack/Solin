@@ -15,7 +15,7 @@ enum {
     X_FONTS = 16, X_CURSORS = 24, X_BUTTON_GRABS = 64,
     X_WIRE_BYTES = 8192, X_PROPERTY_BYTES = SOLIN_CLIPBOARD_TEXT_MAX,
     X_ATOM_NAME = 80, X_DYNAMIC_ATOMS = 64,
-    X_PIXEL_ROWS = 16, X_PIXEL_BANDS = (SOLIN_DISPLAY_HEIGHT + X_PIXEL_ROWS - 1) / X_PIXEL_ROWS,
+    X_PIXEL_ROWS = 16, X_PIXEL_BANDS = (SOLIN_DISPLAY_MAX_HEIGHT + X_PIXEL_ROWS - 1) / X_PIXEL_ROWS,
     X_TILE_ROWS = 8,
     X_CLIP_RECTS = 12,
     X_RESOURCE_BITS = 20, X_RESOURCE_MASK = (1 << X_RESOURCE_BITS) - 1,
@@ -88,11 +88,9 @@ struct pixel_span {
 
 enum {
     X_BACKING_SLOTS = X_CLIENTS * X_DRAWABLES,
-    X_BACKING_BYTES = X_BACKING_SLOTS * X_PIXEL_BANDS * sizeof(struct pixel_span),
-    X_PIXELS = (SOLIN_HEAP_SIZE - X_BACKING_BYTES) / sizeof(unsigned),
 };
 
-_Static_assert(X_PIXEL_BANDS <= 32, "drawable backing band mask");
+_Static_assert(X_PIXEL_BANDS <= 64, "drawable backing band mask");
 
 struct rectangle {
     int left, top, right, bottom;
@@ -102,7 +100,7 @@ struct x_drawable {
     uint32_t id, parent, background, uniform, border_color, event_mask, no_propagate;
     struct pixel_span shape, clip_shape;
     unsigned pixel_slot;
-    uint32_t pixel_bands;
+    uint64_t pixel_bands;
     unsigned order, native;
     unsigned width, height, border, depth;
     int x, y;
@@ -177,7 +175,8 @@ static const char *const predefined_atoms[] = {
 enum { X_PREDEFINED_ATOMS = sizeof(predefined_atoms) / sizeof(*predefined_atoms) };
 static char dynamic_atoms[X_DYNAMIC_ATOMS][X_ATOM_NAME];
 static struct x_client clients[X_CLIENTS];
-static struct pixel_span (*backing)[X_PIXEL_BANDS];
+static struct pixel_span *backing;
+static unsigned backing_bands, pixel_capacity;
 static unsigned *pixels;
 static bool backing_failed;
 static unsigned tile[SOLIN_DISPLAY_WIDTH * X_TILE_ROWS];
@@ -402,16 +401,17 @@ static unsigned after_span(struct pixel_span span, unsigned first, unsigned coun
 static struct pixel_span allocate_pixels(unsigned count)
 {
     unsigned first = 0;
-    while (count <= X_PIXELS - first) {
+    while (count <= pixel_capacity - first) {
         unsigned next = first;
         for (unsigned i = 0; i < X_CLIENTS; ++i) {
             for (unsigned j = 0; j < X_DRAWABLES; ++j) {
                 const struct x_drawable *d = &clients[i].drawables[j];
                 next = after_span(d->shape, first, count, next);
                 next = after_span(d->clip_shape, first, count, next);
-                for (unsigned band = 0, mask = d->pixel_bands; mask; ++band, mask >>= 1)
+                uint64_t mask = d->pixel_bands;
+                for (unsigned band = 0; mask; ++band, mask >>= 1)
                     if (mask & 1u)
-                        next = after_span(backing[d->pixel_slot][band], first, count, next);
+                        next = after_span(backing[d->pixel_slot * backing_bands + band], first, count, next);
             }
         }
         if (first == next)
@@ -456,9 +456,9 @@ static void invalidate(struct x_client *c, struct x_drawable *d)
 static unsigned *pixel_row(const struct x_drawable *d, unsigned y)
 {
     unsigned band = y / X_PIXEL_ROWS;
-    if (!(d->pixel_bands & (1u << band)))
+    if (!(d->pixel_bands & (UINT64_C(1) << band)))
         return NULL;
-    return pixels + backing[d->pixel_slot][band].first + (y % X_PIXEL_ROWS) * d->width;
+    return pixels + backing[d->pixel_slot * backing_bands + band].first + (y % X_PIXEL_ROWS) * d->width;
 }
 
 static unsigned drawable_pixel(const struct x_drawable *d, unsigned x, unsigned y)
@@ -481,8 +481,8 @@ static unsigned *allocate_band(struct x_drawable *d, unsigned y)
         backing_failed = true;
         return NULL;
     }
-    backing[d->pixel_slot][band] = span;
-    d->pixel_bands |= 1u << band;
+    backing[d->pixel_slot * backing_bands + band] = span;
+    d->pixel_bands |= UINT64_C(1) << band;
     for (unsigned i = 0; i < span.count; ++i)
         pixels[span.first + i] = d->uniform;
     return pixels + span.first + (y % X_PIXEL_ROWS) * d->width;
@@ -2230,10 +2230,13 @@ static void compose_window(struct x_client *c, struct x_drawable *d, int x, int 
 
 static bool present(struct x_client *c, struct x_drawable *d)
 {
-    for (unsigned y = 0; y < d->height; y += X_TILE_ROWS) {
+    unsigned tile_rows = sizeof(tile) / sizeof(*tile) / d->width;
+    if (tile_rows > X_TILE_ROWS)
+        tile_rows = X_TILE_ROWS;
+    for (unsigned y = 0; y < d->height; y += tile_rows) {
         unsigned rows = d->height - y;
-        if (rows > X_TILE_ROWS)
-            rows = X_TILE_ROWS;
+        if (rows > tile_rows)
+            rows = tile_rows;
         struct rectangle bounds = {0, y, d->width, y + rows};
         compose_window(c, d, 0, 0, bounds, d->width, y);
         if (d->shape.count) {
@@ -2503,10 +2506,13 @@ static void update_client(struct x_client *c)
 int main(void)
 {
     if (display_size(&screen) < 0 || !screen.width || !screen.height ||
-        screen.width > SOLIN_DISPLAY_WIDTH || screen.height > SOLIN_DISPLAY_HEIGHT)
+        screen.width > SOLIN_DISPLAY_MAX_WIDTH || screen.height > SOLIN_DISPLAY_MAX_HEIGHT)
         return 1;
-    backing = user_alloc(X_BACKING_BYTES);
-    pixels = user_alloc(X_PIXELS * sizeof(*pixels));
+    backing_bands = (screen.height + X_PIXEL_ROWS - 1) / X_PIXEL_ROWS;
+    unsigned backing_bytes = X_BACKING_SLOTS * backing_bands * sizeof(*backing);
+    pixel_capacity = (SOLIN_HEAP_SIZE - backing_bytes) / sizeof(*pixels);
+    backing = user_alloc(backing_bytes);
+    pixels = user_alloc(pixel_capacity * sizeof(*pixels));
     if (!backing || !pixels)
         return 1;
     const struct solin_sockaddr_in local = {SOLIN_AF_INET, X_PORT, X_LOOPBACK};

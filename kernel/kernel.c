@@ -340,11 +340,6 @@ uint64_t timer_frequency(void)
     return arch_timer_frequency();
 }
 
-void timer_arm(void)
-{
-    arch_timer_arm(timer_frequency() / 100);
-}
-
 void timer_stop(void)
 {
     arch_timer_stop();

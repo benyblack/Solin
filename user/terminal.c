@@ -7,8 +7,8 @@ enum {
     LEFT = 8, TOP = 7, PARAMS = 16, BAND = 88,
     INITIAL_WIDTH = INITIAL_COLS * CELL_WIDTH + 2 * LEFT,
     INITIAL_HEIGHT = INITIAL_ROWS * CELL_HEIGHT + 2 * TOP,
-    MAX_COLS = (SOLIN_DISPLAY_WIDTH - 2 * LEFT) / CELL_WIDTH,
-    MAX_ROWS = (SOLIN_DISPLAY_HEIGHT - 2 * TOP) / CELL_HEIGHT,
+    MAX_COLS = (SOLIN_DISPLAY_MAX_WIDTH - 2 * LEFT) / CELL_WIDTH,
+    MAX_ROWS = (SOLIN_DISPLAY_MAX_HEIGHT - 2 * TOP) / CELL_HEIGHT,
     MIN_WIDTH = 40 * CELL_WIDTH + 2 * LEFT,
     MIN_HEIGHT = 12 * CELL_HEIGHT + 2 * TOP,
     BOLD = 1, INVERSE = 2, UNDERLINE = 4,
@@ -33,7 +33,7 @@ struct cursor {
 };
 
 struct screen {
-    struct cell cells[MAX_ROWS][MAX_COLS];
+    struct cell (*cells)[MAX_COLS];
     struct cursor cursor, saved;
 };
 
@@ -522,8 +522,10 @@ int main(void)
     const char *args[] = {"/bin/sh"};
     int pair[2];
 
-    pixels = user_alloc(SOLIN_DISPLAY_WIDTH * BAND * sizeof(*pixels));
-    if (!pixels)
+    pixels = user_alloc(SOLIN_DISPLAY_MAX_WIDTH * BAND * sizeof(*pixels));
+    primary.cells = user_alloc(MAX_ROWS * sizeof(*primary.cells));
+    alternate.cells = user_alloc(MAX_ROWS * sizeof(*alternate.cells));
+    if (!pixels || !primary.cells || !alternate.cells)
         return 1;
     long window = window_open_resizable(width, height, MIN_WIDTH, MIN_HEIGHT, "Terminal");
     if (window < 0)

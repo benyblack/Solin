@@ -1,10 +1,10 @@
 #include "window.h"
+#include "graphics.h"
 #include "desktop_apps.h"
 #include "desktop_font.h"
 #include <stddef.h>
 
 enum {
-    WIDTH = SOLIN_DISPLAY_WIDTH, HEIGHT = SOLIN_DISPLAY_HEIGHT,
     BAND = 128, BAR = 68, TITLE_HEIGHT = 22, CURSOR_SIZE = 16, MIN_FRAME_WIDTH = 52,
     RESIZE_MARGIN = 4, MENU_ROWS = 12, MENU_ROW_HEIGHT = 24, MENU_WIDTH = 208,
 };
@@ -18,6 +18,11 @@ enum color {
 };
 
 enum application { EDITOR, TERMINAL, XSERVER, XEYES, APP_COUNT };
+
+enum texture {
+    GPU_BACKGROUND = 1, GPU_EDGE, GPU_TOOLBAR, GPU_MENU, GPU_POINTER,
+    GPU_TITLE_BASE, GPU_SURFACE_BASE = GPU_TITLE_BASE + SOLIN_WINDOW_MAX,
+};
 
 struct rect { int x, y, w, h; };
 
@@ -37,12 +42,19 @@ struct window {
     unsigned id;
     int width;
     struct solin_display_size minimum;
-    struct rect frame;
+    struct rect frame, restore_frame;
+    int restore_width;
+    unsigned texture_slot;
+    int texture_width, texture_height, title_width;
+    bool title_focused, fullscreen;
     char title[SOLIN_WINDOW_TITLE_MAX];
 };
 
 static struct desktop {
     unsigned *pixels;
+    int width, height, gpu;
+    unsigned fullscreen, gpu_frame;
+    bool toolbar_open, toolbar_uploaded, menu_uploaded;
     struct rect clip;
     struct window windows[SOLIN_WINDOW_MAX];
     unsigned count, focused, dragged, capture, capture_buttons;
@@ -61,7 +73,7 @@ static struct desktop {
     int mouse_x, mouse_y, drag_dx, drag_dy;
     struct rect drag_frame;
     int drag_width;
-} desktop = {.mouse_x = WIDTH / 2, .mouse_y = HEIGHT / 2};
+} desktop = {.gpu = -1};
 
 static int min(int a, int b) { return a < b ? a : b; }
 static int max(int a, int b) { return a > b ? a : b; }
@@ -98,6 +110,8 @@ static struct rect close_button(struct rect frame)
 static struct rect content(const struct window *w)
 {
     struct rect frame = w->frame;
+    if (w->fullscreen)
+        return frame;
     return (struct rect){frame.x + 1, frame.y + TITLE_HEIGHT, w->width,
                          frame.h - TITLE_HEIGHT - 1};
 }
@@ -161,16 +175,21 @@ static long read_surface(struct desktop *d, const struct window *w, struct rect 
     return window_call(SOLIN_WINDOW_MANAGER_PIXELS, w->id, (unsigned long)&request, flags);
 }
 
-static void draw_window(struct desktop *d, const struct window *w)
+static void draw_title(struct desktop *d, const struct window *w)
 {
-    struct rect area = content(w);
-    struct rect clipped = intersect(area, d->clip);
     struct rect title = titlebar(w->frame);
     struct rect close = close_button(w->frame);
     fill(d, title, w->id == d->focused ? ACCENT : INACTIVE);
     label(d, title.x + 9, title.y + 7, w->title, 1, PAPER, max(0, (title.w - 36) / 6));
     fill(d, close, CLOSE);
     label(d, close.x + 8, close.y + 5, "x", 1, PAPER, 1);
+}
+
+static void draw_window(struct desktop *d, const struct window *w)
+{
+    struct rect area = content(w);
+    struct rect clipped = intersect(area, d->clip);
+    draw_title(d, w);
     fill(d, (struct rect){w->frame.x, area.y, 1, area.h}, EDGE);
     int pad = w->frame.w - area.w - 2;
     fill(d, (struct rect){area.x + area.w, area.y, pad, area.h}, BACKGROUND);
@@ -225,8 +244,33 @@ static void draw_menu(struct desktop *d)
         label(d, footer.x + 10, footer.y + 8, "Application could not start", 1, PAPER, 31);
 }
 
+static void draw_toolbar(struct desktop *d)
+{
+    fill(d, (struct rect){0, 0, d->width, BAR}, HEADER);
+    fill(d, (struct rect){16, 22, 4, 33}, HINT);
+    label(d, 31, 28, "Hello from Solin", 3, PAPER, 30);
+    fill(d, applications_button, d->menu_open ? ACCENT : LAUNCHER);
+    label(d, applications_button.x + 9, applications_button.y + 5, "Applications", 1, PAPER, 12);
+    for (unsigned i = 0; i < APP_COUNT; ++i) {
+        struct rect r = apps[i].button;
+        if (r.w && (i != XEYES || d->xeyes_available)) {
+            fill(d, r, LAUNCHER);
+            label(d, r.x + 9, r.y + 12, apps[i].label, 1, PAPER, 12);
+        }
+    }
+}
+
 static void draw(struct desktop *d)
 {
+    if (d->fullscreen) {
+        const struct window *front = lookup(d, d->fullscreen);
+        struct rect area = content(front);
+        if (read_surface(d, front, area, d->clip, SOLIN_WINDOW_READ_OPAQUE) != 1) {
+            fill(d, d->clip, 0);
+            read_surface(d, front, area, d->clip, 0);
+        }
+        return;
+    }
     /* Most movie updates fit inside the front window. An opaque band already
        contains its final pixels, so skip painting covered windows and chrome. */
     if (d->count) {
@@ -240,35 +284,196 @@ static void draw(struct desktop *d)
             return;
         }
     }
-    fill(d, (struct rect){0, 0, WIDTH, HEIGHT}, BACKGROUND);
-    fill(d, (struct rect){0, 0, WIDTH, BAR}, HEADER);
-    fill(d, (struct rect){16, 22, 4, 33}, HINT);
-    label(d, 31, 28, "Hello from Solin", 3, PAPER, 30);
-    fill(d, applications_button, d->menu_open ? ACCENT : LAUNCHER);
-    label(d, applications_button.x + 9, applications_button.y + 5, "Applications", 1, PAPER, 12);
-    for (unsigned i = 0; i < APP_COUNT; ++i) {
-        struct rect r = apps[i].button;
-        if (r.w && (i != XEYES || d->xeyes_available)) {
-            fill(d, r, LAUNCHER);
-            label(d, r.x + 9, r.y + 12, apps[i].label, 1, PAPER, 12);
-        }
-    }
+    fill(d, d->clip, BACKGROUND);
+    draw_toolbar(d);
     for (unsigned i = 0; i < d->count; ++i)
         draw_window(d, &d->windows[i]);
     draw_menu(d);
     draw_pointer(d);
 }
 
+static int gpu_surface_upload(struct desktop *d, const struct window *w, struct rect r)
+{
+    for (int y = r.y; y < r.y + r.h; y += BAND) {
+        unsigned rows = min(BAND, r.y + r.h - y);
+        struct solin_window_pixels request = {{r.x, y, r.w, rows}, d->pixels, r.w};
+        if (window_call(SOLIN_WINDOW_MANAGER_PIXELS, w->id, (unsigned long)&request,
+                        SOLIN_WINDOW_READ_RAW) < 0)
+            return 0; /* The client exited before its removal event arrived. */
+        for (unsigned i = 0; i < (unsigned)r.w * rows; ++i) {
+            unsigned pixel = d->pixels[i];
+            d->pixels[i] = pixel == SOLIN_WINDOW_TRANSPARENT ? 0 : pixel | 0xff000000u;
+        }
+        if (graphics_update(d->gpu, GPU_SURFACE_BASE + w->texture_slot, GRAPHICS_BGRA,
+                            r.x, y, r.w, rows, d->pixels, r.w * sizeof(*d->pixels)) < 0)
+            return -1;
+    }
+    return 1;
+}
+
+static int gpu_upload_chrome(struct desktop *d, unsigned texture)
+{
+    unsigned count = d->clip.w * d->clip.h;
+    for (unsigned i = 0; i < count; ++i) {
+        unsigned pixel = d->pixels[i];
+        d->pixels[i] = pixel == SOLIN_WINDOW_TRANSPARENT ? 0 : pixel | 0xff000000u;
+    }
+    return graphics_upload(d->gpu, texture, GRAPHICS_BGRA, d->clip.w, d->clip.h, d->pixels);
+}
+
+static int gpu_menu(struct desktop *d, struct rect panel)
+{
+    if (graphics_create(d->gpu, GPU_MENU, GRAPHICS_BGRA, panel.w, panel.h) < 0)
+        return -1;
+    for (int y = 0; y < panel.h; y += BAND) {
+        d->clip = (struct rect){panel.x, panel.y + y, panel.w, min(BAND, panel.h - y)};
+        draw_menu(d);
+        for (int i = 0; i < d->clip.w * d->clip.h; ++i)
+            d->pixels[i] |= 0xff000000u;
+        if (graphics_update(d->gpu, GPU_MENU, GRAPHICS_BGRA, 0, y, panel.w, d->clip.h,
+                            d->pixels, panel.w * sizeof(*d->pixels)) < 0)
+            return -1;
+    }
+    d->menu_uploaded = true;
+    return 0;
+}
+
+struct gpu_scene {
+    struct rect region;
+    unsigned count;
+    struct graphics_layer layers[GRAPHICS_MAX_LAYERS];
+};
+
+static bool visible(struct rect area, struct rect region)
+{
+    struct rect clipped = intersect(area, region);
+    return clipped.w && clipped.h;
+}
+
+static void gpu_layer(struct gpu_scene *scene, unsigned texture, struct rect area)
+{
+    if (visible(area, scene->region))
+        scene->layers[scene->count++] = (struct graphics_layer){
+            texture, area.x - scene->region.x, area.y - scene->region.y, area.w, area.h, 255,
+        };
+}
+
+static int gpu_window(struct desktop *d, struct gpu_scene *scene, struct window *w)
+{
+    struct rect area = content(w);
+    if (visible(w->frame, scene->region)) {
+        struct rect title = titlebar(w->frame);
+        unsigned texture = GPU_TITLE_BASE + w->texture_slot;
+        if (visible(title, scene->region) &&
+            (w->title_width != title.w || w->title_focused != (w->id == d->focused))) {
+            d->clip = title;
+            draw_title(d, w);
+            if (gpu_upload_chrome(d, texture) < 0)
+                return -1;
+            w->title_width = title.w;
+            w->title_focused = w->id == d->focused;
+        }
+        gpu_layer(scene, texture, title);
+        int pad = w->frame.w - area.w - 2;
+        gpu_layer(scene, GPU_EDGE, (struct rect){w->frame.x, area.y, 1, area.h});
+        gpu_layer(scene, GPU_BACKGROUND, (struct rect){area.x + area.w, area.y, pad, area.h});
+        gpu_layer(scene, GPU_EDGE, (struct rect){area.x + area.w + pad, area.y, 1, area.h});
+        gpu_layer(scene, GPU_EDGE, (struct rect){w->frame.x, area.y + area.h, w->frame.w, 1});
+    }
+    if (!visible(area, scene->region))
+        return 0;
+    unsigned texture = GPU_SURFACE_BASE + w->texture_slot;
+    if (w->texture_width != area.w || w->texture_height != area.h) {
+        if (graphics_create(d->gpu, texture, GRAPHICS_BGRA, area.w, area.h) < 0)
+            return -1;
+        int result = gpu_surface_upload(d, w, (struct rect){0, 0, area.w, area.h});
+        if (result <= 0) {
+            w->texture_width = 0;
+            return result;
+        }
+        w->texture_width = area.w;
+        w->texture_height = area.h;
+    }
+    gpu_layer(scene, texture, area);
+    return 0;
+}
+
+static int gpu_present(void *context, unsigned y, unsigned rows, const void *pixels)
+{
+    const struct rect *r = context;
+    return display_present(r->x, r->y + y, r->w, rows, pixels, r->w);
+}
+
+static int gpu_repaint(struct desktop *d, struct rect region)
+{
+    struct gpu_scene scene = {.region = region};
+    gpu_layer(&scene, GPU_BACKGROUND, region);
+    struct rect toolbar = {0, 0, d->width, BAR};
+    if (visible(toolbar, region) && (!d->toolbar_uploaded || d->toolbar_open != d->menu_open)) {
+        d->clip = toolbar;
+        draw_toolbar(d);
+        if (gpu_upload_chrome(d, GPU_TOOLBAR) < 0)
+            return -1;
+        d->toolbar_uploaded = true;
+        d->toolbar_open = d->menu_open;
+    }
+    gpu_layer(&scene, GPU_TOOLBAR, toolbar);
+    for (unsigned i = 0; i < d->count; ++i)
+        if (gpu_window(d, &scene, &d->windows[i]) < 0)
+            return -1;
+    if (d->menu_open) {
+        struct rect panel = menu_panel(d);
+        if (visible(panel, region) && !d->menu_uploaded && gpu_menu(d, panel) < 0)
+            return -1;
+        gpu_layer(&scene, GPU_MENU, panel);
+    }
+    gpu_layer(&scene, GPU_POINTER, (struct rect){d->mouse_x, d->mouse_y, CURSOR_SIZE, CURSOR_SIZE});
+    uint32_t frame = UINT32_C(0x80000000) | ++d->gpu_frame;
+    return graphics_render_chunks(d->gpu, frame, region.w, region.h,
+                                  scene.layers, scene.count, d->pixels, BAND,
+                                  gpu_present, &region, NULL);
+}
+
+static void cpu_compositor(struct desktop *d)
+{
+    if (d->gpu >= 0)
+        graphics_close(d->gpu);
+    d->gpu = -1;
+}
+
+static void init_compositor(struct desktop *d)
+{
+    d->gpu = graphics_open();
+    if (d->gpu >= 0) {
+        unsigned background = BACKGROUND | 0xff000000u, edge = EDGE | 0xff000000u;
+        d->clip = (struct rect){d->mouse_x, d->mouse_y, CURSOR_SIZE, CURSOR_SIZE};
+        fill(d, d->clip, SOLIN_WINDOW_TRANSPARENT);
+        draw_pointer(d);
+        if (graphics_upload(d->gpu, GPU_BACKGROUND, GRAPHICS_BGRA, 1, 1, &background) == 0 &&
+            graphics_upload(d->gpu, GPU_EDGE, GRAPHICS_BGRA, 1, 1, &edge) == 0 &&
+            gpu_upload_chrome(d, GPU_POINTER) == 0)
+            return;
+    }
+    cpu_compositor(d);
+}
+
 static bool repaint(struct desktop *d, struct rect region)
 {
-    struct rect r = intersect(region, (struct rect){0, 0, WIDTH, HEIGHT});
-    if (r.w) {
-        for (int y = r.y; y < r.y + r.h; y += BAND) {
-            d->clip = (struct rect){r.x, y, r.w, min(BAND, r.y + r.h - y)};
-            draw(d);
-            if (display_present(r.x, y, r.w, d->clip.h, d->pixels, r.w) < 0)
-                return false;
-        }
+    struct rect r = intersect(region, (struct rect){0, 0, d->width, d->height});
+    if (!r.w || !r.h)
+        return true;
+    /* A fullscreen surface covers scanout by itself. Copy it in bounded bands
+       without a second trip through the host renderer. */
+    if (d->gpu >= 0 && !d->fullscreen) {
+        if (gpu_repaint(d, r) == 0)
+            return true;
+        cpu_compositor(d);
+    }
+    for (int y = r.y; y < r.y + r.h; y += BAND) {
+        d->clip = (struct rect){r.x, y, r.w, min(BAND, r.y + r.h - y)};
+        draw(d);
+        if (display_present(r.x, y, r.w, d->clip.h, d->pixels, r.w) < 0)
+            return false;
     }
     return true;
 }
@@ -286,11 +491,11 @@ static void place(const struct window *w)
     window_call(SOLIN_WINDOW_MANAGER_PLACE, w->id, (unsigned long)&position, 0);
 }
 
-static unsigned resize_hit(const struct window *w, int x, int y)
+static unsigned resize_hit(const struct desktop *d, const struct window *w, int x, int y)
 {
     if (!w->minimum.width)
         return 0;
-    struct rect r = intersect(w->frame, (struct rect){0, BAR, WIDTH, HEIGHT - BAR});
+    struct rect r = intersect(w->frame, (struct rect){0, BAR, d->width, d->height - BAR});
     if (!contains(r, x, y))
         return 0;
     unsigned edges = 0;
@@ -312,8 +517,8 @@ static void resize(struct desktop *d, struct window *w, int x, int y)
     int dx = x - d->drag_dx, dy = y - d->drag_dy;
     int width = d->drag_width;
     if (edges & (WEST | EAST)) {
-        int room = edges & WEST ? frame.x + frame.w : WIDTH - frame.x;
-        int limit = min(WIDTH, max(width, room - 2));
+        int room = edges & WEST ? frame.x + frame.w : d->width - frame.x;
+        int limit = min(d->width, max(width, room - 2));
         width = max(w->minimum.width, min(limit, width + (edges & WEST ? -dx : dx)));
         int old_width = frame.w;
         frame.w = max(MIN_FRAME_WIDTH, width + 2);
@@ -321,8 +526,8 @@ static void resize(struct desktop *d, struct window *w, int x, int y)
             frame.x += old_width - frame.w;
     }
     if (edges & (NORTH | SOUTH)) {
-        int room = edges & NORTH ? frame.y + frame.h - BAR : HEIGHT - frame.y;
-        int limit = min(HEIGHT, max(frame.h, room));
+        int room = edges & NORTH ? frame.y + frame.h - BAR : d->height - frame.y;
+        int limit = min(d->height, max(frame.h, room));
         int old_height = frame.h;
         frame.h = max((int)w->minimum.height + TITLE_HEIGHT + 1,
                       min(limit, frame.h + (edges & NORTH ? -dy : dy)));
@@ -341,12 +546,38 @@ static void resize(struct desktop *d, struct window *w, int x, int y)
     }
 }
 
+static bool change_fullscreen(struct desktop *d, struct window *w, bool enabled)
+{
+    struct rect frame = enabled ? (struct rect){0, 0, d->width, d->height} : w->restore_frame;
+    int width = enabled ? d->width : w->restore_width;
+    struct solin_window_geometry geometry = {
+        {enabled ? 0 : frame.x + 1, enabled ? 0 : frame.y + TITLE_HEIGHT},
+        {width, enabled ? frame.h : frame.h - TITLE_HEIGHT - 1},
+    };
+    unsigned mode = enabled ? SOLIN_WINDOW_RESIZE_FULLSCREEN : SOLIN_WINDOW_RESIZE_RESTORE;
+    if (window_call(SOLIN_WINDOW_MANAGER_RESIZE, w->id, (unsigned long)&geometry, mode) < 0)
+        return false;
+    if (enabled) {
+        w->restore_frame = w->frame;
+        w->restore_width = w->width;
+        d->menu_open = false;
+    }
+    d->fullscreen = enabled ? w->id : 0;
+    d->dragged = 0;
+    w->fullscreen = enabled;
+    w->frame = frame;
+    w->width = width;
+    w->texture_width = 0;
+    return true;
+}
+
 static bool focus(struct desktop *d, unsigned id)
 {
     if (d->focused == id && (!id || (d->count && d->windows[d->count - 1].id == id)))
         return true;
     struct window *target = lookup(d, id);
     struct window *previous = lookup(d, d->focused);
+    bool restored = previous && previous->fullscreen && change_fullscreen(d, previous, false);
     struct rect previous_title = previous ? titlebar(previous->frame) : (struct rect){0};
     if (d->focused != id) {
         send(d->focused, (solin_gui_event_t){.type = SOLIN_WINDOW_FOCUS, .value = SOLIN_GUI_RELEASE});
@@ -358,10 +589,21 @@ static bool focus(struct desktop *d, unsigned id)
         for (struct window *w = target; w + 1 < d->windows + d->count; ++w)
             *w = *(w + 1);
         d->windows[d->count - 1] = raised;
-        if (!repaint(d, raised.frame))
+        if (!restored && !repaint(d, raised.frame))
             return false;
     }
-    return repaint(d, previous_title);
+    return repaint(d, restored ? (struct rect){0, 0, d->width, d->height} : previous_title);
+}
+
+static bool fullscreen_request(struct desktop *d, unsigned id, bool enabled)
+{
+    struct window *w = lookup(d, id);
+    if (!w || w->fullscreen == enabled)
+        return true;
+    if (enabled && !focus(d, id))
+        return false;
+    w = lookup(d, id);
+    return !change_fullscreen(d, w, enabled) || repaint(d, (struct rect){0, 0, d->width, d->height});
 }
 
 static bool add(struct desktop *d, const struct solin_window_manager_event *event)
@@ -369,10 +611,15 @@ static bool add(struct desktop *d, const struct solin_window_manager_event *even
     if (d->count == SOLIN_WINDOW_MAX)
         return false;
     const struct solin_window_open *window = &event->window;
+    unsigned used = 0;
+    for (unsigned i = 0; i < d->count; ++i)
+        used |= 1u << d->windows[i].texture_slot;
+    unsigned slot = 0;
+    while (used & (1u << slot))
+        ++slot;
     struct window *w = &d->windows[d->count++];
-    w->id = event->id;
-    w->width = window->width;
-    w->minimum = event->minimum;
+    *w = (struct window){.id = event->id, .width = window->width, .minimum = event->minimum,
+                         .texture_slot = slot};
     for (unsigned i = 0; i < sizeof(w->title); ++i)
         w->title[i] = window->title[i];
 
@@ -385,8 +632,8 @@ static bool add(struct desktop *d, const struct solin_window_manager_event *even
         frame.x = 85;
         frame.y = 130;
     } else {
-        frame.x = max(0, min(frame.x, WIDTH - frame.w));
-        frame.y = max(BAR, min(frame.y, HEIGHT - frame.h));
+        frame.x = max(0, min(frame.x, d->width - frame.w));
+        frame.y = max(BAR, min(frame.y, d->height - frame.h));
     }
     w->frame = frame;
     place(w);
@@ -399,6 +646,12 @@ static bool remove_window(struct desktop *d, unsigned id)
     if (!w)
         return true;
     struct rect old = w->frame;
+    if (d->gpu >= 0 &&
+        (graphics_delete(d->gpu, GPU_TITLE_BASE + w->texture_slot) < 0 ||
+         graphics_delete(d->gpu, GPU_SURFACE_BASE + w->texture_slot) < 0))
+        cpu_compositor(d);
+    if (d->fullscreen == id)
+        d->fullscreen = 0;
     for (; w + 1 < d->windows + d->count; ++w)
         *w = *(w + 1);
     --d->count;
@@ -421,7 +674,18 @@ static bool repaint_surface(struct desktop *d, unsigned id, struct solin_window_
     struct window *w = lookup(d, id);
     if (!w)
         return true;
+    if (d->fullscreen && d->fullscreen != id) {
+        w->texture_width = 0;
+        return true;
+    }
     struct rect area = content(w);
+    if (d->gpu >= 0 && !d->fullscreen && w->texture_width == area.w && w->texture_height == area.h) {
+        int result = gpu_surface_upload(d, w, (struct rect){damage.x, damage.y, damage.width, damage.height});
+        if (result < 0)
+            cpu_compositor(d);
+        else if (!result)
+            w->texture_width = 0;
+    }
     return repaint(d, (struct rect){area.x + (int)damage.x, area.y + (int)damage.y,
                                     damage.width, damage.height});
 }
@@ -489,6 +753,7 @@ static bool menu_page(struct desktop *d, unsigned start)
 {
     struct rect old = d->menu_open ? menu_panel(d) : (struct rect){0};
     d->menu_open = true;
+    d->menu_uploaded = false;
     d->menu_start = start;
     d->menu_count = 0;
     d->menu_more = false;
@@ -534,6 +799,7 @@ static bool launch_registered(struct desktop *d, unsigned index)
             return close_menu(d);
     }
     d->menu_error = true;
+    d->menu_uploaded = false;
     return repaint(d, menu_panel(d));
 }
 
@@ -551,6 +817,7 @@ static bool menu_select(struct desktop *d, int selection)
         return true;
     int previous = d->menu_selection;
     d->menu_selection = selection;
+    d->menu_uploaded = false;
     return (previous < 0 || repaint(d, menu_row(previous))) &&
            (selection < 0 || repaint(d, menu_row(selection)));
 }
@@ -582,14 +849,16 @@ static bool move_pointer(struct desktop *d, int x, int y)
     struct rect now = {x, y, CURSOR_SIZE, CURSOR_SIZE};
     d->mouse_x = x;
     d->mouse_y = y;
+    if (d->fullscreen)
+        return true;
     struct window *drag = lookup(d, d->dragged);
     if (drag) {
         struct rect former = drag->frame;
         if (d->resize_edges) {
             resize(d, drag, x, y);
         } else {
-            drag->frame.x = max(32 - former.w, min(WIDTH - 32, x - d->drag_dx));
-            drag->frame.y = max(BAR, min(HEIGHT - TITLE_HEIGHT, y - d->drag_dy));
+            drag->frame.x = max(32 - former.w, min(d->width - 32, x - d->drag_dx));
+            drag->frame.y = max(BAR, min(d->height - TITLE_HEIGHT, y - d->drag_dy));
             place(drag);
         }
         return repaint(d, cover(cover(former, drag->frame), cover(old, now)));
@@ -617,6 +886,12 @@ static bool pointer_button(struct desktop *d, solin_gui_event_t event)
     if (d->capture) {
         d->capture_buttons |= bit;
         send_pointer(d, d->capture, event);
+        return true;
+    }
+    if (d->fullscreen) {
+        d->capture = d->fullscreen;
+        d->capture_buttons |= bit;
+        send_pointer(d, d->fullscreen, event);
         return true;
     }
     if (primary && contains(applications_button, event.x, event.y))
@@ -647,7 +922,7 @@ static bool pointer_button(struct desktop *d, solin_gui_event_t event)
     const struct window *w = lookup(d, id);
     if (!w)
         return true;
-    unsigned edges = primary ? resize_hit(w, event.x, event.y) : 0;
+    unsigned edges = primary ? resize_hit(d, w, event.x, event.y) : 0;
     if (primary && contains(close_button(w->frame), event.x, event.y)) {
         send(id, (solin_gui_event_t){.type = SOLIN_WINDOW_CLOSE, .value = SOLIN_GUI_PRESS});
     } else if (edges) {
@@ -777,11 +1052,18 @@ static bool hardware(struct desktop *d, solin_gui_event_t event)
 int main(void)
 {
     struct desktop *d = &desktop;
-    if (window_call(SOLIN_WINDOW_CLAIM, 0, 0, 0) < 0) {
+    struct solin_display_size size;
+    if (display_size(&size) < 0 || !size.width || !size.height ||
+        size.width > SOLIN_DISPLAY_MAX_WIDTH || size.height > SOLIN_DISPLAY_MAX_HEIGHT ||
+        window_call(SOLIN_WINDOW_CLAIM, 0, 0, 0) < 0) {
         print("desktop: display session unavailable.\n");
         return 1;
     }
-    d->pixels = user_alloc(WIDTH * BAND * sizeof(*d->pixels));
+    d->width = size.width;
+    d->height = size.height;
+    d->mouse_x = d->width / 2;
+    d->mouse_y = d->height / 2;
+    d->pixels = user_alloc(d->width * BAND * sizeof(*d->pixels));
     if (!d->pixels) {
         print("desktop: out of memory.\n");
         return 1;
@@ -789,7 +1071,8 @@ int main(void)
     d->xeyes_available = desktop_app_executable(apps[XEYES].path);
     bool xserver_available = d->xeyes_available || desktop_app_executable("/bin/xmessage") ||
                              desktop_app_executable("/bin/xterm") || registered_x11();
-    if (!repaint(d, (struct rect){0, 0, WIDTH, HEIGHT}) || !launch(d, EDITOR) ||
+    init_compositor(d);
+    if (!repaint(d, (struct rect){0, 0, d->width, d->height}) || !launch(d, EDITOR) ||
         (xserver_available && !launch(d, XSERVER)))
         return 1;
 
@@ -802,8 +1085,13 @@ int main(void)
         case SOLIN_WINDOW_REMOVED: running = remove_window(d, event.id); break;
         case SOLIN_WINDOW_DAMAGE: running = repaint_surface(d, event.id, event.damage); break;
         case SOLIN_WINDOW_HARDWARE: running = hardware(d, event.input); break;
+        case SOLIN_WINDOW_FULLSCREEN_REQUEST:
+            running = fullscreen_request(d, event.id, event.input.value != 0);
+            break;
         }
     }
+    if (d->gpu >= 0)
+        graphics_close(d->gpu);
     print("desktop: graphics session ended.\n");
     return 1;
 }

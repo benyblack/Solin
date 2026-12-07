@@ -9,6 +9,7 @@
     // Let the composited framebuffer traverse QEMU's VNC refresh and noVNC's
     // paint before its corresponding audio reaches the output device.
     const presentationDelay = 47;
+    const schedulingHorizon = 0.600;
     const sources = new Set();
     let context, queuedUntil = 0, clockOffset, lastSubmission;
 
@@ -55,7 +56,7 @@
             ? output + delay + (presentation + clockOffset - arrival) / 1000
             : queuedUntil >= now ? queuedUntil : now + 0.012;
         // Cover codec read-ahead, VNC presentation delay and device latency.
-        if (deadline > now + 0.250) return;
+        if (deadline > now + schedulingHorizon) return;
         // Each packet has its own media deadline. Trim samples already past
         // that deadline rather than shifting subsequent playback after a stall.
         const skip = presentation

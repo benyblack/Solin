@@ -87,6 +87,10 @@ def gui(disk, explicit_vnc=False, film=None):
         try:
             sh.startup = sh.until(timeout=180)
             assert "Storage unavailable" not in sh.startup, sh.startup
+            # Docker publishes the ports independently of the guest's first prompt.
+            deadline = time.monotonic() + 15
+            while not re.search(r"VNC: 127\.0\.0\.1:\d+", sh.startup):
+                sh.startup += sh.until(b"\n", timeout=deadline - time.monotonic()) + "\n"
             link = re.search(r"Solin desktop: (http://[^\s]+)", sh.startup)
             raw = re.search(r"VNC: 127\.0\.0\.1:(\d+)", sh.startup)
             assert link and raw, sh.startup
@@ -160,7 +164,7 @@ def build_guest(disk):
         report = sh("build-userland", timeout=300)
         assert "Userland staged at /ubuild/bin." in report, report
         hashes = {}
-        for app in ("desktop", "editor", "terminal", "xserver", "movie", "netup"):
+        for app in ("desktop", "editor", "terminal", "xserver", "movie", "triangle", "checker", "netup"):
             hashes[app] = sh(f"pkg digest /ubuild/bin/{app}")
             assert re.fullmatch(r"[a-f0-9]{64}\n", hashes[app]), (app, hashes[app])
             assert hashes[app] != sh(f"pkg digest /bin/{app}"), app

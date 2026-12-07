@@ -1124,7 +1124,7 @@ static long wait_event(struct editor *d, solin_gui_event_t *event)
 int main(void)
 {
     struct editor *d = &editor;
-    d->pixels = user_alloc(WIDTH * BAND * sizeof(*d->pixels));
+    d->pixels = user_alloc(SOLIN_DISPLAY_MAX_WIDTH * BAND * sizeof(*d->pixels));
     d->text = user_alloc(TEXT_LIMIT);
     d->saved = user_alloc(TEXT_LIMIT);
     d->scratch = user_alloc(TEXT_LIMIT);
