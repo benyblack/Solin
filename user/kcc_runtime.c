@@ -162,6 +162,9 @@ int *__errno_location(void)
     return &error;
 }
 
+/* musl's internal numeric-conversion routines use this hidden spelling. */
+extern __typeof__(__errno_location) ___errno_location __attribute__((alias("__errno_location"), copy(__errno_location)));
+
 int open(const char *path, int flags, ...)
 {
     if (flags != O_RDONLY) {

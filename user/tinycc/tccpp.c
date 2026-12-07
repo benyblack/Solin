@@ -2263,11 +2263,7 @@ static void parse_number(const char *p)
     *q++ = t;
     b = 10;
     if (t == '.') {
-#ifdef CONFIG_SOLIN
-        tcc_error("floating point is unavailable in Solin");
-#else
         goto float_frac_parse;
-#endif
     } else if (t == '0') {
         if (ch == 'x' || ch == 'X') {
             q--;
@@ -2302,9 +2298,6 @@ static void parse_number(const char *p)
     if (ch == '.' ||
         ((ch == 'e' || ch == 'E') && b == 10) ||
         ((ch == 'p' || ch == 'P') && (b == 16 || b == 2))) {
-#ifdef CONFIG_SOLIN
-        tcc_error("floating point is unavailable in Solin");
-#else
         if (b != 10) {
             /* NOTE: strtox should support that for hexa numbers, but
                non ISOC99 libcs do not support it, so we prefer to do
@@ -2445,7 +2438,6 @@ static void parse_number(const char *p)
                 tokc.d = strtod(token_buf, NULL);
             }
         }
-#endif
     } else {
         unsigned long long n, n1;
         int lcount, ucount, ov = 0;

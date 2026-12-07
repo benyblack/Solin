@@ -2,7 +2,7 @@
 
 Solin's kernel and user SDK C compiler modes use TinyCC by Fabrice Bellard and its contributors. The vendored sources come from [TinyCC 0.9.28rc, revision `79ba990875c3c316f8cd06672896063e38f40887`](https://github.com/TinyCC/tinycc/tree/79ba990875c3c316f8cd06672896063e38f40887). See [COPYING](COPYING) and the notices in the source files for license terms.
 
-The Solin configuration produces AArch64 relocatable ELF objects for static linking. It uses direct addresses, the freestanding C11 predefinitions, and the guest's `/include` directory. The kernel target uses the integer ABI. Compiler support for floating point, inline assembly, and host-dependent date and time macros is disabled. Solin supplies the C driver, file and memory adapters, and error-return assembly in the parent directory.
+The Solin configuration produces AArch64 relocatable ELF objects for static linking. It uses direct addresses, the freestanding C11 predefinitions, and the guest's `/include` directory. Native programs can use AArch64 floating-point arithmetic. The compiler uses musl to parse floating-point literals. The kernel sources use integer arithmetic. Inline assembly and host-dependent date and time macros are disabled. Solin supplies the C driver, file and memory adapters, and error-return assembly in the parent directory.
 
 The adapted upstream files are `arm64-gen.c`, `libtcc.c`, `tcc.h`, `tccelf.c`, `tccgen.c`, and `tccpp.c`. `config.h` is Solin's build configuration.
 

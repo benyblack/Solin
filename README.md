@@ -101,6 +101,28 @@ To edit a file with the stock ARM64 **xedit**, select a text file in **Files**, 
 
 The native desktop supports three simultaneous windows on a 640×480 VirtIO GPU display. Use the default 384 MiB VM for graphics. Files and Editor uses a US keyboard layout, an ASCII bitmap font and a 48 KiB limit per text file. Tab moves between controls, Enter activates the selected control, and Ctrl+S saves. Editor checks for changes on disk before overwriting a file.
 
+### Play a movie
+
+Run `make gui`. In **Files**, open **movies**, select **demo.mpg**, then choose **Open**. The ten-second clip has a moving landscape, a frame counter and a flash with a short tone every second. Click **Pause**, press Space to resume, and choose **Replay** when the clip ends. Escape closes the player. **Applications → Movie Player** opens the same clip.
+
+![Movie Player showing the demo landscape opened from Files](docs/desktop-movie.png)
+
+The native ARM64 player reads MPEG-1 video up to 352×288 and MP2 audio from SolinFS. Solin decodes the video into its window and sends 48 kHz stereo PCM through a dedicated VirtIO console to the browser. Click inside the desktop to enable sound. A raw VNC client receives the picture only. Audio blocks carry guest presentation timestamps so a delayed block can be trimmed. Browser frame timing depends on VNC refresh and host load. The MPEG decoder is PL_MPEG, revision `c871f2be022ece7ef4f64230b4fb8e1fb9eb6023`. The [vendored source and MIT license](user/movie_pl_mpeg.h) are included with the guest sources.
+
+To play a longer H.264/AAC MP4 from the host, power off the VM and run:
+
+```sh
+make gui SOLIN_FILM="/path/to/movie.mp4"
+```
+
+Open **Applications → Play Shared Film**. Click the timeline to seek or press Left or Right to move five seconds. The launcher installs an optional static ARM64 Linux decoder on the selected Solin volume. The guest reads the chosen host file over a private HTTP connection with byte ranges, so the file can exceed SolinFS’s per-file limit. FFmpeg 7.1.3 decodes the film **inside Solin** and supplies timestamped frames and PCM to the native player. The video fits a 320×240 area. The hour-long test film is 160×90 at 12 fps. A short local MP4 can also be opened from Files after installing the helper with `make install-film`. To export the helper and its corresponding source and build recipe, run:
+
+```sh
+docker build --platform linux/arm64 -f tools/linux-film.Dockerfile --output type=local,dest=./film-assets .
+```
+
+![Guest-built Solin playing the shared MP4 near the one-hour mark](docs/desktop-film.png)
+
 The VNC acceptance suites create disposable factory and guest-built disks.
 
 ```sh
@@ -110,7 +132,20 @@ python3 tests/gui_xapps.py --screenshots /tmp/solin-gui
 python3 tests/gui_desktop_apps.py --screenshots /tmp/solin-gui
 ```
 
-The suites check rendered text, keyboard and pointer input, saved file contents, window cleanup and the identity of the Linux binaries. The guest-built runs compile the kernel and userland inside Solin, activate the matched release and replace the four optional GUI programs (`desktop`, `editor`, `terminal`, and `xserver`) with their staged executables from `/ubuild/bin`.
+The suites check rendered text, keyboard and pointer input, saved file contents, window cleanup and the identity of the Linux binaries. The guest-built runs compile the kernel and userland inside Solin, activate the matched release and replace the five optional GUI programs (`desktop`, `editor`, `terminal`, `xserver`, and `movie`) and the network setup tool (`netup`) with their staged executables from `/ubuild/bin`.
+
+For movie acceptance, the ten-second clip ships on every new disk. Generate the one-hour fixture once on the host with FFmpeg (including libx264). The browser tests use Python Playwright and Chromium or Google Chrome. They render the guest audio to a silent output and measure its samples without using your speakers. The long-play test watches the complete film and counts the audio cues over about an hour per build.
+
+```sh
+python3 tests/gui_movie.py --screenshots /tmp/solin-gui
+python3 tests/gui_movie_audio.py --headed --stall-audio
+sh tools/make-film-fixture.sh /tmp/solin-hour.mp4
+python3 tests/gui_film.py /tmp/solin-hour.mp4 --full-scan --screenshots /tmp/solin-gui
+python3 tests/gui_film_longplay.py /tmp/solin-hour.mp4 factory
+python3 tests/gui_film_longplay.py /tmp/solin-hour.mp4 guest-built
+```
+
+In the uninterrupted one-hour run, the factory player presented 43,075 of 43,200 frames and the guest-built player presented 43,015. The silent browser recorded 718 of 720 scheduled audio cues on the factory build and all 720 on the guest-built system. The separate full decode produced all 43,200 video frames and 172,800,000 stereo PCM sample frames on each build, with 15.0 MiB peak sampled decoder RSS.
 
 ## Connect two Solin VMs
 

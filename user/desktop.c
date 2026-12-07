@@ -150,6 +150,17 @@ static void draw_pointer(struct desktop *d)
                 fill(d, (struct rect){d->mouse_x + x, d->mouse_y + y, 1, 1}, arrow[y][x] == '#' ? INK : PAPER);
 }
 
+static long read_surface(struct desktop *d, const struct window *w, struct rect area,
+                         struct rect clipped, unsigned flags)
+{
+    unsigned *pixels = d->pixels + (clipped.y - d->clip.y) * d->clip.w + clipped.x - d->clip.x;
+    struct solin_window_pixels request = {
+        {clipped.x - area.x, clipped.y - area.y, clipped.w, clipped.h}, pixels, d->clip.w,
+    };
+    /* A client can die between two bands. Its removal event redraws the overlap. */
+    return window_call(SOLIN_WINDOW_MANAGER_PIXELS, w->id, (unsigned long)&request, flags);
+}
+
 static void draw_window(struct desktop *d, const struct window *w)
 {
     struct rect area = content(w);
@@ -168,12 +179,7 @@ static void draw_window(struct desktop *d, const struct window *w)
     if (!clipped.w || !clipped.h)
         return;
 
-    unsigned *pixels = d->pixels + (clipped.y - d->clip.y) * d->clip.w + clipped.x - d->clip.x;
-    struct solin_window_pixels request = {
-        {clipped.x - area.x, clipped.y - area.y, clipped.w, clipped.h}, pixels, d->clip.w,
-    };
-    /* A client can die between two bands. Its removal event redraws the overlap. */
-    window_call(SOLIN_WINDOW_MANAGER_PIXELS, w->id, (unsigned long)&request, 0);
+    read_surface(d, w, area, clipped, 0);
 }
 
 static struct rect menu_row(unsigned index)
@@ -221,6 +227,19 @@ static void draw_menu(struct desktop *d)
 
 static void draw(struct desktop *d)
 {
+    /* Most movie updates fit inside the front window. An opaque band already
+       contains its final pixels, so skip painting covered windows and chrome. */
+    if (d->count) {
+        const struct window *front = &d->windows[d->count - 1];
+        struct rect area = content(front);
+        struct rect visible = intersect(area, d->clip);
+        if (visible.w == d->clip.w && visible.h == d->clip.h &&
+            read_surface(d, front, area, visible, SOLIN_WINDOW_READ_OPAQUE) == 1) {
+            draw_menu(d);
+            draw_pointer(d);
+            return;
+        }
+    }
     fill(d, (struct rect){0, 0, WIDTH, HEIGHT}, BACKGROUND);
     fill(d, (struct rect){0, 0, WIDTH, BAR}, HEADER);
     fill(d, (struct rect){16, 22, 4, 33}, HINT);

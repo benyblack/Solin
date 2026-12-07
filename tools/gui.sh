@@ -1,10 +1,16 @@
 #!/bin/sh
 # Docker assigns unused host ports and keeps the QEMU serial console attached.
 set -eu
+set --
+if [ -n "${SOLIN_FILM:-}" ]; then
+    [ -f "$SOLIN_FILM" ] && [ -r "$SOLIN_FILM" ] || { echo "Cannot read movie: $SOLIN_FILM" >&2; exit 1; }
+    film=$(realpath "$SOLIN_FILM")
+    set -- --volume "$film:/input/film.mp4:ro" --env SOLIN_FILM_ATTACHED=1
+fi
 vm=$(docker create --rm -it --platform linux/arm64 \
     --publish "127.0.0.1:${SOLIN_WEB_PORT:-}:6080" \
     --publish "127.0.0.1:${SOLIN_VNC_PORT:-}:5900" \
-    -v "${SOLIN_VOLUME:-solin-data}:/data" solin-vm gui)
+    -v "${SOLIN_VOLUME:-solin-data}:/data" "$@" solin-vm gui)
 
 show_viewer() {
     # Port mappings are assigned when docker start succeeds.

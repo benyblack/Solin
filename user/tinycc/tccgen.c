@@ -319,14 +319,12 @@ static int RC2_TYPE(int t, int rc)
 /* we use our own 'finite' function to avoid potential problems with
    non standard math libs */
 /* XXX: endianness dependent */
-#ifndef CONFIG_SOLIN
 ST_FUNC int ieee_finite(double d)
 {
     int p[4];
     memcpy(p, &d, sizeof(double));
     return ((unsigned)((p[1] | 0x800fffff) + 1)) >> 31;
 }
-#endif
 
 ST_FUNC void test_lvalue(void)
 {
@@ -2552,9 +2550,6 @@ gv2:
 /* generate a floating point operation with constant propagation */
 static void gen_opif(int op)
 {
-#ifdef CONFIG_SOLIN
-    tcc_error("floating point is unavailable in Solin");
-#else
     int c1, c2, i, bt;
     SValue *v1, *v2;
 #if defined _MSC_VER && defined __x86_64__
@@ -2656,7 +2651,6 @@ static void gen_opif(int op)
             gen_opf(op);
         }
     }
-#endif
 }
 
 /* print a type. If 'varstr' is not NULL, then the variable is also
@@ -3329,13 +3323,6 @@ error:
         c = (vtop->r & (VT_VALMASK | VT_LVAL | VT_SYM)) == VT_CONST;
         if (c) {
             /* constant case: we can do it now */
-#ifdef CONFIG_SOLIN
-            if (sf || df)
-                tcc_error("floating point is unavailable in Solin");
-            {
-                if (sbt_bt == VT_LLONG || (PTR_SIZE == 8 && sbt == VT_PTR))
-                    ;
-#else
             /* XXX: in ISOC, cannot do it if error in convert */
             if (sbt == VT_FLOAT)
                 vtop->c.ld = vtop->c.f;
@@ -3370,7 +3357,6 @@ error:
                 }
                 else if (sbt_bt == VT_LLONG || (PTR_SIZE == 8 && sbt == VT_PTR))
                     ;
-#endif
                 else if (sbt & VT_UNSIGNED)
                     vtop->c.i = (uint32_t)vtop->c.i;
                 else
@@ -4892,11 +4878,6 @@ static int parse_btype(CType *type, AttributeDef *ad, int ignore_label)
             goto basic_type;
         case TOK_COMPLEX:
             tcc_error("_Complex is not yet supported");
-#ifdef CONFIG_SOLIN
-        case TOK_FLOAT:
-        case TOK_DOUBLE:
-            tcc_error("floating point is unavailable in Solin");
-#else
         case TOK_FLOAT:
             u = VT_FLOAT;
             goto basic_type;
@@ -4909,7 +4890,6 @@ static int parse_btype(CType *type, AttributeDef *ad, int ignore_label)
             }
             next();
             break;
-#endif
         case TOK_ENUM:
             struct_decl(&type1, VT_ENUM);
         basic_type2:
@@ -5748,9 +5728,7 @@ ST_FUNC void unary(void)
     case TOK_CLDOUBLE:
 #ifdef TCC_USING_DOUBLE_FOR_LDOUBLE
         t = VT_DOUBLE | VT_LONG;
-#ifndef CONFIG_SOLIN
         tokc.d = tokc.ld;
-#endif
 #else
         t = VT_LDOUBLE;
 #endif
@@ -7918,9 +7896,6 @@ static int decl_designator(init_params *p, CType *type, unsigned long c,
 
 static void write_ldouble(unsigned char *d, void *s)
 {
-#ifdef CONFIG_SOLIN
-    tcc_error("floating point is unavailable in Solin");
-#else
     //printf("long double %Lf\n", *(long double*)s);
 #ifdef TCC_CROSS_TEST
     if (LDOUBLE_SIZE >= 10) {
@@ -7982,7 +7957,6 @@ static void write_ldouble(unsigned char *d, void *s)
             memcpy(d, s, LDOUBLE_SIZE);
     #endif
     }
-#endif
 }
 
 /* store a value or an expression directly in global data or in local array */

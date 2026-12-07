@@ -5,6 +5,7 @@ kernel/block.c
 kernel/netdev.c
 kernel/rng.c
 kernel/display.c
+kernel/audio.c
 kernel/window.c
 kernel/gui_input.c
 kernel/ipv4.c

@@ -7,6 +7,9 @@
 #define SOLIN_CLIPBOARD_TEXT_MAX 3072
 /* This pixel leaves the covered pixels visible. All other pixels are XRGB8888. */
 #define SOLIN_WINDOW_TRANSPARENT 0xff000000u
+/* MANAGER_PIXELS read mode. A return of 1 guarantees the whole rectangle
+   was copied. Otherwise the compositor redraws it from the background. */
+#define SOLIN_WINDOW_READ_OPAQUE 1u
 
 #ifndef __ASSEMBLER__
 #include "gui_abi.h"

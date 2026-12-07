@@ -6,8 +6,28 @@ void *memcpy(void *dst, const void *src, size_t count)
 {
     unsigned char *out = dst;
     const unsigned char *in = src;
-    for (size_t i = 0; i < count; ++i)
-        out[i] = in[i];
+    /* The compositor copies rows of 32-bit pixels several times per frame.
+       Keep the word loads aligned, including in the pre-MMU bootloader. */
+    typedef uint64_t word64 __attribute__((may_alias));
+    typedef uint32_t word32 __attribute__((may_alias));
+    uintptr_t alignment = (uintptr_t)out | (uintptr_t)in;
+    if ((alignment & 7) == 0) {
+        while (count >= sizeof(word64)) {
+            *(word64 *)out = *(const word64 *)in;
+            out += sizeof(word64);
+            in += sizeof(word64);
+            count -= sizeof(word64);
+        }
+    } else if ((alignment & 3) == 0) {
+        while (count >= sizeof(word32)) {
+            *(word32 *)out = *(const word32 *)in;
+            out += sizeof(word32);
+            in += sizeof(word32);
+            count -= sizeof(word32);
+        }
+    }
+    while (count--)
+        *out++ = *in++;
     return dst;
 }
 

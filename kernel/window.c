@@ -200,8 +200,10 @@ static void union_damage(struct solin_window_rect *out, struct solin_window_rect
     out->height = bottom - out->y;
 }
 
-static long transfer_pixels(struct surface *surface, uintptr_t address, bool to_client, bool commit)
+static long transfer_pixels(struct surface *surface, uintptr_t address, unsigned op, uintptr_t flags)
 {
+    bool to_client = op == SOLIN_WINDOW_MANAGER_PIXELS;
+    bool opaque_only = to_client && flags == SOLIN_WINDOW_READ_OPAQUE;
     struct solin_window_pixels request;
     if (!user_range(address, sizeof(request), false))
         return SOLIN_DISPLAY_INVALID;
@@ -221,21 +223,25 @@ static long transfer_pixels(struct surface *surface, uintptr_t address, bool to_
         unsigned *user_row = request.pixels + (size_t)y * request.stride;
         unsigned *surface_row = surface_pixels + y * pitch;
         if (to_client) {
-            for (unsigned x = 0; x < rect.width; ++x)
-                if (surface_row[x] != SOLIN_WINDOW_TRANSPARENT)
-                    user_row[x] = surface_row[x];
+            for (unsigned x = 0; x < rect.width; ++x) {
+                unsigned pixel = surface_row[x];
+                if (pixel != SOLIN_WINDOW_TRANSPARENT)
+                    user_row[x] = pixel;
+                else if (opaque_only)
+                    return 0;
+            }
         } else {
             memcpy(surface_row, user_row, rect.width * sizeof(unsigned));
         }
     }
     if (!to_client) {
         union_damage(&surface->pending, rect);
-        if (commit) {
+        if (flags) {
             union_damage(&surface->damage, surface->pending);
             surface->pending.width = 0;
         }
     }
-    return 0;
+    return opaque_only ? 1 : 0;
 }
 
 static long send_event(struct surface *surface, uintptr_t address)
@@ -498,7 +504,7 @@ long window_syscall(unsigned long op, unsigned long id, unsigned long a0, unsign
         if (manager != pid)
             return SOLIN_DISPLAY_INVALID;
         if (op == SOLIN_WINDOW_MANAGER_PIXELS)
-            return transfer_pixels(surface, a0, true, false);
+            return transfer_pixels(surface, a0, op, a1);
         if (op == SOLIN_WINDOW_MANAGER_SEND)
             return send_event(surface, a0);
         if (op == SOLIN_WINDOW_MANAGER_RESIZE)
@@ -514,7 +520,7 @@ long window_syscall(unsigned long op, unsigned long id, unsigned long a0, unsign
     case SOLIN_WINDOW_CLIPBOARD_COPY: case SOLIN_WINDOW_CLIPBOARD_PASTE:
         return clipboard_text(op, surface, a0);
     case SOLIN_WINDOW_PRESENT:
-        return transfer_pixels(surface, a0, false, a1 != 0);
+        return transfer_pixels(surface, a0, op, a1);
     case SOLIN_WINDOW_EVENT:
         return read_event(surface, a0, a1 != 0);
     case SOLIN_WINDOW_DROP:

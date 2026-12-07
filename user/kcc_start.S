@@ -1,6 +1,6 @@
 #include "user_abi.h"
 
-/* The compiler's non-local error return saves only the integer ABI state. */
+/* Preserve the AArch64 callee-saved integer and floating-point registers. */
 .text
 .global _setjmp
 _setjmp:
@@ -12,6 +12,10 @@ _setjmp:
     stp x29, x30, [x0, #80]
     mov x2, sp
     str x2, [x0, #96]
+    stp d8,  d9,  [x0, #112]
+    stp d10, d11, [x0, #128]
+    stp d12, d13, [x0, #144]
+    stp d14, d15, [x0, #160]
     mov w0, wzr
     ret
 
@@ -23,6 +27,10 @@ longjmp:
     ldp x25, x26, [x0, #48]
     ldp x27, x28, [x0, #64]
     ldp x29, x30, [x0, #80]
+    ldp d8,  d9,  [x0, #112]
+    ldp d10, d11, [x0, #128]
+    ldp d12, d13, [x0, #144]
+    ldp d14, d15, [x0, #160]
     ldr x2, [x0, #96]
     mov sp, x2
     cmp w1, #0

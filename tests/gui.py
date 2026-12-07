@@ -36,7 +36,7 @@ def volume():
 
 
 def check_browser_link(url):
-    # Docker can publish the host port before websockify begins serving HTTP.
+    # Docker can publish the host port before the viewer begins serving HTTP.
     deadline = time.monotonic() + 15
     while True:
         try:
@@ -58,7 +58,7 @@ def check_browser_link(url):
             assert b" 101 " in stream.readline()
             while stream.readline().strip():
                 pass
-            # websockify delivers QEMU's RFB welcome in binary WebSocket frames.
+            # The viewer relays QEMU's RFB welcome in binary WebSocket frames.
             banner = b""
             while len(banner) < 12:
                 header = stream.read(2)
@@ -68,9 +68,9 @@ def check_browser_link(url):
 
 
 @contextmanager
-def gui(disk, explicit_vnc=False):
+def gui(disk, explicit_vnc=False, film=None):
     # A host PTY exercises Docker's interactive serial console as well as VNC.
-    options = ["SOLIN_GUI_OPEN=0"]
+    options = ["SOLIN_GUI_OPEN=0", "SOLIN_FILM=" + (str(Path(film).resolve()) if film else "")]
     if explicit_vnc:
         with socket.socket() as available:
             available.bind(("127.0.0.1", 0))
@@ -151,8 +151,8 @@ def wait_frame(viewer, predicate, output, label, timeout=15):
 
 
 def build_guest(disk):
-    # The desktop is an optional application, like svcd; the boot record tracks
-    # the core tools. Activate its guest-built executable on the same disk.
+    # The matched release installs the core tools. Activate the guest-built GUI
+    # and network setup programs on the same disk for the desktop tests.
     with boot(disk, startup_timeout=90) as sh:
         assert "desktop" not in sh("ps").split()
         report = sh("build-kernel", timeout=300)
@@ -160,7 +160,7 @@ def build_guest(disk):
         report = sh("build-userland", timeout=300)
         assert "Userland staged at /ubuild/bin." in report, report
         hashes = {}
-        for app in ("desktop", "editor", "terminal", "xserver"):
+        for app in ("desktop", "editor", "terminal", "xserver", "movie", "netup"):
             hashes[app] = sh(f"pkg digest /ubuild/bin/{app}")
             assert re.fullmatch(r"[a-f0-9]{64}\n", hashes[app]), (app, hashes[app])
             assert hashes[app] != sh(f"pkg digest /bin/{app}"), app

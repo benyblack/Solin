@@ -57,6 +57,17 @@ int main(int argc, char **argv)
         return 1;
     }
 
+    /* make gui SOLIN_FILM attaches a private point-to-point playback network.
+       Apply its address for this boot without touching the saved LAN profile. */
+    const unsigned char film_mac[] = {0x52, 0x54, 0x00, 0x53, 0x15, 0x01};
+    struct solin_netdev_stats device;
+    if (netdev_get_stats(&device) == 0 && device.ready) {
+        unsigned i = 0;
+        while (i < sizeof(film_mac) && device.mac[i] == film_mac[i])
+            ++i;
+        if (i == sizeof(film_mac))
+            return solin_ipv4_configure(0x0a00020f, 0xffffff00, 0) < 0;
+    }
     struct static_config config;
     enum network_mode mode = read_network_config(&config);
     if (mode == NETWORK_MISSING)

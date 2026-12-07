@@ -2,6 +2,8 @@
 #include "display.h"
 #include "window.h"
 #include "window_abi.h"
+#include "audio.h"
+#include "audio_abi.h"
 #include "gui_input.h"
 #include "gui_abi.h"
 #include "netdev.h"
@@ -577,6 +579,7 @@ static void clear_linux_tid(struct process *task)
 static void finish_process(struct process *process, int status)
 {
     window_process_exit(process->pid);
+    audio_reset(process->pid);
     if (process->pid == 1 || process->boot_shell)
         kernel_boot_shell_lost();
     struct process *parent = find_process(process->parent);
@@ -3394,6 +3397,15 @@ static long dispatch(struct user_context *frame)
     switch (call) {
     case SOLIN_SYS_WINDOW:
         return window_syscall(a0, a1, a2, a3);
+    case SOLIN_SYS_AUDIO:
+        if (a0 == SOLIN_AUDIO_RESET)
+            return audio_reset(current->pid);
+        if ((a0 != SOLIN_AUDIO_WRITE && a0 != SOLIN_AUDIO_WRITE_AT) ||
+            !a2 || a2 > SOLIN_AUDIO_MAX_FRAMES ||
+            (a1 & 1) || !user_range(a1, a2 * SOLIN_AUDIO_CHANNELS * sizeof(int16_t), false))
+            return SOLIN_FILE_INVALID;
+        return audio_write(current->pid, (const int16_t *)a1, (unsigned)a2,
+                           a0 == SOLIN_AUDIO_WRITE_AT ? a3 : 0);
     case SOLIN_SYS_DISPLAY_SIZE: {
         struct solin_display_size size;
         if (!user_range(a0, sizeof(size), true))

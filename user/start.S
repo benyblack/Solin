@@ -1,6 +1,7 @@
 #include <user_abi.h>
 #include <gui_abi.h>
 #include <window_abi.h>
+#include <audio_abi.h>
 
 .section .text.start, "ax"
 .global _start
@@ -98,3 +99,4 @@ syscall window_call, SOLIN_SYS_WINDOW
 syscall pty_open, SOLIN_SYS_PTY_OPEN
 syscall pty_resize, SOLIN_SYS_PTY_RESIZE
 syscall pty_read, SOLIN_SYS_PTY_READ
+syscall solin_audio_call, SOLIN_SYS_AUDIO

@@ -54,7 +54,7 @@ upgrade_stock() (
     for name in echo mkdir rm touch write ps uname free uptime poweroff reboot fsck mv kernel-install release-install; do
         update_stock "/bin/$name" core.elf install
     done
-    for name in desktop editor terminal xserver netstat ether ifconfig ping udp-echo udp-send tcp-echo tcp-send httpd greet-web fetch netup dhcp lookup pkg pkg-sign svc svcd health; do
+    for name in desktop editor terminal xserver movie netstat ether ifconfig ping udp-echo udp-send tcp-echo tcp-send httpd greet-web fetch netup dhcp lookup pkg pkg-sign svc svcd health; do
         update_stock "/bin/$name" "$name.elf" install
     done
     for src in "$files"/cc_*.h "$files/cc.c" "$files/ld.c"; do
@@ -70,7 +70,7 @@ upgrade_stock() (
 )
 
 seed_optional_tools() {
-    for name in desktop editor terminal xserver netstat ether ifconfig ping udp-echo udp-send tcp-echo tcp-send httpd greet-web fetch netup dhcp lookup pkg pkg-sign svc svcd health; do
+    for name in desktop editor terminal xserver movie netstat ether ifconfig ping udp-echo udp-send tcp-echo tcp-send httpd greet-web fetch netup dhcp lookup pkg pkg-sign svc svcd health; do
         disktool seed "$disk" "/bin/$name" "$files/$name.elf"
     done
 }
@@ -98,6 +98,7 @@ else
     disktool mkdir "$disk" /etc
     register_app files
     register_app terminal
+    register_app movie
     for app in xeyes xmessage xterm xedit; do
         if disktool extract "$disk" "/bin/$app" >/dev/null; then
             register_app "$app"
@@ -106,8 +107,16 @@ else
         fi
     done
 fi
+# Preserve a pre-existing file at /movies on older disks.
+if disktool extract "$disk" /movies >/dev/null; then
+    echo "Preserved existing /movies file; demo movie is available on fresh disks." >&2
+else
+    [ "$?" = 3 ] || exit 1
+    disktool mkdir "$disk" /movies
+    disktool source "$disk" /movies/demo.mpg "$files/demo.mpg"
+fi
 case "$mode" in
-stock-v[3-9]|stock-v1[0-9]|stock-v20)
+stock-v[3-9]|stock-v1[0-9]|stock-v20|stock-v21)
     upgrade_stock
     # Release 3 had core.elf but did not yet expose its release-install alias.
     if [ "$mode" = stock-v3 ]; then

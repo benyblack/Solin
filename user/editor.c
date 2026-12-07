@@ -602,7 +602,29 @@ static bool can_leave(struct editor *d)
     return false;
 }
 
-static void open_selected(struct editor *d)
+static bool extension_is(const char *path, const char *extension)
+{
+    size_t length = strlen(path), suffix = strlen(extension);
+    return length >= suffix && !strcmp(path + length - suffix, extension);
+}
+
+static bool movie_file(const char *path)
+{
+    return extension_is(path, ".mpg") || extension_is(path, ".mpeg") || extension_is(path, ".mp4");
+}
+
+static void launch_movie(struct editor *d, const char *path)
+{
+    bool film = extension_is(path, ".mp4");
+    const char *args[] = {"/bin/movie", film ? "--film" : path, path};
+    const struct solin_spawn_options options = {-1, 1, 2, 0, 0};
+    if (process_spawn(args[0], film ? 3 : 2, args, &options) > 0)
+        say(d, "Opened in Movie Player.", false);
+    else
+        say(d, "Could not open Movie Player.", true);
+}
+
+static void open_selected(struct editor *d, bool associated)
 {
     if (d->selected >= d->row_count)
         return;
@@ -620,6 +642,8 @@ static void open_selected(struct editor *d)
         navigate(d, path);
     } else if (info.kind != SOLIN_FILE_DATA) {
         say(d, "Choose a text file.", true);
+    } else if (associated && movie_file(path)) {
+        launch_movie(d, path);
     } else if (can_leave(d)) {
         long size = file_read(path, d->scratch, TEXT_LIMIT);
         if (size == SOLIN_FILE_BUFFER_SMALL)
@@ -784,7 +808,7 @@ static void activate(struct editor *d)
 {
     switch (d->focus) {
     case FILES:
-    case OPEN: open_selected(d); break;
+    case OPEN: open_selected(d, true); break;
     case OPEN_WITH: choose_app(d); break;
     case UP: go_up(d); break;
     case PREVIOUS: choose_page(d, false); break;
@@ -797,7 +821,7 @@ static void activate(struct editor *d)
     case CANCEL: cancel_new(d); break;
     case CHOOSE_EDITOR:
         d->focus = OPEN_WITH;
-        open_selected(d);
+        open_selected(d, false);
         break;
     case CHOOSE_XEDIT: launch_xedit(d); break;
     case CHOOSE_CANCEL: d->focus = OPEN_WITH; break;
