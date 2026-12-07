@@ -14,14 +14,14 @@ HTOP = "5232add81fd06a2793ea473f56f9d4f91c491e86eceac3c7552b119b9c2dd216"
 XEYES = "a54a0cb7b1ec12c27e8c716f02aafa22d10f96e9e0fc59703dbd2c1bcc6d0976"
 
 
-def frame_text(v, origin=TERM):
-    """Read the real 80x24 framebuffer and the background at each PID column."""
+def frame_text(v, origin=TERM, rows=24, columns=80):
+    """Read the Terminal framebuffer and the background of each cell."""
     pixels = memoryview(v.pixels).cast("I")
     lines, backgrounds = [], []
-    for row in range(24):
+    for row in range(rows):
         start = (origin[1] + 8 + row * 11) * v.width + origin[0] + 8
         chars, colors = [], []
-        for column in range(80):
+        for column in range(columns):
             cell = start + column * 6
             paper = pixels[cell + 5]
             colors.append(paper)
@@ -48,8 +48,8 @@ def running(sh):
             (line.split() for line in table.splitlines()) if state != "exited"}
 
 
-def wait_process(sh, predicate):
-    deadline = time.monotonic() + 8
+def wait_process(sh, predicate, timeout=8):
+    deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         processes = running(sh)
         if predicate(processes):
@@ -183,8 +183,8 @@ def exercise(disk, output, label):
         wait_frame(v, lambda: len(pupils()) == 2 and all(r > l+8 for r,l in zip(pupils(), left)),
                    evidence("xeyes-right"), "both pupils looking right")
         v.click(392, 38)
-        expect("unsaved draft", 250, 183, 2)
-        assert not text_at(v, "xeyes", 350, 226, 1)
+        wait_frame(v, lambda: text_at(v, "unsaved draft", 250, 183, 2) and
+                   not text_at(v, "xeyes", 350, 226, 1), None, "Editor raised above xeyes")
         v.click(583, 37)
         expect("xeyes", 350, 226)
         v.pointer(140, 290)

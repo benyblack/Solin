@@ -4,7 +4,9 @@
 #define SOLIN_SYS_GUI_INPUT 83
 
 #ifndef __ASSEMBLER__
-/* Motion and button coordinates are in display pixels. */
+/* Motion and button coordinates are in display pixels. For a key event,
+   x is the Linux input keycode and y is the modifier state before the edge.
+   The cooked key is zero for keys without a native text or editing action. */
 typedef struct solin_gui_event {
     unsigned type;
     int x, y;
@@ -29,6 +31,15 @@ enum solin_gui_event_value {
     SOLIN_GUI_RELEASE,
     SOLIN_GUI_PRESS,
     SOLIN_GUI_REPEAT,
+};
+
+enum solin_gui_modifier {
+    SOLIN_GUI_MOD_SHIFT = 1u << 0,
+    SOLIN_GUI_MOD_CAPS_LOCK = 1u << 1,
+    SOLIN_GUI_MOD_CONTROL = 1u << 2,
+    SOLIN_GUI_MOD_ALT = 1u << 3,
+    SOLIN_GUI_MOD_NUM_LOCK = 1u << 4,
+    SOLIN_GUI_MOD_SUPER = 1u << 6,
 };
 
 /* Keyboard events carry an ASCII byte or a special key from this enum. */

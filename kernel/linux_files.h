@@ -6,6 +6,10 @@
 
 struct fd_table;
 struct path;
+struct pty;
+
+struct pty *linux_controlling_pty(void);
+void linux_acquire_pty(struct pty *terminal);
 
 long linux_file_result(long result);
 /* Resolve a native mutation target, including an unused leaf, while enforcing the proc mount. */

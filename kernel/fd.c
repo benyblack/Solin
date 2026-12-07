@@ -145,6 +145,7 @@ long fd_pty(struct fd_table *table, int out[2], unsigned rows, unsigned columns)
     struct pty *terminal = pty_create(rows, columns);
     if (!terminal)
         return SOLIN_FD_TABLE_FULL;
+    pty_open_slave(terminal);
     *front = (struct fd_description){.kind = PTY_MASTER, .refs = 1, .flags = SOLIN_FD_RDWR | FD_NONBLOCK,
                                      .pty = terminal};
     *back = (struct fd_description){.kind = PTY_SLAVE, .refs = 1, .flags = SOLIN_FD_RDWR,
@@ -154,6 +155,36 @@ long fd_pty(struct fd_table *table, int out[2], unsigned rows, unsigned columns)
     out[0] = master;
     out[1] = slave;
     return 0;
+}
+
+long fd_open_pty_master(struct fd_table *table, unsigned flags)
+{
+    int fd = find_fd(table, 0);
+    struct fd_description *description = find_description(0);
+    if (fd < 0 || !description)
+        return SOLIN_FD_TABLE_FULL;
+    struct pty *terminal = pty_create_linux();
+    if (!terminal)
+        return FD_PTY_FULL;
+    *description = (struct fd_description){.kind = PTY_MASTER, .refs = 1, .flags = flags,
+                                           .pty = terminal};
+    table->entries[fd] = description;
+    return fd;
+}
+
+long fd_open_pty_slave(struct fd_table *table, struct pty *terminal, unsigned flags)
+{
+    int fd = find_fd(table, 0);
+    struct fd_description *description = find_description(0);
+    if (fd < 0 || !description)
+        return SOLIN_FD_TABLE_FULL;
+    if (!pty_master_open(terminal) || pty_locked(terminal))
+        return FD_PTY_IO_ERROR;
+    pty_open_slave(terminal);
+    *description = (struct fd_description){.kind = PTY_SLAVE, .refs = 1, .flags = flags,
+                                           .pty = terminal};
+    table->entries[fd] = description;
+    return fd;
 }
 
 void fd_init_stdio(struct fd_table *table, bool console_input)
@@ -354,9 +385,14 @@ long fd_get_info(const struct fd_table *table, int fd, struct fd_info *info)
         break;
     case DIRECTORY: info->type = FD_DIRECTORY; break;
     case CONSOLE_IN:
-    case CONSOLE_OUT:
+    case CONSOLE_OUT: info->type = FD_TERMINAL; break;
     case PTY_MASTER:
-    case PTY_SLAVE: info->type = FD_TERMINAL; break;
+    case PTY_SLAVE:
+        info->type = FD_TERMINAL;
+        if (pty_is_linux(description->pty))
+            info->proc_node = description->kind == PTY_MASTER ? DEVFS_PTMX :
+                              procfs_pts_node(description->pty);
+        break;
     case PIPE_IN:
     case PIPE_OUT: info->type = FD_PIPE; break;
     case UDP_SOCKET:
@@ -688,7 +724,7 @@ long fd_read(struct fd_table *table, int fd, void *buffer, size_t count, bool co
         return pipe_read(description->pipe, buffer, count);
     if (is_pty(description)) {
         bool master = description->kind == PTY_MASTER;
-        if (!master && !console_input && pty_session(description->pty) &&
+        if (!master && !pty_is_linux(description->pty) && !console_input && pty_session(description->pty) &&
             pty_master_open(description->pty))
             return SOLIN_FD_BLOCKED;
         return pty_read_end(description->pty, master, buffer, count);
@@ -880,7 +916,7 @@ bool fd_ready(struct fd_table *table, int fd, bool writing, bool console_input)
         return console_input && console_input_ready();
     if (is_pty(description)) {
         bool master = description->kind == PTY_MASTER;
-        bool readable = console_input || !pty_session(description->pty);
+        bool readable = console_input || pty_is_linux(description->pty) || !pty_session(description->pty);
         unsigned events = pty_poll(description->pty, master, readable);
         unsigned mask = (writing ? LINUX_POLLOUT : LINUX_POLLIN) | LINUX_POLLHUP;
         return (events & mask) || (!writing && !master && readable &&
@@ -909,7 +945,8 @@ static unsigned poll_description(const struct fd_description *description, unsig
     case PTY_MASTER:
     case PTY_SLAVE:
         available = pty_poll(description->pty, description->kind == PTY_MASTER,
-                             console_input || !pty_session(description->pty));
+                             console_input || pty_is_linux(description->pty) ||
+                             !pty_session(description->pty));
         break;
     case PIPE_IN:
         available = description->pipe->length ? LINUX_POLLIN | LINUX_POLLRDNORM : 0;

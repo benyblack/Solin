@@ -34,28 +34,53 @@ solin# cat /notes.txt
 Hello from Solin
 ```
 
-Terminal runs `/bin/sh` on its own 80×24 pseudoterminal. Commands, pipes and foreground jobs use Solin’s normal process and file-descriptor APIs. Ctrl+C interrupts the graphical foreground job. The serial shell stays available. Click a window to focus it, drag its title bar to move it, and click its **x** to close it. The launch buttons raise an open window or start a fresh process. Terminal and Files and Editor have separate processes, so closing Terminal keeps an unsaved document in Editor.
+Terminal starts `/bin/sh` on an 80×24 pseudoterminal. Drag an edge or corner to resize it. A running `htop` reads the new terminal size and redraws its process list. Files and Editor can also be resized while editing. Commands, pipes and foreground jobs use Solin’s normal process and file-descriptor APIs. Ctrl+C interrupts the graphical foreground job. The serial shell stays available. Click a window to focus it, drag its title bar to move it, and click its **x** to close it. The launch buttons raise an open window or start a fresh process. Terminal and Files and Editor have separate processes, so closing Terminal keeps an unsaved document in Editor.
 
 To try stock ARM64 Linux applications, power off the VM and install them on the disk you use for graphics:
 
 ```sh
-make install-htop install-xeyes SOLIN_VOLUME=solin-gui-data
+make install-htop install-xeyes install-xapps SOLIN_VOLUME=solin-gui-data
 make gui SOLIN_VOLUME=solin-gui-data
 ```
 
-Type `htop` in Terminal to see live processes. Use the arrow keys to select a row and press `q` to return to the shell. The **Xeyes** launcher runs the unchanged Alpine `xeyes` 1.3.0 binary with `+shape`. Move the pointer across the desktop to see both eyes follow it. The Linux client connects to Solin’s native `/bin/xserver` through X11 over loopback TCP at `127.0.0.1:6000`. The server implements the core drawing, property, input and window operations used by this client. The browser on the host displays the guest framebuffer through noVNC.
+Type `htop` in Terminal to see live processes. Use the arrow keys to select a row and press `q` to return to the shell.
+
+![A resized graphical Terminal showing ten processes in htop](docs/desktop-htop.png)
+
+The **Xeyes** launcher runs the unchanged Alpine `xeyes` 1.3.0 binary with `+shape`. Move the pointer across the desktop to see both eyes follow it. The Linux client connects to Solin’s native `/bin/xserver` through X11 over loopback TCP at `127.0.0.1:6000`. The same server provides windows, keyboard focus, a fixed bitmap font and core X11 drawing for `xmessage` and `xterm`. The browser on the host displays the guest framebuffer through noVNC.
 
 ![Solin Terminal displaying Hello from Solin with the Linux xeyes window looking toward the pointer](docs/desktop-apps.png)
 
-Xlib may print locale and XInput extension warnings when launching xeyes. The client tracks the pointer using the core X11 query. To see its diagnostics in Terminal, type `xeyes +shape` there and close the window to return to the prompt.
+Xlib may print a locale warning when starting these clients. Xeyes can also report a missing XInput extension. The client tracks the pointer using the core X11 query. To see its diagnostics in Terminal, type `xeyes +shape` there and close the window to return to the prompt.
+
+Run stock ARM64 `xmessage` 1.0.7 from the Solin serial shell or graphical Terminal.
+
+```sh
+run /bin/xmessage -buttons Continue:7 -default Continue "Hello from Solin"
+```
+
+With the dialog focused, press Return. The shell reports exit status 7.
+
+![Stock xmessage displaying Hello from Solin and a Continue button](docs/desktop-xmessage.png)
+
+This command opens stock ARM64 `xterm` 399 with an interactive Dash shell.
+
+```sh
+xterm -fn fixed -e /bin/dash
+```
+
+Inside xterm, `cat /notes.txt` reads the same file you saved in Editor. Run `stty size`, drag a corner, then run it again to see the new rows and columns. Type `exit` to close the terminal. The xterm process opens `/dev/ptmx`, and its child shell uses the corresponding `/dev/pts/N` device. The graphical Linux shell finds the BusyBox `cat` and `stty` applets in `/usr/bin`. For individual installations, use `make install-xmessage` or `make install-xterm` with the same volume.
+
+![Stock xterm running Dash, reading notes.txt and reporting its size before and after a drag](docs/desktop-xterm.png)
 
 The native desktop supports three simultaneous windows on a 640×480 VirtIO GPU display. Use the default 384 MiB VM for graphics. Files and Editor uses a US keyboard layout, an ASCII bitmap font and a 48 KiB limit per text file. Tab moves between controls, Enter activates the selected control, and Ctrl+S saves. Editor checks for changes on disk before overwriting a file.
 
-Run the two VNC acceptance suites with disposable factory and guest-built disks:
+The VNC acceptance suites create disposable factory and guest-built disks.
 
 ```sh
 python3 tests/gui.py --screenshots /tmp/solin-gui
 python3 tests/gui_apps.py --screenshots /tmp/solin-gui
+python3 tests/gui_xapps.py --screenshots /tmp/solin-gui
 ```
 
 The suites check rendered text, keyboard and pointer input, saved file contents, window cleanup and the identity of the Linux binaries. The guest-built runs compile the kernel and userland inside Solin, activate the matched release and replace the four optional GUI programs (`desktop`, `editor`, `terminal`, and `xserver`) with their staged executables from `/ubuild/bin`.

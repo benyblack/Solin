@@ -8,6 +8,7 @@
 enum { SOLIN_FD_MAX = 16, SOLIN_FD_BLOCKED = -1000 };
 enum { FD_NOT_SEEKABLE = -1002, FD_NONBLOCK = 32, FD_PATH_ONLY = 64 };
 enum { FD_LOCK_CONFLICT = -1003, FD_LOCK_FULL = -1004, FD_LOCK_OVERFLOW = -1005 };
+enum { FD_PTY_IO_ERROR = -1006, FD_PTY_FULL = -1007 };
 enum fd_lock_type { FD_LOCK_READ, FD_LOCK_WRITE, FD_LOCK_UNLOCK };
 struct fd_lock_range {
     enum fd_lock_type type;
@@ -63,6 +64,8 @@ long fd_write(struct fd_table *table, int fd, const void *buffer, size_t count);
 long fd_close(struct fd_table *table, int fd);
 long fd_pipe(struct fd_table *table, int out[2]);
 long fd_pty(struct fd_table *table, int out[2], unsigned rows, unsigned columns);
+long fd_open_pty_master(struct fd_table *table, unsigned flags);
+long fd_open_pty_slave(struct fd_table *table, struct pty *terminal, unsigned flags);
 struct pty *fd_pty_end(const struct fd_table *table, int fd, bool master);
 long fd_dup(struct fd_table *table, int fd, int start);
 long fd_dup_to(struct fd_table *table, int fd, int dest);

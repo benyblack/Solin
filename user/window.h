@@ -7,15 +7,25 @@
 
 long window_call(unsigned op, unsigned id, unsigned long a0, unsigned long a1);
 
-static inline long window_open(unsigned width, unsigned height, const char *title)
+static inline long window_open_resizable(unsigned width, unsigned height, unsigned min_width,
+                                         unsigned min_height, const char *title)
 {
     struct solin_window_open request = {.width = width, .height = height};
+    struct solin_display_size minimum = {min_width, min_height};
     for (unsigned i = 0; i + 1 < sizeof(request.title) && title[i]; ++i)
         request.title[i] = title[i];
-    return window_call(SOLIN_WINDOW_OPEN, 0, (unsigned long)&request, 0);
+    return window_call(SOLIN_WINDOW_OPEN, 0, (unsigned long)&request,
+                       min_width || min_height ? (unsigned long)&minimum : 0);
 }
 
-/* Present part of a surface. Commit batches of writes into one damage notification. */
+static inline long window_open(unsigned width, unsigned height, const char *title)
+{
+    return window_open_resizable(width, height, 0, 0, title);
+}
+
+/* Present part of a surface. Commit batches of writes into one damage notification.
+ * The rectangle may become invalid if a resize occurs before presentation.
+ */
 static inline long window_present(unsigned id, unsigned x, unsigned y, unsigned width,
                                   unsigned height, const unsigned *pixels, unsigned stride, bool commit)
 {

@@ -5,6 +5,7 @@
 #include "kernel_boot.h"
 #include "linux_abi.h"
 #include "procfs.h"
+#include "pty.h"
 #include "solin.h"
 #include "store.h"
 #include "user_abi.h"
@@ -130,6 +131,8 @@ long linux_file_result(long result)
     case SOLIN_FD_TABLE_FULL: return -LINUX_EMFILE;
     case SOLIN_FD_BROKEN_PIPE: return -LINUX_EPIPE;
     case FD_NOT_SEEKABLE: return -LINUX_ESPIPE;
+    case FD_PTY_IO_ERROR: return -LINUX_EIO;
+    case FD_PTY_FULL: return -LINUX_ENOSPC;
     case FD_LOCK_CONFLICT: return -LINUX_EAGAIN;
     case FD_LOCK_FULL: return -LINUX_ENOLCK;
     case FD_LOCK_OVERFLOW: return -LINUX_EOVERFLOW;
@@ -404,8 +407,23 @@ static long linux_openat(struct fd_table *table, unsigned cwd, int dirfd, uintpt
             return -LINUX_EOPNOTSUPP;
         if (path.type != DEVFS_CHARACTER && (access || (flags & (O_CREAT | O_TRUNC))))
             return directory ? -LINUX_EISDIR : -LINUX_EROFS;
-        result = fd_open_proc(table, path.proc, directory, solin_status_flags(flags) |
-                              (access == O_RDWR ? SOLIN_FD_RDWR : access == O_WRONLY ? SOLIN_FD_WRONLY : 0));
+        unsigned open_flags = solin_status_flags(flags) |
+            (access == O_RDWR ? SOLIN_FD_RDWR : access == O_WRONLY ? SOLIN_FD_WRONLY : 0);
+        struct pty *terminal = procfs_pts_terminal(path.proc);
+        if (path.proc == DEVFS_TTY) {
+            terminal = linux_controlling_pty();
+            if (!terminal)
+                return -LINUX_ENXIO;
+        }
+        if (terminal) {
+            result = fd_open_pty_slave(table, terminal, open_flags);
+            if (result >= 0 && !(flags & O_NOCTTY))
+                linux_acquire_pty(terminal);
+        } else if (path.proc == DEVFS_PTMX) {
+            result = fd_open_pty_master(table, open_flags);
+        } else {
+            result = fd_open_proc(table, path.proc, directory, open_flags);
+        }
     } else if (store_symlink(path.disk.slot)) {
         return -LINUX_ELOOP;
     } else if ((flags & O_DIRECTORY) && !store_directory(path.disk.slot)) {
@@ -533,11 +551,19 @@ static long linux_stat_proc(procfs_node node, enum procfs_type type, uintptr_t a
     struct linux_stat stat = {
         .dev = 2,
         .ino = proc_inode(node),
-        .rdev = node == DEVFS_NULL ? 0x103 : node == DEVFS_URANDOM ? 0x109 : 0,
+        .rdev = node == DEVFS_NULL ? 0x103 : node == DEVFS_URANDOM ? 0x109 :
+                node == DEVFS_TTY ? 0x500 : node == DEVFS_PTMX ? 0x502 : 0,
         .mode = modes[type],
         .nlink = type == PROCFS_DIRECTORY ? 2 : 1,
         .blksize = SOLIN_PAGE_SIZE,
     };
+    struct pty *terminal = procfs_pts_terminal(node);
+    if (terminal) {
+        unsigned mode;
+        pty_get_permissions(terminal, &mode, &stat.uid, &stat.gid);
+        stat.mode = MODE_CHAR | mode;
+        stat.rdev = 0x8800 | pty_number(terminal);
+    }
     memcpy((void *)address, &stat, sizeof(stat));
     return 0;
 }
@@ -547,7 +573,7 @@ static long linux_stat_info(const struct fd_info *info, uintptr_t address)
     if (info->proc_node)
         return linux_stat_proc(info->proc_node,
                                info->type == FD_PROC_DIRECTORY ? PROCFS_DIRECTORY :
-                               (info->proc_node == DEVFS_NULL || info->proc_node == DEVFS_URANDOM) ?
+                               procfs_is_character(info->proc_node) ?
                                DEVFS_CHARACTER : PROCFS_FILE,
                                address);
     if (!user_range(address, sizeof(struct linux_stat), true))
@@ -889,8 +915,9 @@ static long linux_symlinkat(struct fd_table *table, unsigned cwd, uintptr_t targ
 }
 
 static long metadata_path(struct fd_table *table, unsigned cwd, int dirfd, uintptr_t name,
-                          unsigned flags, struct path *path)
+                          unsigned flags, struct path *path, struct pty **terminal)
 {
+    *terminal = NULL;
     if (name) {
         char buffer[SOLIN_PATH_MAX];
         long result = linux_get_name(name, buffer);
@@ -900,10 +927,12 @@ static long metadata_path(struct fd_table *table, unsigned cwd, int dirfd, uintp
             struct linux_path resolved;
             result = linux_lookup(table, cwd, dirfd, buffer, !(flags & AT_SYMLINK_NOFOLLOW),
                                   false, &resolved);
-            if (resolved.proc)
-                return -LINUX_EROFS;
             if (result < 0)
                 return result;
+            if (resolved.proc) {
+                *terminal = procfs_pts_terminal(resolved.proc);
+                return *terminal ? 0 : -LINUX_EROFS;
+            }
             *path = resolved.disk;
             return path->slot == NO_SLOT ? -LINUX_ENOENT : 0;
         }
@@ -917,8 +946,10 @@ static long metadata_path(struct fd_table *table, unsigned cwd, int dirfd, uintp
             return linux_file_result(result);
         if (!name && (fd_get_flags(table, dirfd) & FD_PATH_ONLY))
             return -LINUX_EBADF;
-        if (info.proc_node)
-            return -LINUX_EROFS;
+        if (info.proc_node) {
+            *terminal = procfs_pts_terminal(info.proc_node);
+            return *terminal ? 0 : -LINUX_EROFS;
+        }
         if (info.type != FD_FILE && info.type != FD_DIRECTORY)
             return -LINUX_EOPNOTSUPP;
         slot = info.slot;
@@ -935,9 +966,14 @@ static long linux_chmod(struct fd_table *table, unsigned cwd, int dirfd, uintptr
     if (flags & ~(AT_SYMLINK_NOFOLLOW | AT_EMPTY_PATH))
         return -LINUX_EINVAL;
     struct path path;
-    long result = metadata_path(table, cwd, dirfd, name, flags, &path);
+    struct pty *terminal;
+    long result = metadata_path(table, cwd, dirfd, name, flags, &path, &terminal);
     if (result < 0)
         return result;
+    if (terminal) {
+        pty_set_permissions(terminal, mode & 07777, UINT32_MAX, UINT32_MAX);
+        return 0;
+    }
     if (protected_path(&path) || path.slot == ROOT_SLOT)
         return -LINUX_EBUSY;
     struct store_metadata metadata = store_metadata(path.slot);
@@ -953,9 +989,14 @@ static long linux_chown(struct fd_table *table, unsigned cwd, int dirfd, uintptr
     if (flags & ~(AT_SYMLINK_NOFOLLOW | AT_EMPTY_PATH))
         return -LINUX_EINVAL;
     struct path path;
-    long result = metadata_path(table, cwd, dirfd, name, flags, &path);
+    struct pty *terminal;
+    long result = metadata_path(table, cwd, dirfd, name, flags, &path, &terminal);
     if (result < 0)
         return result;
+    if (terminal) {
+        pty_set_permissions(terminal, UINT32_MAX, owner, group);
+        return 0;
+    }
     if (path.slot == ROOT_SLOT)
         return (!owner || owner == UINT32_MAX) && (!group || group == UINT32_MAX)
             ? 0 : -LINUX_EBUSY;
@@ -992,9 +1033,12 @@ static long linux_utimensat(struct fd_table *table, unsigned cwd, int dirfd, uin
     if (times[0].nanoseconds == UTIME_OMIT && times[1].nanoseconds == UTIME_OMIT)
         return 0;
     struct path path;
-    long result = metadata_path(table, cwd, dirfd, name, flags, &path);
+    struct pty *terminal;
+    long result = metadata_path(table, cwd, dirfd, name, flags, &path, &terminal);
     if (result < 0)
         return result;
+    if (terminal)
+        return -LINUX_EROFS;
     if (protected_path(&path) || path.slot == ROOT_SLOT)
         return -LINUX_EBUSY;
     if (times[1].nanoseconds == UTIME_OMIT)

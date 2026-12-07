@@ -5,12 +5,14 @@
 #include "solin.h"
 #include <string.h>
 
-enum { PTY_COUNT = 5, INPUT_BYTES = 4096, OUTPUT_BYTES = 8192, INPUT_EOF = 256 };
+enum { INPUT_BYTES = 4096, OUTPUT_BYTES = 8192, INPUT_EOF = 256 };
 
 struct pty {
     uint64_t id, session, group, owner;
     uint64_t read_deadline;
-    bool master, slave;
+    unsigned slaves, permissions;
+    uint32_t uid, gid;
+    bool master, unix98, locked, slave_used;
     struct linux_termios mode;
     uint16_t size[4];
     unsigned input_head, input_count, complete;
@@ -22,15 +24,19 @@ struct pty {
 static struct pty terminals[PTY_COUNT];
 static uint64_t next_id = 1;
 
-struct pty *pty_create(unsigned rows, unsigned columns)
+static struct pty *create_pty(unsigned rows, unsigned columns, bool unix98)
 {
     for (unsigned i = 0; i < PTY_COUNT; ++i) {
         struct pty *terminal = &terminals[i];
-        if (terminal->master || terminal->slave)
+        if (terminal->master || terminal->slaves)
             continue;
         memset(terminal, 0, sizeof(*terminal));
         terminal->id = next_id++;
-        terminal->master = terminal->slave = true;
+        terminal->master = true;
+        terminal->unix98 = unix98;
+        terminal->locked = unix98;
+        terminal->permissions = 0620;
+        terminal->gid = 5;
         terminal->mode = linux_default_termios;
         terminal->size[0] = rows;
         terminal->size[1] = columns;
@@ -39,28 +45,60 @@ struct pty *pty_create(unsigned rows, unsigned columns)
     return NULL;
 }
 
+struct pty *pty_create(unsigned rows, unsigned columns)
+{
+    return create_pty(rows, columns, false);
+}
+
+struct pty *pty_create_linux(void)
+{
+    return create_pty(0, 0, true);
+}
+
 struct pty *pty_find(uint64_t id)
 {
     if (!id)
         return NULL;
     for (unsigned i = 0; i < PTY_COUNT; ++i)
-        if (terminals[i].id == id && (terminals[i].master || terminals[i].slave))
+        if (terminals[i].id == id && (terminals[i].master || terminals[i].slaves))
             return &terminals[i];
     return NULL;
 }
 
 uint64_t pty_id(const struct pty *terminal) { return terminal ? terminal->id : 0; }
+unsigned pty_number(const struct pty *terminal) { return terminal - terminals; }
+bool pty_is_linux(const struct pty *terminal) { return terminal && terminal->unix98; }
 bool pty_master_open(const struct pty *terminal) { return terminal && terminal->master; }
+bool pty_locked(const struct pty *terminal) { return terminal->locked; }
+void pty_set_locked(struct pty *terminal, bool locked) { terminal->locked = locked; }
 uint64_t pty_session(const struct pty *terminal) { return terminal->session; }
 uint64_t pty_foreground(const struct pty *terminal) { return terminal->group; }
 uint64_t pty_foreground_owner(const struct pty *terminal) { return terminal->owner; }
 
+struct pty *pty_find_number(unsigned number)
+{
+    if (number >= PTY_COUNT || !terminals[number].unix98 || !terminals[number].master)
+        return NULL;
+    return &terminals[number];
+}
+
+void pty_open_slave(struct pty *terminal)
+{
+    ++terminal->slaves;
+    terminal->slave_used = true;
+}
+
 void pty_close(struct pty *terminal, bool master)
 {
-    if (master)
+    if (master) {
         terminal->master = false;
-    else
-        terminal->slave = false;
+        if (terminal->unix98) {
+            pty_flush(terminal, true, true);
+            process_pty_hangup(terminal);
+        }
+    } else {
+        --terminal->slaves;
+    }
 }
 
 void pty_attach(struct pty *terminal, uint64_t session)
@@ -69,10 +107,44 @@ void pty_attach(struct pty *terminal, uint64_t session)
     pty_set_foreground(terminal, session, session);
 }
 
+void pty_detach(struct pty *terminal)
+{
+    terminal->session = 0;
+    pty_set_foreground(terminal, 0, 0);
+}
+
 void pty_set_foreground(struct pty *terminal, uint64_t group, uint64_t owner)
 {
     terminal->group = group;
     terminal->owner = owner;
+}
+
+void pty_get_permissions(const struct pty *terminal, unsigned *mode, uint32_t *uid, uint32_t *gid)
+{
+    *mode = terminal->permissions;
+    *uid = terminal->uid;
+    *gid = terminal->gid;
+}
+
+void pty_set_permissions(struct pty *terminal, unsigned mode, uint32_t uid, uint32_t gid)
+{
+    if (mode != UINT32_MAX)
+        terminal->permissions = mode & 07777;
+    if (uid != UINT32_MAX)
+        terminal->uid = uid;
+    if (gid != UINT32_MAX)
+        terminal->gid = gid;
+}
+
+unsigned pty_input_available(const struct pty *terminal, bool master)
+{
+    if (master)
+        return terminal->output_count;
+    unsigned available = 0;
+    for (unsigned i = 0; i < terminal->complete; ++i)
+        if (terminal->input[(terminal->input_head + i) % INPUT_BYTES] != INPUT_EOF)
+            ++available;
+    return available;
 }
 
 struct linux_termios pty_get_termios(const struct pty *terminal) { return terminal->mode; }
@@ -173,14 +245,23 @@ static bool input_byte(struct pty *terminal, unsigned char c)
     }
 
     bool echo = mode->lflag & LINUX_ECHO;
-    if ((mode->lflag & LINUX_ISIG) && control(terminal, c, LINUX_VINTR)) {
+    unsigned signal = 0;
+    if (mode->lflag & LINUX_ISIG) {
+        if (control(terminal, c, LINUX_VINTR))
+            signal = 2; /* SIGINT */
+        else if (terminal->unix98 && control(terminal, c, LINUX_VQUIT))
+            signal = 3; /* SIGQUIT */
+        else if (terminal->unix98 && control(terminal, c, LINUX_VSUSP))
+            signal = 20; /* SIGTSTP */
+    }
+    if (signal) {
         if (!(mode->lflag & LINUX_NOFLSH))
             pty_flush(terminal, true, true);
         if (echo) {
             echo_byte(terminal, c);
             output_byte(terminal, '\n');
         }
-        process_pty_signal(terminal->id, terminal->group, 2); /* SIGINT */
+        process_pty_signal(terminal->id, terminal->group, signal);
         return true;
     }
 
@@ -222,8 +303,11 @@ static bool input_byte(struct pty *terminal, unsigned char c)
 
 static long read_output(struct pty *terminal, void *buffer, size_t count)
 {
-    if (!terminal->output_count)
-        return terminal->slave ? SOLIN_FD_BLOCKED : 0;
+    if (!terminal->output_count) {
+        if (terminal->slaves || (terminal->unix98 && !terminal->slave_used))
+            return SOLIN_FD_BLOCKED;
+        return terminal->unix98 ? FD_PTY_IO_ERROR : 0;
+    }
     if (count > terminal->output_count)
         count = terminal->output_count;
     size_t first = OUTPUT_BYTES - terminal->output_head;
@@ -282,8 +366,8 @@ long pty_read_end(struct pty *terminal, bool master, void *buffer, size_t count)
 
 long pty_write_end(struct pty *terminal, bool master, const void *buffer, size_t count)
 {
-    if (master ? !terminal->slave : !terminal->master)
-        return SOLIN_FD_BROKEN_PIPE;
+    if (master ? !terminal->slaves && (!terminal->unix98 || terminal->slave_used) : !terminal->master)
+        return terminal->unix98 ? FD_PTY_IO_ERROR : SOLIN_FD_BROKEN_PIPE;
     const unsigned char *bytes = buffer;
     size_t length = 0;
     while (length < count && (master ? input_byte(terminal, bytes[length])
@@ -314,7 +398,7 @@ unsigned pty_poll(const struct pty *terminal, bool master, bool foreground)
         events |= LINUX_POLLIN | LINUX_POLLRDNORM;
     if (master ? terminal->input_count < INPUT_BYTES : OUTPUT_BYTES - terminal->output_count >= 2)
         events |= LINUX_POLLOUT | LINUX_POLLWRNORM;
-    if (master ? !terminal->slave : !terminal->master)
-        events |= LINUX_POLLHUP;
+    if (master ? !terminal->slaves && (!terminal->unix98 || terminal->slave_used) : !terminal->master)
+        return (events & (LINUX_POLLIN | LINUX_POLLRDNORM)) | LINUX_POLLHUP;
     return events;
 }

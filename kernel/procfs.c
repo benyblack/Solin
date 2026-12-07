@@ -1,5 +1,7 @@
 #include "procfs.h"
+#include "fd.h"
 #include "process_abi.h"
+#include "pty.h"
 #include "solin.h"
 #include "user_abi.h"
 #include <string.h>
@@ -8,8 +10,9 @@ enum node_kind {
     ROOT = PROCFS_ROOT, CPUINFO, LOADAVG, MEMINFO, STAT, UPTIME, SELF, THREAD_SELF, TTY, TTY_DRIVERS,
     PID_NAMESPACE,
     PID_DIR, PID_STAT, PID_STATM, PID_STATUS, PID_COMM, PID_CMDLINE, PID_EXE, PID_CWD,
-    PID_TASK, PID_THREAD, PID_NS, PID_NS_LINK,
+    PID_TASK, PID_THREAD, PID_NS, PID_NS_LINK, PID_FD, PID_FD_LINK,
     DEV_ROOT = DEVFS_ROOT, DEV_NULL = DEVFS_NULL, DEV_URANDOM = DEVFS_URANDOM,
+    DEV_TTY = DEVFS_TTY, DEV_PTMX = DEVFS_PTMX, DEV_PTS = DEVFS_PTS, DEV_PTS_SLAVE,
 };
 
 struct entry {
@@ -17,14 +20,18 @@ struct entry {
     enum node_kind kind;
 };
 
-static const struct entry dev_entries[] = {{"null", DEV_NULL}, {"urandom", DEV_URANDOM}};
+static const struct entry dev_entries[] = {
+    {"null", DEV_NULL}, {"urandom", DEV_URANDOM}, {"tty", DEV_TTY}, {"ptmx", DEV_PTMX}, {"pts", DEV_PTS},
+};
+static const struct entry pts_entries[] = {{"ptmx", DEV_PTMX}};
 static const struct entry root_entries[] = {
     {"cpuinfo", CPUINFO}, {"loadavg", LOADAVG}, {"meminfo", MEMINFO}, {"stat", STAT},
     {"uptime", UPTIME}, {"self", SELF}, {"thread-self", THREAD_SELF}, {"tty", TTY},
 };
 static const struct entry pid_entries[] = {
     {"stat", PID_STAT}, {"statm", PID_STATM}, {"status", PID_STATUS}, {"comm", PID_COMM},
-    {"cmdline", PID_CMDLINE}, {"exe", PID_EXE}, {"cwd", PID_CWD}, {"ns", PID_NS}, {"task", PID_TASK},
+    {"cmdline", PID_CMDLINE}, {"exe", PID_EXE}, {"cwd", PID_CWD}, {"ns", PID_NS}, {"fd", PID_FD},
+    {"task", PID_TASK},
 };
 static const struct entry ns_entries[] = {{"pid", PID_NS_LINK}};
 static const struct entry tty_entries[] = {{"drivers", TTY_DRIVERS}};
@@ -47,9 +54,9 @@ static procfs_node pid_node(uint64_t pid, enum node_kind kind)
     return (pid << NODE_SHIFT) | kind;
 }
 
-static bool parse_pid(const char *text, uint64_t *pid)
+static bool parse_number(const char *text, uint64_t *pid)
 {
-    if (*text < '1' || *text > '9')
+    if (*text < '0' || *text > '9' || (*text == '0' && text[1]))
         return false;
     const uint64_t limit = UINT64_MAX >> NODE_SHIFT;
     uint64_t value = 0;
@@ -70,25 +77,57 @@ static procfs_node parent_node(procfs_node node)
     switch (node_kind(node)) {
     case PID_THREAD: return pid_node(node_pid(node), PID_TASK);
     case PID_TASK:
+    case PID_FD:
     case PID_NS: return pid_node(node_pid(node), PID_DIR);
+    case DEV_PTS: return DEVFS_ROOT;
     default: return PROCFS_ROOT;
     }
+}
+
+procfs_node procfs_pts_node(const struct pty *terminal)
+{
+    return pid_node(pty_id(terminal), DEV_PTS_SLAVE);
+}
+
+struct pty *procfs_pts_terminal(procfs_node node)
+{
+    if (node_kind(node) != DEV_PTS_SLAVE)
+        return NULL;
+    struct pty *terminal = pty_find(node_pid(node));
+    return pty_is_linux(terminal) ? terminal : NULL;
+}
+
+bool procfs_is_character(procfs_node node)
+{
+    return node == DEVFS_NULL || node == DEVFS_URANDOM || node == DEVFS_TTY ||
+           node == DEVFS_PTMX || procfs_pts_terminal(node);
 }
 
 long procfs_type(procfs_node node, enum procfs_type *type)
 {
     enum node_kind kind = node_kind(node);
-    if (node == DEVFS_ROOT || node == DEVFS_NULL || node == DEVFS_URANDOM) {
-        *type = node == DEVFS_ROOT ? PROCFS_DIRECTORY : DEVFS_CHARACTER;
+    if (node == DEVFS_ROOT || node == DEVFS_PTS) {
+        *type = PROCFS_DIRECTORY;
         return 0;
     }
-    if (kind < ROOT || kind > PID_NS_LINK)
+    if (procfs_is_character(node)) {
+        *type = DEVFS_CHARACTER;
+        return 0;
+    }
+    if (kind == PID_FD_LINK) {
+        uint64_t key = node_pid(node);
+        if (procfs_process_fd_path(key / SOLIN_FD_MAX, key % SOLIN_FD_MAX, NULL, 0) < 0)
+            return SOLIN_FILE_MISSING;
+        *type = PROCFS_SYMLINK;
+        return 0;
+    }
+    if (kind < ROOT || kind > PID_FD)
         return SOLIN_FILE_MISSING;
     uint64_t pid = node_pid(node);
     if (kind >= PID_DIR ? !procfs_process_get(pid, NULL) : pid != 0)
         return SOLIN_FILE_MISSING;
     switch (kind) {
-    case ROOT: case TTY: case PID_DIR: case PID_TASK: case PID_THREAD: case PID_NS:
+    case ROOT: case TTY: case PID_DIR: case PID_TASK: case PID_THREAD: case PID_NS: case PID_FD:
         *type = PROCFS_DIRECTORY;
         break;
     case SELF: case THREAD_SELF: case PID_EXE: case PID_CWD: case PID_NS_LINK:
@@ -114,6 +153,7 @@ static size_t directory_entries(enum node_kind kind, const struct entry **entrie
 {
     switch (kind) {
     case DEV_ROOT: *entries = dev_entries; return ENTRY_COUNT(dev_entries);
+    case DEV_PTS: *entries = pts_entries; return ENTRY_COUNT(pts_entries);
     case ROOT: *entries = root_entries; return ENTRY_COUNT(root_entries);
     case TTY: *entries = tty_entries; return ENTRY_COUNT(tty_entries);
     case PID_DIR: *entries = pid_entries; return ENTRY_COUNT(pid_entries);
@@ -161,16 +201,21 @@ long procfs_lookup(procfs_node dir, const char *name, bool follow, procfs_node *
         return 0;
     }
 
-    uint64_t pid;
-    if (kind == ROOT && parse_pid(name, &pid) && procfs_process_get(pid, NULL)) {
-        *node = pid_node(pid, PID_DIR);
-        return 0;
-    }
-    if (kind == PID_TASK && parse_pid(name, &pid) && pid == node_pid(dir)) {
-        *node = pid_node(pid, PID_THREAD);
-        return 0;
-    }
-    return SOLIN_FILE_MISSING;
+    uint64_t index;
+    if (!parse_number(name, &index))
+        return SOLIN_FILE_MISSING;
+    if (kind == ROOT && index && procfs_process_get(index, NULL))
+        *node = pid_node(index, PID_DIR);
+    else if (kind == PID_TASK && index == node_pid(dir))
+        *node = pid_node(index, PID_THREAD);
+    else if (kind == DEV_PTS && index < PTY_COUNT && pty_find_number(index))
+        *node = procfs_pts_node(pty_find_number(index));
+    else if (kind == PID_FD && index < SOLIN_FD_MAX &&
+             procfs_process_fd_path(node_pid(dir), index, NULL, 0) >= 0)
+        *node = pid_node(node_pid(dir) * SOLIN_FD_MAX + index, PID_FD_LINK);
+    else
+        return SOLIN_FILE_MISSING;
+    return 0;
 }
 
 struct output {
@@ -259,6 +304,30 @@ long procfs_readdir(procfs_node dir, uint64_t index, char name[NAME_SIZE], procf
         return 1;
     }
     index -= count;
+
+    if (kind == DEV_PTS || kind == PID_FD) {
+        unsigned limit = kind == DEV_PTS ? PTY_COUNT : SOLIN_FD_MAX;
+        for (unsigned slot = 0; slot < limit; ++slot) {
+            if (kind == DEV_PTS) {
+                struct pty *terminal = pty_find_number(slot);
+                if (!terminal)
+                    continue;
+                *node = procfs_pts_node(terminal);
+            } else {
+                if (procfs_process_fd_path(node_pid(dir), slot, NULL, 0) < 0)
+                    continue;
+                *node = pid_node(node_pid(dir) * SOLIN_FD_MAX + slot, PID_FD_LINK);
+            }
+            if (!index) {
+                struct output out = {.data = name, .capacity = NAME_SIZE - 1};
+                number(&out, slot);
+                name[out.size] = 0;
+                return 1;
+            }
+            --index;
+        }
+        return 0;
+    }
 
     uint64_t pid = 0;
     if (kind == ROOT) {
@@ -374,7 +443,7 @@ static void render_process_stat(struct output *out, uint64_t pid, const struct p
     append_char(out, p->state);
     append(out, " ");
 
-    uint64_t tty = p->terminal ? (5u << 8) | 1 : 0;
+    uint64_t tty = p->tty_device ? p->tty_device : p->terminal ? (5u << 8) | 1 : 0;
     const uint64_t identity[] = {p->parent, p->group, p->session, tty};
     for (size_t i = 0; i < ENTRY_COUNT(identity); ++i) {
         number(out, identity[i]);
@@ -472,7 +541,7 @@ long procfs_read(procfs_node node, void *buffer, size_t count, uint64_t offset)
     return out.overflow ? SOLIN_FILE_BUFFER_SMALL : (long)copy_slice(content, out.size, buffer, count, offset);
 }
 
-static long store_path(unsigned slot, char *buffer, size_t count)
+long procfs_store_path(unsigned slot, char *buffer, size_t count)
 {
     if (slot == ROOT_SLOT)
         return copy_slice("/", 1, buffer, count, 0);
@@ -506,6 +575,10 @@ long procfs_readlink(procfs_node node, char *buffer, size_t count)
         return SOLIN_FILE_INVALID;
 
     enum node_kind kind = node_kind(node);
+    if (kind == PID_FD_LINK) {
+        uint64_t key = node_pid(node);
+        return procfs_process_fd_path(key / SOLIN_FD_MAX, key % SOLIN_FD_MAX, buffer, count);
+    }
     if (kind == PID_NS_LINK) {
         char target[32];
         struct output out = {.data = target, .capacity = sizeof(target)};
@@ -531,5 +604,5 @@ long procfs_readlink(procfs_node node, char *buffer, size_t count)
     struct procfs_process_info info;
     if (!procfs_process_get(node_pid(node), &info) || info.state == 'Z')
         return SOLIN_FILE_MISSING;
-    return store_path(kind == PID_CWD ? info.cwd : info.executable, buffer, count);
+    return procfs_store_path(kind == PID_CWD ? info.cwd : info.executable, buffer, count);
 }

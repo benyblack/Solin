@@ -5,10 +5,11 @@
 
 enum {
     WIDTH = SOLIN_DISPLAY_WIDTH, TOP = 90, HEIGHT = SOLIN_DISPLAY_HEIGHT - TOP,
+    MIN_WIDTH = 570, MIN_HEIGHT = 316,
     BAND = 128, EVENT_BATCH = 16, TEXT_LIMIT = 48 * 1024,
     LIST_Y = 180, LIST_ROWS = 8, LIST_STEP = 26,
-    TEXT_X = 250, TEXT_Y = 183, TEXT_ROWS = 12, TEXT_STEP = 20,
-    TEXT_COLUMNS = 30, SCALE = 2, CELL = (GLYPH_WIDTH + 1) * SCALE,
+    TEXT_X = 250, TEXT_Y = 183, TEXT_STEP = 20,
+    SCALE = 2, CELL = (GLYPH_WIDTH + 1) * SCALE,
     NAME_COLUMNS = 30,
 };
 
@@ -41,6 +42,7 @@ static const struct rect controls[FOCUS_COUNT] = {
 struct editor {
     unsigned *pixels;
     struct rect clip;
+    int width, height;
     char directory[SOLIN_PATH_MAX];
     struct solin_file_info_long rows[LIST_ROWS];
     unsigned first_entry, row_count, selected;
@@ -62,12 +64,48 @@ struct editor {
 };
 
 static struct editor editor = {
+    .width = WIDTH, .height = HEIGHT,
     .directory = "/", .focus = FILES, .line_count = 1,
     .status = "Enter to open   Tab to move focus",
 };
 
 static int min(int a, int b) { return a < b ? a : b; }
 static int max(int a, int b) { return a > b ? a : b; }
+
+static unsigned list_rows(const struct editor *d)
+{
+    int actions_y = controls[OPEN].y + d->height - HEIGHT;
+    return min(LIST_ROWS, (actions_y - LIST_Y - 8) / LIST_STEP);
+}
+
+static unsigned text_rows(const struct editor *d)
+{
+    struct rect text = controls[EDITOR];
+    int bottom = text.y + text.h + d->height - HEIGHT;
+    return 1 + (bottom - TEXT_Y - 18) / TEXT_STEP;
+}
+
+static unsigned text_columns(const struct editor *d)
+{
+    struct rect text = controls[EDITOR];
+    int right = text.x + text.w + d->width - WIDTH;
+    return (right - TEXT_X - 2) / CELL;
+}
+
+static struct rect control_rect(const struct editor *d, enum focus control)
+{
+    struct rect r = controls[control];
+    int dx = d->width - WIDTH, dy = d->height - HEIGHT;
+    switch (control) {
+    case FILES: r.h = list_rows(d) * LIST_STEP; break;
+    case OPEN: case PREVIOUS: case NEXT: r.y += dy; break;
+    case NEW: case SAVE: case REVERT: r.x += dx; break;
+    case EDITOR: r.w += dx; r.h += dy; break;
+    case NAME: case CREATE: case CANCEL: r.x += dx / 2; r.y += dy / 2; break;
+    default: break;
+    }
+    return r;
+}
 
 static bool contains(struct rect r, int x, int y)
 {
@@ -160,7 +198,7 @@ static bool enabled(const struct editor *d, enum focus control)
 
 static void button(struct editor *d, enum focus control, const char *title, bool primary)
 {
-    struct rect r = controls[control];
+    struct rect r = control_rect(d, control);
     bool active = enabled(d, control);
     bool focus = d->focus == control;
     fill(d, r, !active ? DISABLED : primary ? ACCENT : PAPER);
@@ -191,8 +229,9 @@ static void file_icon(struct editor *d, int x, int y, unsigned kind)
 
 static void draw_files(struct editor *d)
 {
-    fill(d, (struct rect){16, 90, 204, 343}, PAPER);
-    border(d, (struct rect){16, 90, 204, 343}, 1, EDGE);
+    struct rect panel = {16, TOP, 204, d->height - 47};
+    fill(d, panel, PAPER);
+    border(d, panel, 1, EDGE);
     label(d, 27, 109, "Files", SCALE, INK, 5);
     button(d, UP, "Up", false);
     fill(d, (struct rect){24, 138, 188, 31}, FIELD);
@@ -295,12 +334,12 @@ static void follow_caret(struct editor *d)
     unsigned column = column_at(d, line, d->caret);
     if (line < d->first_line)
         d->first_line = line;
-    else if (line >= d->first_line + TEXT_ROWS)
-        d->first_line = line - TEXT_ROWS + 1;
+    else if (line >= d->first_line + text_rows(d))
+        d->first_line = line - text_rows(d) + 1;
     if (column < d->first_column)
         d->first_column = column;
-    else if (column > d->first_column + TEXT_COLUMNS)
-        d->first_column = column - TEXT_COLUMNS;
+    else if (column > d->first_column + text_columns(d))
+        d->first_column = column - text_columns(d);
 }
 
 static const char *base_name(const char *path)
@@ -315,12 +354,12 @@ static const char *base_name(const char *path)
 static void draw_document(struct editor *d)
 {
     if (!d->document[0]) {
-        label(d, TEXT_X, 190, "Open a file or choose New.", SCALE, MUTED, 30);
+        label(d, TEXT_X, 190, "Open a file or choose New.", SCALE, MUTED, text_columns(d));
         return;
     }
 
     unsigned caret_line = line_at(d, d->caret);
-    for (unsigned i = 0; i < TEXT_ROWS && d->first_line + i < d->line_count; ++i) {
+    for (unsigned i = 0; i < text_rows(d) && d->first_line + i < d->line_count; ++i) {
         int y = TEXT_Y + (int)i * TEXT_STEP;
         if (y + 16 <= d->clip.y || y >= d->clip.y + d->clip.h)
             continue;
@@ -328,8 +367,8 @@ static void draw_document(struct editor *d)
         unsigned at = character_at(d, line, d->first_column);
         unsigned end = line_end(d, line);
         if (d->focus == EDITOR && caret_line == line)
-            fill(d, (struct rect){245, y - 2, 366, 18}, FIELD);
-        for (unsigned j = 0; at < end && j < TEXT_COLUMNS; ++j) {
+            fill(d, (struct rect){245, y - 2, d->width - 274, 18}, FIELD);
+        for (unsigned j = 0; at < end && j < text_columns(d); ++j) {
             unsigned char c = d->text[at];
             glyph(d, TEXT_X + (int)j * CELL, y, c == '\t' ? ' ' : c, SCALE, INK);
             at = next_character(d, at);
@@ -343,59 +382,65 @@ static void draw_document(struct editor *d)
 
 static void draw_editor(struct editor *d)
 {
-    struct rect panel = {232, 90, 392, 343};
+    struct rect panel = {232, TOP, d->width - 248, d->height - 47};
     fill(d, panel, PAPER);
     border(d, panel, 1, EDGE);
     label(d, 246, 109, "Editor", SCALE, INK, 8);
     button(d, REVERT, "Revert", false);
     button(d, NEW, "New", false);
     button(d, SAVE, "Save", true);
-    fill(d, (struct rect){243, 138, 370, 31}, FIELD);
-    label(d, TEXT_X, 147, d->document[0] ? base_name(d->document) : "No file open", SCALE, MUTED, 28);
+    fill(d, (struct rect){243, 138, d->width - 270, 31}, FIELD);
+    label(d, TEXT_X, 147, d->document[0] ? base_name(d->document) : "No file open",
+          SCALE, MUTED, text_columns(d) - 2);
     if (d->dirty)
-        label(d, 593, 147, "*", SCALE, ERROR, 1);
-    border(d, controls[EDITOR], d->focus == EDITOR ? 2 : 1, d->focus == EDITOR ? ACCENT : EDGE);
+        label(d, d->width - 47, 147, "*", SCALE, ERROR, 1);
+    border(d, control_rect(d, EDITOR), d->focus == EDITOR ? 2 : 1,
+           d->focus == EDITOR ? ACCENT : EDGE);
     draw_document(d);
 }
 
 static void draw_dialog(struct editor *d)
 {
-    struct rect dialog = {109, 162, 422, 164};
-    fill(d, (struct rect){115, 169, 422, 164}, EDGE);
+    struct rect field = control_rect(d, NAME);
+    struct rect dialog = {field.x - 17, field.y - 61, 422, 164};
+    fill(d, (struct rect){dialog.x + 6, dialog.y + 7, dialog.w, dialog.h}, EDGE);
     fill(d, dialog, PAPER);
     border(d, dialog, 2, ACCENT);
-    label(d, 126, 179, "New text file", SCALE, INK, 25);
-    label(d, 126, 202, d->directory, SCALE, MUTED, 32);
-    struct rect field = controls[NAME];
+    label(d, field.x, dialog.y + 17, "New text file", SCALE, INK, 25);
+    label(d, field.x, dialog.y + 40, d->directory, SCALE, MUTED, 32);
     fill(d, field, FIELD);
     border(d, field, d->focus == NAME ? 2 : 1, d->focus == NAME ? ACCENT : EDGE);
     unsigned first = d->name_size > NAME_COLUMNS ? d->name_size - NAME_COLUMNS : 0;
-    label(d, 136, 234, d->name + first, SCALE, INK, NAME_COLUMNS);
+    label(d, field.x + 10, field.y + 11, d->name + first, SCALE, INK, NAME_COLUMNS);
     if (d->focus == NAME)
-        fill(d, (struct rect){134 + (int)(d->name_size - first) * CELL, 233, 2, 16}, ACCENT);
+        fill(d, (struct rect){field.x + 8 + (int)(d->name_size - first) * CELL,
+                             field.y + 10, 2, 16}, ACCENT);
     button(d, CANCEL, "Cancel", false);
     button(d, CREATE, "Create", true);
 }
 
 static void draw(struct editor *d)
 {
-    fill(d, (struct rect){0, TOP, WIDTH, HEIGHT}, BACKGROUND);
+    fill(d, (struct rect){0, TOP, d->width, d->height}, BACKGROUND);
     draw_files(d);
     draw_editor(d);
-    fill(d, (struct rect){0, 445, WIDTH, 1}, EDGE);
-    label(d, 17, 457, d->status, SCALE, d->error ? ERROR : MUTED, 50);
+    fill(d, (struct rect){0, TOP + d->height - 35, d->width, 1}, EDGE);
+    label(d, 17, TOP + d->height - 23, d->status, SCALE, d->error ? ERROR : MUTED,
+          (d->width - 34) / CELL);
     if (d->naming)
         draw_dialog(d);
 }
 
 static bool repaint(struct editor *d)
 {
-    for (int y = TOP; y < TOP + HEIGHT; y += BAND) {
-        d->clip = (struct rect){0, y, WIDTH, min(BAND, TOP + HEIGHT - y)};
+    for (int y = TOP; y < TOP + d->height; y += BAND) {
+        d->clip = (struct rect){0, y, d->width, min(BAND, TOP + d->height - y)};
         draw(d);
-        if (window_present(d->window, 0, y - TOP, WIDTH, d->clip.h, d->pixels, WIDTH,
-                           y + d->clip.h == TOP + HEIGHT) < 0)
-            return false;
+        long result = window_present(d->window, 0, y - TOP, d->width, d->clip.h, d->pixels,
+                                     d->width, y + d->clip.h == TOP + d->height);
+        /* A pending resize may have made this band's geometry stale. */
+        if (result < 0)
+            return result == SOLIN_DISPLAY_INVALID;
     }
     return true;
 }
@@ -420,7 +465,7 @@ static void refresh(struct editor *d)
     d->more = false;
     long result;
     while ((result = file_stat_long(d->directory, &info, d->first_entry + d->row_count)) > 0) {
-        if (d->row_count == LIST_ROWS) {
+        if (d->row_count == list_rows(d)) {
             d->more = true;
             break;
         }
@@ -455,13 +500,29 @@ static void go_up(struct editor *d)
 
 static void choose_page(struct editor *d, bool next)
 {
+    unsigned rows = list_rows(d);
     if (next)
-        d->first_entry += LIST_ROWS;
+        d->first_entry += rows;
     else
-        d->first_entry -= LIST_ROWS;
-    d->selected = next ? 0 : LIST_ROWS - 1;
+        d->first_entry -= rows;
+    d->selected = next ? 0 : rows - 1;
     d->focus = FILES;
     refresh(d);
+}
+
+static void resize(struct editor *d, unsigned width, unsigned height)
+{
+    unsigned old_rows = list_rows(d);
+    d->width = width;
+    d->height = height;
+    unsigned rows = list_rows(d);
+    if (rows != old_rows) {
+        unsigned entry = d->first_entry + d->selected;
+        d->selected = entry % rows;
+        d->first_entry = entry - d->selected;
+        refresh(d);
+    }
+    follow_caret(d);
 }
 
 static void set_document(struct editor *d, const char *path, unsigned size)
@@ -763,7 +824,7 @@ static bool click(struct editor *d, int x, int y)
     enum focus start = d->naming ? NAME : FILES;
     enum focus end = d->naming ? FOCUS_COUNT : MAIN_FOCUS_COUNT;
     for (enum focus i = start; i < end; ++i) {
-        if (!enabled(d, i) || !contains(controls[i], x, y))
+        if (!enabled(d, i) || !contains(control_rect(d, i), x, y))
             continue;
         if (i == FILES) {
             unsigned row = (y - LIST_Y) / LIST_STEP;
@@ -797,7 +858,7 @@ int main(void)
         print("editor: out of memory.\n");
         return 1;
     }
-    long window = window_open(WIDTH, HEIGHT, "Files and Editor");
+    long window = window_open_resizable(WIDTH, HEIGHT, MIN_WIDTH, MIN_HEIGHT, "Files and Editor");
     if (window <= 0) {
         print("editor: desktop window unavailable.\n");
         return 1;
@@ -819,7 +880,10 @@ int main(void)
                 } else if (event.type == SOLIN_GUI_BUTTON && event.key == SOLIN_GUI_BUTTON_PRIMARY &&
                            event.value == SOLIN_GUI_PRESS) {
                     redraw |= click(d, event.x, event.y + TOP);
-                } else if (event.type == SOLIN_GUI_KEY && event.value != SOLIN_GUI_RELEASE) {
+                } else if (event.type == SOLIN_WINDOW_RESIZE) {
+                    resize(d, event.x, event.y);
+                    redraw = true;
+                } else if (event.type == SOLIN_GUI_KEY && event.key && event.value != SOLIN_GUI_RELEASE) {
                     redraw |= keypress(d, event.key, event.value == SOLIN_GUI_REPEAT);
                 }
                 if (n == EVENT_BATCH || window_event_read(d->window, &event, false) <= 0)

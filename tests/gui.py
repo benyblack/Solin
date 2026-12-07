@@ -136,8 +136,8 @@ def text_at(viewer, text, x, y, scale):
     return True
 
 
-def wait_frame(viewer, predicate, output, label):
-    deadline = time.monotonic() + 15
+def wait_frame(viewer, predicate, output, label, timeout=15):
+    deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         viewer.capture()
         if predicate():

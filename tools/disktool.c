@@ -210,16 +210,17 @@ int main(int argc, char **argv)
         return 0;
     }
     if (argc == 3 && strcmp(argv[1], "mark-release") == 0)
-        return store_set_system_release(19) && fclose(disk) == 0 ? 0 : error("Cannot mark system release.");
+        return store_set_system_release(20) && fclose(disk) == 0 ? 0 : error("Cannot mark system release.");
     if (argc == 5 && strcmp(argv[1], "rename") == 0)
         return rename_file(argv[3], argv[4]);
+    bool symlink = strcmp(argv[1], "symlink") == 0;
     bool directory = strcmp(argv[1], "mkdir") == 0;
     bool install_file = strcmp(argv[1], "install-file") == 0;
     bool replace_source = install_file || strcmp(argv[1], "replace-source") == 0;
     bool regular = strcmp(argv[1], "source") == 0 || replace_source;
     bool boot_program = strcmp(argv[1], "seed-boot") == 0;
     bool preserve = boot_program || (regular && !replace_source) || directory || strcmp(argv[1], "seed") == 0;
-    if ((!preserve && !replace_source && !extract && strcmp(argv[1], "install") != 0) ||
+    if ((!symlink && !preserve && !replace_source && !extract && strcmp(argv[1], "install") != 0) ||
         argc != (directory || extract ? 4 : 5))
         return error("Unknown operation or missing argument.");
     const char *name = argv[3];
@@ -230,6 +231,20 @@ int main(int argc, char **argv)
     const char *reason = store_lookup(name, directory, &path);
     if (reason)
         return error(reason);
+    if (symlink) {
+        const char *target = argv[4];
+        if (path.slot != NO_SLOT) {
+            char current[SOLIN_PATH_MAX];
+            int length = store_readlink(path.slot, current, sizeof(current));
+            if (length >= 0 && (size_t)length == strlen(target) && !memcmp(current, target, length))
+                return 0;
+            return error("A different entry occupies the required symlink path.");
+        }
+        if (inside_boot_tree(&path) || store_package_protected(&path))
+            return error("Choose a link outside the boot tree and installed packages.");
+        return store_create_symlink(&path, target, (uint32_t)time(NULL)) && fclose(disk) == 0
+            ? 0 : error("Cannot create symlink.");
+    }
     if (install_file && (inside_boot_tree(&path) || store_program_size(path.slot)))
         return error("Choose a data file outside the boot tree.");
     if (extract) {

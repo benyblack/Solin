@@ -5,7 +5,10 @@
 enum {
     WIDTH = SOLIN_DISPLAY_WIDTH, HEIGHT = SOLIN_DISPLAY_HEIGHT,
     BAND = 128, BAR = 68, TITLE_HEIGHT = 22, CURSOR_SIZE = 16, MIN_FRAME_WIDTH = 52,
+    RESIZE_MARGIN = 4,
 };
+
+enum resize_edge { WEST = 1, EAST = 2, NORTH = 4, SOUTH = 8 };
 
 enum color {
     BACKGROUND = 0xe9eeec, HEADER = 0x182e35, PAPER = 0xffffff,
@@ -30,6 +33,7 @@ static const struct {
 struct window {
     unsigned id;
     int width;
+    struct solin_display_size minimum;
     struct rect frame;
     char title[SOLIN_WINDOW_TITLE_MAX];
 };
@@ -39,9 +43,12 @@ static struct desktop {
     struct rect clip;
     struct window windows[SOLIN_WINDOW_MAX];
     unsigned count, focused, dragged, capture, capture_buttons;
+    unsigned resize_edges;
     bool xeyes_available;
     long children[APP_COUNT];
     int mouse_x, mouse_y, drag_dx, drag_dy;
+    struct rect drag_frame;
+    int drag_width;
 } desktop = {.mouse_x = WIDTH / 2, .mouse_y = HEIGHT / 2};
 
 static int min(int a, int b) { return a < b ? a : b; }
@@ -211,6 +218,61 @@ static void place(const struct window *w)
     window_call(SOLIN_WINDOW_MANAGER_PLACE, w->id, (unsigned long)&position, 0);
 }
 
+static unsigned resize_hit(const struct window *w, int x, int y)
+{
+    if (!w->minimum.width)
+        return 0;
+    struct rect r = intersect(w->frame, (struct rect){0, BAR, WIDTH, HEIGHT - BAR});
+    if (!contains(r, x, y))
+        return 0;
+    unsigned edges = 0;
+    if (x < r.x + RESIZE_MARGIN)
+        edges |= WEST;
+    else if (x >= r.x + r.w - RESIZE_MARGIN)
+        edges |= EAST;
+    if (y < r.y + RESIZE_MARGIN)
+        edges |= NORTH;
+    else if (y >= r.y + r.h - RESIZE_MARGIN)
+        edges |= SOUTH;
+    return edges;
+}
+
+static void resize(struct desktop *d, struct window *w, int x, int y)
+{
+    struct rect frame = d->drag_frame;
+    unsigned edges = d->resize_edges;
+    int dx = x - d->drag_dx, dy = y - d->drag_dy;
+    int width = d->drag_width;
+    if (edges & (WEST | EAST)) {
+        int room = edges & WEST ? frame.x + frame.w : WIDTH - frame.x;
+        int limit = min(WIDTH, max(width, room - 2));
+        width = max(w->minimum.width, min(limit, width + (edges & WEST ? -dx : dx)));
+        int old_width = frame.w;
+        frame.w = max(MIN_FRAME_WIDTH, width + 2);
+        if (edges & WEST)
+            frame.x += old_width - frame.w;
+    }
+    if (edges & (NORTH | SOUTH)) {
+        int room = edges & NORTH ? frame.y + frame.h - BAR : HEIGHT - frame.y;
+        int limit = min(HEIGHT, max(frame.h, room));
+        int old_height = frame.h;
+        frame.h = max((int)w->minimum.height + TITLE_HEIGHT + 1,
+                      min(limit, frame.h + (edges & NORTH ? -dy : dy)));
+        if (edges & NORTH)
+            frame.y += old_height - frame.h;
+    }
+    if (width == w->width && frame.h == w->frame.h)
+        return;
+    struct solin_window_geometry geometry = {
+        {frame.x + 1, frame.y + TITLE_HEIGHT},
+        {width, frame.h - TITLE_HEIGHT - 1},
+    };
+    if (window_call(SOLIN_WINDOW_MANAGER_RESIZE, w->id, (unsigned long)&geometry, 0) >= 0) {
+        w->frame = frame;
+        w->width = width;
+    }
+}
+
 static bool focus(struct desktop *d, unsigned id)
 {
     if (d->focused == id && (!id || (d->count && d->windows[d->count - 1].id == id)))
@@ -242,6 +304,7 @@ static bool add(struct desktop *d, const struct solin_window_manager_event *even
     struct window *w = &d->windows[d->count++];
     w->id = event->id;
     w->width = window->width;
+    w->minimum = event->minimum;
     for (unsigned i = 0; i < sizeof(w->title); ++i)
         w->title[i] = window->title[i];
 
@@ -358,9 +421,13 @@ static bool move_pointer(struct desktop *d, int x, int y)
     struct window *drag = lookup(d, d->dragged);
     if (drag) {
         struct rect former = drag->frame;
-        drag->frame.x = max(32 - former.w, min(WIDTH - 32, x - d->drag_dx));
-        drag->frame.y = max(BAR, min(HEIGHT - TITLE_HEIGHT, y - d->drag_dy));
-        place(drag);
+        if (d->resize_edges) {
+            resize(d, drag, x, y);
+        } else {
+            drag->frame.x = max(32 - former.w, min(WIDTH - 32, x - d->drag_dx));
+            drag->frame.y = max(BAR, min(HEIGHT - TITLE_HEIGHT, y - d->drag_dy));
+            place(drag);
+        }
         return repaint(d, cover(cover(former, drag->frame), cover(old, now)));
     }
     return repaint(d, old) && repaint(d, now);
@@ -399,18 +466,33 @@ static bool pointer_button(struct desktop *d, solin_gui_event_t event)
     const struct window *w = lookup(d, id);
     if (!w)
         return true;
-    if (contains(content(w), event.x, event.y)) {
+    unsigned edges = primary ? resize_hit(w, event.x, event.y) : 0;
+    if (primary && contains(close_button(w->frame), event.x, event.y)) {
+        send(id, (solin_gui_event_t){.type = SOLIN_WINDOW_CLOSE, .value = SOLIN_GUI_PRESS});
+    } else if (edges) {
+        d->dragged = id;
+        d->resize_edges = edges;
+        d->drag_frame = w->frame;
+        d->drag_width = w->width;
+        d->drag_dx = event.x;
+        d->drag_dy = event.y;
+    } else if (contains(content(w), event.x, event.y)) {
         d->capture = id;
         d->capture_buttons |= bit;
         send_pointer(d, id, event);
-    } else if (primary && contains(close_button(w->frame), event.x, event.y)) {
-        send(id, (solin_gui_event_t){.type = SOLIN_WINDOW_CLOSE, .value = SOLIN_GUI_PRESS});
     } else if (primary && contains(titlebar(w->frame), event.x, event.y)) {
         d->dragged = id;
+        d->resize_edges = 0;
         d->drag_dx = event.x - w->frame.x;
         d->drag_dy = event.y - w->frame.y;
     }
     return true;
+}
+
+static bool executable(const char *path)
+{
+    struct solin_file_info info;
+    return file_stat(path, &info, SOLIN_FILE_SELF) >= 0 && info.kind == SOLIN_FILE_EXECUTABLE;
 }
 
 static bool hardware(struct desktop *d, solin_gui_event_t event)
@@ -444,11 +526,10 @@ int main(void)
         print("desktop: out of memory.\n");
         return 1;
     }
-    struct solin_file_info xeyes;
-    d->xeyes_available = file_stat(apps[XEYES].path, &xeyes, SOLIN_FILE_SELF) >= 0 &&
-                        xeyes.kind == SOLIN_FILE_EXECUTABLE;
+    d->xeyes_available = executable(apps[XEYES].path);
+    bool xserver_available = d->xeyes_available || executable("/bin/xmessage") || executable("/bin/xterm");
     if (!repaint(d, (struct rect){0, 0, WIDTH, HEIGHT}) || !launch(d, EDITOR) ||
-        (d->xeyes_available && !launch(d, XSERVER)))
+        (xserver_available && !launch(d, XSERVER)))
         return 1;
 
     struct solin_window_manager_event event;

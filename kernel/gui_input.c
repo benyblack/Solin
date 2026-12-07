@@ -23,7 +23,9 @@ enum {
     EV_SYN = 0, EV_KEY = 1, EV_ABS = 3, SYN_REPORT = 0,
     ABS_X = 0, ABS_Y = 1, KEY_A = 30,
     KEY_LEFTCTRL = 29, KEY_LEFTSHIFT = 42, KEY_RIGHTSHIFT = 54,
-    KEY_CAPSLOCK = 58, KEY_RIGHTCTRL = 97, KEY_DELETE = 111,
+    KEY_CAPSLOCK = 58, KEY_NUMLOCK = 69, KEY_RIGHTCTRL = 97, KEY_DELETE = 111,
+    KEY_LEFTALT = 56, KEY_RIGHTALT = 100, KEY_LEFTMETA = 125, KEY_RIGHTMETA = 126,
+    X11_KEYCODE_OFFSET = 8, KEY_PHYSICAL_MAX = 255 - X11_KEYCODE_OFFSET,
     BTN_LEFT = 0x110, BTN_MIDDLE = 0x112
 };
 
@@ -66,8 +68,8 @@ static bool discovered;
 static struct axis axes[2];
 static unsigned pointer_x, pointer_y, button_count;
 static struct { uint8_t button, value; } button_events[QUEUE_SIZE];
-static unsigned shifts, controls;
-static bool caps_lock, caps_lock_held;
+static unsigned shifts, controls, alts, supers;
+static bool caps_lock, caps_lock_held, num_lock, num_lock_held;
 static uint16_t held_keys[KEY_DELETE + 1];
 static solin_gui_event_t events[EVENT_COUNT];
 static unsigned head, event_count;
@@ -243,32 +245,58 @@ static unsigned translate_key(unsigned code)
     return keys[code][shifts != 0];
 }
 
+static unsigned modifier_state(void)
+{
+    return (shifts ? SOLIN_GUI_MOD_SHIFT : 0) |
+           (caps_lock ? SOLIN_GUI_MOD_CAPS_LOCK : 0) |
+           (controls ? SOLIN_GUI_MOD_CONTROL : 0) |
+           (alts ? SOLIN_GUI_MOD_ALT : 0) |
+           (num_lock ? SOLIN_GUI_MOD_NUM_LOCK : 0) |
+           (supers ? SOLIN_GUI_MOD_SUPER : 0);
+}
+
+static void toggle_lock(bool *lock, bool *held, unsigned value)
+{
+    if (value == SOLIN_GUI_PRESS && !*held)
+        *lock = !*lock;
+    *held = value != SOLIN_GUI_RELEASE;
+}
+
 static void keyboard_event(struct raw_event event)
 {
     unsigned code = event.code, value = event.value;
-    if (event.type != EV_KEY || code > KEY_DELETE || value > SOLIN_GUI_REPEAT)
+    if (event.type != EV_KEY || !code || code > KEY_PHYSICAL_MAX || value > SOLIN_GUI_REPEAT)
         return;
+    unsigned modifiers = modifier_state(), key = 0;
     switch (code) {
     case KEY_LEFTSHIFT: case KEY_RIGHTSHIFT:
         set_modifier(&shifts, code == KEY_LEFTSHIFT ? 1 : 2, value);
-        return;
+        break;
     case KEY_LEFTCTRL: case KEY_RIGHTCTRL:
         set_modifier(&controls, code == KEY_LEFTCTRL ? 1 : 2, value);
-        return;
+        break;
+    case KEY_LEFTALT: case KEY_RIGHTALT:
+        set_modifier(&alts, code == KEY_LEFTALT ? 1 : 2, value);
+        break;
+    case KEY_LEFTMETA: case KEY_RIGHTMETA:
+        set_modifier(&supers, code == KEY_LEFTMETA ? 1 : 2, value);
+        break;
     case KEY_CAPSLOCK:
-        if (value == SOLIN_GUI_PRESS && !caps_lock_held)
-            caps_lock = !caps_lock;
-        caps_lock_held = value != SOLIN_GUI_RELEASE;
-        return;
+        toggle_lock(&caps_lock, &caps_lock_held, value);
+        break;
+    case KEY_NUMLOCK:
+        toggle_lock(&num_lock, &num_lock_held, value);
+        break;
+    default:
+        if (code > KEY_DELETE)
+            break;
+        key = held_keys[code];
+        if (value == SOLIN_GUI_RELEASE)
+            held_keys[code] = 0;
+        else if (!key)
+            held_keys[code] = key = translate_key(code);
     }
-
-    unsigned key = held_keys[code];
-    if (value == SOLIN_GUI_RELEASE)
-        held_keys[code] = 0;
-    else if (!key)
-        held_keys[code] = key = translate_key(code);
-    if (key)
-        enqueue((solin_gui_event_t){SOLIN_GUI_KEY, 0, 0, key, value});
+    enqueue((solin_gui_event_t){SOLIN_GUI_KEY, code, modifiers, key, value});
 }
 
 static unsigned scale_axis(const struct axis *axis, unsigned pixels)

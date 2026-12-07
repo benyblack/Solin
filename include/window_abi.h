@@ -24,11 +24,13 @@ enum solin_window_operation {
     SOLIN_WINDOW_MANAGER_PIXELS,
     SOLIN_WINDOW_MANAGER_SEND,
     SOLIN_WINDOW_MANAGER_PLACE,
+    SOLIN_WINDOW_MANAGER_RESIZE,
 };
 
 enum solin_window_event_type {
     SOLIN_WINDOW_CLOSE = SOLIN_GUI_KEY + 1,
     SOLIN_WINDOW_FOCUS,
+    SOLIN_WINDOW_RESIZE, /* x and y are the new content width and height. */
 };
 
 enum solin_window_manager_event_type {
@@ -45,6 +47,11 @@ struct solin_window_open {
 
 struct solin_window_position {
     int x, y;
+};
+
+struct solin_window_geometry {
+    struct solin_window_position position;
+    struct solin_display_size size;
 };
 
 struct solin_window_pointer {
@@ -66,7 +73,11 @@ struct solin_window_pixels {
 struct solin_window_manager_event {
     unsigned type, id;
     struct solin_window_open window;
-    struct solin_window_rect damage;
+    union {
+        struct solin_window_rect damage;
+        /* Minimum content size on SOLIN_WINDOW_ADDED. Zero means fixed size. */
+        struct solin_display_size minimum;
+    };
     solin_gui_event_t input;
 };
 

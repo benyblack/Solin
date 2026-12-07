@@ -3,8 +3,14 @@
 #include <string.h>
 
 enum {
-    COLS = 80, ROWS = 24, CELL_WIDTH = 6, CELL_HEIGHT = 11,
-    LEFT = 8, TOP = 7, WIDTH = 496, HEIGHT = 278, PARAMS = 16,
+    INITIAL_COLS = 80, INITIAL_ROWS = 24, CELL_WIDTH = 6, CELL_HEIGHT = 11,
+    LEFT = 8, TOP = 7, PARAMS = 16, BAND = 88,
+    INITIAL_WIDTH = INITIAL_COLS * CELL_WIDTH + 2 * LEFT,
+    INITIAL_HEIGHT = INITIAL_ROWS * CELL_HEIGHT + 2 * TOP,
+    MAX_COLS = (SOLIN_DISPLAY_WIDTH - 2 * LEFT) / CELL_WIDTH,
+    MAX_ROWS = (SOLIN_DISPLAY_HEIGHT - 2 * TOP) / CELL_HEIGHT,
+    MIN_WIDTH = 40 * CELL_WIDTH + 2 * LEFT,
+    MIN_HEIGHT = 12 * CELL_HEIGHT + 2 * TOP,
     BOLD = 1, INVERSE = 2, UNDERLINE = 4,
 };
 enum parser_state { TEXT, ESCAPE, CSI, OSC, OSC_ESCAPE, CHARSET, ESC_INTERMEDIATE };
@@ -27,14 +33,16 @@ struct cursor {
 };
 
 struct screen {
-    struct cell cells[ROWS][COLS];
+    struct cell cells[MAX_ROWS][MAX_COLS];
     struct cursor cursor, saved;
 };
 
 static struct screen primary, alternate;
 static struct screen *screen = &primary;
 static struct cursor primary_cursor;
-static unsigned scroll_top, scroll_bottom = ROWS - 1;
+static unsigned scroll_top, scroll_bottom = INITIAL_ROWS - 1;
+static unsigned width = INITIAL_WIDTH, height = INITIAL_HEIGHT;
+static unsigned cols = INITIAL_COLS, rows = INITIAL_ROWS;
 static bool application_keys, focused, cursor_visible = true, auto_wrap = true, dirty;
 static bool line_drawing;
 static unsigned last_character = ' ';
@@ -59,7 +67,7 @@ static void clear_cells(unsigned first, unsigned end)
     blank.ch = ' ';
     blank.flags &= INVERSE;
     for (unsigned i = first; i < end; ++i)
-        screen->cells[i / COLS][i % COLS] = blank;
+        screen->cells[i / cols][i % cols] = blank;
     dirty = true;
 }
 
@@ -67,7 +75,7 @@ static void reset_screen(void)
 {
     screen->cursor = (struct cursor){.pen = default_pen()};
     screen->saved = screen->cursor;
-    clear_cells(0, ROWS * COLS);
+    clear_cells(0, rows * cols);
 }
 
 static void scroll(unsigned top, unsigned bottom, unsigned amount, bool down)
@@ -78,11 +86,11 @@ static void scroll(unsigned top, unsigned bottom, unsigned amount, bool down)
     if (down) {
         if (bytes)
             memmove(screen->cells[top + amount], screen->cells[top], bytes);
-        clear_cells(top * COLS, (top + amount) * COLS);
+        clear_cells(top * cols, (top + amount) * cols);
     } else {
         if (bytes)
             memmove(screen->cells[top], screen->cells[top + amount], bytes);
-        clear_cells((bottom + 1 - amount) * COLS, (bottom + 1) * COLS);
+        clear_cells((bottom + 1 - amount) * cols, (bottom + 1) * cols);
     }
 }
 
@@ -91,7 +99,7 @@ static void index_line(bool reverse)
     struct cursor *c = &screen->cursor;
     if (c->y == (reverse ? scroll_top : scroll_bottom))
         scroll(scroll_top, scroll_bottom, 1, reverse);
-    else if (reverse ? c->y > 0 : c->y + 1 < ROWS)
+    else if (reverse ? c->y > 0 : c->y + 1 < rows)
         c->y = reverse ? c->y - 1 : c->y + 1;
     c->wrap = false;
 }
@@ -106,7 +114,7 @@ static void put_character(unsigned ch)
     struct cell cell = c->pen;
     cell.ch = ch;
     screen->cells[c->y][c->x] = cell;
-    if (c->x + 1 < COLS)
+    if (c->x + 1 < cols)
         ++c->x;
     else
         c->wrap = true;
@@ -116,8 +124,8 @@ static void put_character(unsigned ch)
 
 static void move_cursor(unsigned x, unsigned y)
 {
-    screen->cursor.x = smaller(x, COLS - 1);
-    screen->cursor.y = smaller(y, ROWS - 1);
+    screen->cursor.x = smaller(x, cols - 1);
+    screen->cursor.y = smaller(y, rows - 1);
     screen->cursor.wrap = false;
 }
 
@@ -198,7 +206,7 @@ static void private_mode(bool enable)
                 primary.cursor = primary_cursor;
             }
             scroll_top = 0;
-            scroll_bottom = ROWS - 1;
+            scroll_bottom = rows - 1;
             break;
         }
     }
@@ -207,7 +215,7 @@ static void private_mode(bool enable)
 static void ansi_command(unsigned byte)
 {
     struct cursor *c = &screen->cursor;
-    unsigned x = c->x, y = c->y, index = y * COLS + x;
+    unsigned x = c->x, y = c->y, index = y * cols + x;
     unsigned n = params[0] ? params[0] : 1;
     unsigned m = params[1] ? params[1] : 1;
     if (prefix) {
@@ -228,34 +236,34 @@ static void ansi_command(unsigned byte)
     case 'd': move_cursor(x, n - 1); break;
     case 'J':
         if (params[0] == 0)
-            clear_cells(index, ROWS * COLS);
+            clear_cells(index, rows * cols);
         else if (params[0] == 1)
             clear_cells(0, index + 1);
         else if (params[0] == 2 || params[0] == 3)
-            clear_cells(0, ROWS * COLS);
+            clear_cells(0, rows * cols);
         break;
     case 'K':
         if (params[0] == 0)
-            clear_cells(index, (y + 1) * COLS);
+            clear_cells(index, (y + 1) * cols);
         else if (params[0] == 1)
-            clear_cells(y * COLS, index + 1);
+            clear_cells(y * cols, index + 1);
         else if (params[0] == 2)
-            clear_cells(y * COLS, (y + 1) * COLS);
+            clear_cells(y * cols, (y + 1) * cols);
         break;
     case 'X':
-        clear_cells(index, index + smaller(n, COLS - x));
+        clear_cells(index, index + smaller(n, cols - x));
         break;
     case '@':
     case 'P': {
-        n = smaller(n, COLS - x);
-        unsigned remaining = COLS - x - n;
+        n = smaller(n, cols - x);
+        unsigned remaining = cols - x - n;
         struct cell *row = screen->cells[y];
         if (byte == '@') {
             memmove(&row[x + n], &row[x], remaining * sizeof(*row));
             clear_cells(index, index + n);
         } else {
             memmove(&row[x], &row[x + n], remaining * sizeof(*row));
-            clear_cells((y + 1) * COLS - n, (y + 1) * COLS);
+            clear_cells((y + 1) * cols - n, (y + 1) * cols);
         }
         break;
     }
@@ -267,13 +275,13 @@ static void ansi_command(unsigned byte)
         scroll(scroll_top, scroll_bottom, n, byte == 'T');
         break;
     case 'b':
-        n = smaller(n, ROWS * COLS);
+        n = smaller(n, rows * cols);
         while (n--)
             put_character(last_character);
         break;
     case 'r':
-        m = params[1] ? params[1] : ROWS;
-        if (n < m && m <= ROWS) {
+        m = params[1] ? params[1] : rows;
+        if (n < m && m <= rows) {
             scroll_top = n - 1;
             scroll_bottom = m - 1;
             move_cursor(0, 0);
@@ -355,7 +363,7 @@ static void terminal_byte(unsigned byte)
         case 'M': index_line(true); break;
         case 'c':
             scroll_top = 0;
-            scroll_bottom = ROWS - 1;
+            scroll_bottom = rows - 1;
             line_drawing = application_keys = false;
             auto_wrap = cursor_visible = true;
             reset_screen();
@@ -393,36 +401,92 @@ static void terminal_byte(unsigned byte)
     }
 }
 
+static void resize_cursor(struct cursor *cursor, unsigned dropped)
+{
+    cursor->x = smaller(cursor->x, cols - 1);
+    cursor->y = smaller(cursor->y - smaller(cursor->y, dropped), rows - 1);
+    cursor->wrap = false;
+}
+
+static void resize_screen(struct screen *buffer, unsigned old_rows, unsigned old_cols,
+                          unsigned dropped)
+{
+    unsigned keep = smaller(rows, old_rows - dropped);
+    if (dropped)
+        memmove(buffer->cells, buffer->cells + dropped, keep * sizeof(buffer->cells[0]));
+    struct cell blank = default_pen();
+    for (unsigned y = 0; y < rows; ++y)
+        for (unsigned x = y < keep ? smaller(cols, old_cols) : 0; x < cols; ++x)
+            buffer->cells[y][x] = blank;
+    resize_cursor(&buffer->cursor, dropped);
+    resize_cursor(&buffer->saved, dropped);
+}
+
+static void resize(unsigned new_width, unsigned new_height, int master)
+{
+    unsigned old_rows = rows, old_cols = cols;
+    width = new_width;
+    height = new_height;
+    rows = (height - 2 * TOP) / CELL_HEIGHT;
+    cols = (width - 2 * LEFT) / CELL_WIDTH;
+    dirty = true;
+    if (rows == old_rows && cols == old_cols)
+        return;
+
+    unsigned primary_y = screen == &primary ? primary.cursor.y : primary_cursor.y;
+    unsigned dropped = primary_y >= rows ? primary_y - rows + 1 : 0;
+    resize_screen(&primary, old_rows, old_cols, dropped);
+    resize_screen(&alternate, old_rows, old_cols, 0);
+    resize_cursor(&primary_cursor, dropped);
+    if (rows != old_rows) {
+        scroll_top = 0;
+        scroll_bottom = rows - 1;
+    }
+    pty_resize(master, rows, cols);
+}
+
 static void display(unsigned window)
 {
-    for (unsigned i = 0; i < WIDTH * HEIGHT; ++i)
-        pixels[i] = DEFAULT_BG;
-    for (unsigned row = 0; row < ROWS; ++row) {
-        for (unsigned col = 0; col < COLS; ++col) {
-            struct cell cell = screen->cells[row][col];
-            unsigned fg = cell.fg, bg = cell.bg;
-            if ((cell.flags & BOLD) && fg == DEFAULT_FG)
-                fg = palette[15];
-            if (cell.flags & INVERSE) {
-                unsigned swap = fg;
-                fg = bg;
-                bg = swap;
-            }
-            bool cursor = focused && cursor_visible && row == screen->cursor.y && col == screen->cursor.x;
-            const unsigned char *glyph = desktop_font[cell.ch - ' '];
-            unsigned origin = (TOP + row * CELL_HEIGHT) * WIDTH + LEFT + col * CELL_WIDTH;
-            for (unsigned y = 0; y < CELL_HEIGHT; ++y) {
-                unsigned bits = y && y <= GLYPH_HEIGHT ? glyph[y - 1] : 0;
-                for (unsigned x = 0; x < CELL_WIDTH; ++x) {
-                    bool ink = x < GLYPH_WIDTH && (bits & (1u << (GLYPH_WIDTH - 1 - x)));
-                    if ((cursor || (cell.flags & UNDERLINE)) && y == CELL_HEIGHT - 2)
-                        ink = true;
-                    pixels[origin + y * WIDTH + x] = ink ? fg : bg;
+    for (unsigned top = 0; top < height; top += BAND) {
+        unsigned band_height = smaller(BAND, height - top);
+        for (unsigned i = 0; i < width * band_height; ++i)
+            pixels[i] = DEFAULT_BG;
+
+        for (unsigned row = 0; row < rows; ++row) {
+            unsigned origin_y = TOP + row * CELL_HEIGHT;
+            if (origin_y >= top + band_height || origin_y + CELL_HEIGHT <= top)
+                continue;
+            unsigned first = top > origin_y ? top - origin_y : 0;
+            unsigned end = smaller(CELL_HEIGHT, top + band_height - origin_y);
+            for (unsigned col = 0; col < cols; ++col) {
+                struct cell cell = screen->cells[row][col];
+                unsigned fg = cell.fg, bg = cell.bg;
+                if ((cell.flags & BOLD) && fg == DEFAULT_FG)
+                    fg = palette[15];
+                if (cell.flags & INVERSE) {
+                    unsigned swap = fg;
+                    fg = bg;
+                    bg = swap;
+                }
+                bool cursor = focused && cursor_visible && row == screen->cursor.y && col == screen->cursor.x;
+                const unsigned char *glyph = desktop_font[cell.ch - ' '];
+                unsigned origin_x = LEFT + col * CELL_WIDTH;
+                for (unsigned y = first; y < end; ++y) {
+                    unsigned bits = y && y <= GLYPH_HEIGHT ? glyph[y - 1] : 0;
+                    unsigned *line = pixels + (origin_y + y - top) * width + origin_x;
+                    for (unsigned x = 0; x < CELL_WIDTH; ++x) {
+                        bool ink = x < GLYPH_WIDTH && (bits & (1u << (GLYPH_WIDTH - 1 - x)));
+                        if ((cursor || (cell.flags & UNDERLINE)) && y == CELL_HEIGHT - 2)
+                            ink = true;
+                        line[x] = ink ? fg : bg;
+                    }
                 }
             }
         }
+        if (window_present(window, 0, top, width, band_height, pixels, width,
+                           top + band_height == height) < 0)
+            break;
     }
-    window_present(window, 0, 0, WIDTH, HEIGHT, pixels, WIDTH, true);
     dirty = false;
 }
 
@@ -458,13 +522,13 @@ int main(void)
     const char *args[] = {"/bin/sh"};
     int pair[2];
 
-    pixels = user_alloc(WIDTH * HEIGHT * sizeof(*pixels));
+    pixels = user_alloc(SOLIN_DISPLAY_WIDTH * BAND * sizeof(*pixels));
     if (!pixels)
         return 1;
-    long window = window_open(WIDTH, HEIGHT, "Terminal");
+    long window = window_open_resizable(width, height, MIN_WIDTH, MIN_HEIGHT, "Terminal");
     if (window < 0)
         return 1;
-    if (pty_open(pair, ROWS, COLS) < 0) {
+    if (pty_open(pair, rows, cols) < 0) {
         window_close(window);
         return 1;
     }
@@ -494,7 +558,9 @@ int main(void)
             if (event.type == SOLIN_WINDOW_FOCUS) {
                 focused = event.value == SOLIN_GUI_PRESS;
                 dirty = true;
-            } else if (event.type == SOLIN_GUI_KEY && event.value != SOLIN_GUI_RELEASE &&
+            } else if (event.type == SOLIN_WINDOW_RESIZE) {
+                resize(event.x, event.y, pair[0]);
+            } else if (event.type == SOLIN_GUI_KEY && event.key && event.value != SOLIN_GUI_RELEASE &&
                        queued + 4 <= sizeof(input)) {
                 queued += key_bytes(event.key, input + queued);
             }
@@ -526,7 +592,12 @@ int main(void)
         running = count > 0 || count == SOLIN_FD_WOULD_BLOCK;
         if (!running && count == 0) {
             /* Keep the transcript visible until the user closes the window. */
-            while (window_event_read(window, &event, true) > 0 && event.type != SOLIN_WINDOW_CLOSE) {}
+            while (window_event_read(window, &event, true) > 0 && event.type != SOLIN_WINDOW_CLOSE) {
+                if (event.type == SOLIN_WINDOW_RESIZE) {
+                    resize(event.x, event.y, pair[0]);
+                    display(window);
+                }
+            }
         }
     }
 
