@@ -1,0 +1,2 @@
+exec /bin/dash /share/solin/sshd-start
+restart on-failure

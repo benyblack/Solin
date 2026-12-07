@@ -1,0 +1,49 @@
+#!/bin/dash
+set -eu
+umask 077
+
+config=/etc/dropbear
+authorized=/root/.ssh/authorized_keys
+key=$config/dropbear_ed25519_host_key
+stage=$config/.generate
+
+if [ -L "$config" ] || [ -L /root ] || [ -L /root/.ssh ]; then
+    echo 'sshd: Invalid configuration directory.' >&2
+    exit 1
+fi
+if [ ! -f "$authorized" ] || [ ! -s "$authorized" ] || [ -L "$authorized" ]; then
+    echo 'sshd: Missing or invalid authorized_keys.' >&2
+    exit 1
+fi
+/bin/busybox chmod 700 "$config" /root/.ssh
+/bin/busybox chmod 600 "$authorized"
+
+clear_stage() {
+    if [ -L "$stage" ]; then
+        echo 'sshd: Invalid host key staging directory.' >&2
+        exit 1
+    fi
+    if [ -d "$stage" ]; then
+        /bin/busybox rm -f "$stage/host_key" "$stage/host_key.pub" "$stage"/host_key.tmp[0-9]*
+        /bin/busybox rmdir "$stage"
+    fi
+}
+
+# Only publish a complete guest-generated key. The supervisor runs one copy.
+clear_stage
+if [ ! -e "$key" ] && [ ! -L "$key" ]; then
+    /bin/busybox mkdir "$stage"
+    /bin/dropbearkey -t ed25519 -f "$stage/host_key" >/dev/null
+    /bin/dropbearkey -y -f "$stage/host_key" >/dev/null
+    /bin/busybox mv -T "$stage/host_key" "$key"
+    clear_stage
+fi
+if [ ! -f "$key" ] || [ -L "$key" ]; then
+    echo 'sshd: Invalid host key path.' >&2
+    exit 1
+fi
+/bin/busybox chmod 600 "$key"
+
+# Leave argv slots for Dropbear to re-exec its session child.
+exec /bin/dropbear -FEsjkm -G root -p 0.0.0.0:22 \
+    -P "$config/dropbear.pid" -r "$key"

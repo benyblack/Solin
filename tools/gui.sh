@@ -49,6 +49,9 @@ case ${SOLIN_GPU:-} in
     ''|off) ;;
     *) echo "Use SOLIN_GPU=metal or SOLIN_GPU=off." >&2; exit 1 ;;
 esac
+if [ -n "${SOLIN_SSH_PORT:-}" ]; then
+    set -- "$@" --publish "127.0.0.1:$SOLIN_SSH_PORT:2222" --env SOLIN_SSH_FORWARD=1
+fi
 vm=$(docker create --rm -it --platform linux/arm64 \
     --env "SOLIN_RESOLUTION=${SOLIN_RESOLUTION:-640x480}" \
     --publish "127.0.0.1:${SOLIN_WEB_PORT:-}:6080" \

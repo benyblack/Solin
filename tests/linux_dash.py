@@ -46,6 +46,12 @@ def check(sh):
         "<two words>\n<>\n<literal*>\n", "<./nested>\n<one>\n<two>\n"), result
     assert sh("./recursive") == "Too many script interpreters.\n"
     assert "not found" in sh("./missing-interpreter").lower()
+
+    assert sh("run /bin/dash -c '/bin/uname; /bin/echo native argv'") == "Solin aarch64\nnative argv\n"
+    assert sh("run /bin/dash -c 'exec /bin/uname'") == "Solin aarch64\n"
+    assert sh("run /bin/dash -c '/bin/fsck extra; status=$?; exit \"$status\"'") == (
+        "Usage: fsck\nProgram exited with status 1\n"
+    )
     assert "consistent" in sh("fsck")
 
 

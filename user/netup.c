@@ -57,16 +57,18 @@ int main(int argc, char **argv)
         return 1;
     }
 
-    /* make gui SOLIN_FILM attaches a private point-to-point playback network.
-       Apply its address for this boot without touching the saved LAN profile. */
-    const unsigned char film_mac[] = {0x52, 0x54, 0x00, 0x53, 0x15, 0x01};
+    /* The launcher's isolated QEMU network has its own boot-only profile.
+       Forwarded SSH clients arrive from Docker's bridge, via the SLIRP gateway. */
+    const unsigned char private_mac[] = {0x52, 0x54, 0x00, 0x53, 0x15};
     struct solin_netdev_stats device;
     if (netdev_get_stats(&device) == 0 && device.ready) {
         unsigned i = 0;
-        while (i < sizeof(film_mac) && device.mac[i] == film_mac[i])
+        while (i < sizeof(private_mac) && device.mac[i] == private_mac[i])
             ++i;
-        if (i == sizeof(film_mac))
-            return solin_ipv4_configure(0x0a00020f, 0xffffff00, 0) < 0;
+        if (i == sizeof(private_mac) && (device.mac[5] == 1 || device.mac[5] == 2)) {
+            unsigned gateway = device.mac[5] == 2 ? 0x0a000202 : 0;
+            return solin_ipv4_configure(0x0a00020f, 0xffffff00, gateway) < 0;
+        }
     }
     struct static_config config;
     enum network_mode mode = read_network_config(&config);

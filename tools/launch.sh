@@ -28,15 +28,15 @@ edit_disk() (
         *:0) solin-seed "$pending" existing-userland || exit 1 ;;
         *:1) solin-seed "$pending" existing-shell || exit 1 ;;
         *:2) solin-seed "$pending" existing-native || exit 1 ;;
-        *:3|*:4|*:5|*:6|*:7|*:8|*:9|*:10|*:11|*:12|*:13|*:14|*:15|*:16|*:17|*:18|*:19|*:20|*:21|*:22|*:23|*:24|*:25|*:26|*:27|*:28|*:29|*:30)
+        *:3|*:4|*:5|*:6|*:7|*:8|*:9|*:10|*:11|*:12|*:13|*:14|*:15|*:16|*:17|*:18|*:19|*:20|*:21|*:22|*:23|*:24|*:25|*:26|*:27|*:28|*:29|*:30|*:31)
             solin-seed "$pending" "stock-v$release" || exit 1 ;;
-        *:31) ;;
+        *:32) ;;
         *) echo "Unsupported system release $release." >&2; exit 1 ;;
     esac
     if [ "$(stat -c %s "$pending")" = 134217728 ]; then
         disktool boot-seed "$pending" /solin.elf || exit 1
     fi
-    if [ "$release" -ge 3 ] && [ "$release" -lt 30 ] && [ "$bytes" != 134217728 ]; then
+    if [ "$release" -ge 3 ] && [ "$release" -lt 32 ] && [ "$bytes" != 134217728 ]; then
         # A previous upgrade may already have moved the confirmed kernel to B.
         # Only rotate factory slots, preserving custom kernels and managed releases.
         slot=$(disktool factory-upgrade-slot "$pending") || exit 1
@@ -62,6 +62,7 @@ edit_disk() (
                         26|27) backup=/data/solin-before-v28.img ;;
                         28) backup=/data/solin-before-v29.img ;;
                         29) backup=/data/solin-before-v30.img ;;
+                        30|31) backup=/data/solin-before-v32.img ;;
                     esac
                     if [ ! -e "$backup" ]; then
                         ln "$disk" "$backup" || exit 1
@@ -117,6 +118,7 @@ edit_disk() (
         install-git-https) assets=/linux-runtime-apps; apps="busybox dash git" ;;
         install-python3) assets=/linux-runtime-apps; apps="sqlite3 python3" ;;
         install-runtime-apps) assets=/linux-runtime-apps; apps="nginx curl busybox dash git sqlite3 python3" ;;
+        install-dropbear) assets=/linux-ssh-apps; apps="busybox dash dropbear dropbearkey" ;;
         *) apps="" ;;
     esac
     if [ -n "$apps" ]; then
@@ -131,7 +133,7 @@ edit_disk() (
                 install_dependency "/lib/$lib" "$assets/lib/$lib" || exit 1
             done < "$assets/deps/$app"
             case "$1:$app" in
-                *:busybox|install-xterm:dash|install-xapps:dash|install-make:dash|install-git:dash|install-git-https:dash|install-python3:sqlite3)
+                *:busybox|install-xterm:dash|install-xapps:dash|install-make:dash|install-git:dash|install-git-https:dash|install-dropbear:dash|install-python3:sqlite3)
                     install_dependency "/bin/$app" "$assets/bin/$app" install || exit 1 ;;
                 *) disktool install "$pending" "/bin/$app" "$assets/bin/$app" || exit 1 ;;
             esac
@@ -157,6 +159,9 @@ edit_disk() (
             fi
         done
     fi
+    if [ "$1" = install-dropbear ]; then
+        solin-configure-ssh "$pending" /input/authorized_key || exit 1
+    fi
     if [ "$1" = install-film ]; then
         disktool install "$pending" /bin/film-decode /film-assets/film-decode || exit 1
         solin-seed "$pending" register-app film || exit 1
@@ -165,7 +170,8 @@ edit_disk() (
         for dir in /lib /etc/terminfo /etc/terminfo/x; do
             disktool mkdir "$pending" "$dir" || exit 1
         done
-        for path in /lib/ld-musl-aarch64.so.1 /lib/libncursesw.so.6 /etc/terminfo/x/xterm; do
+        for path in /lib/ld-musl-aarch64.so.1 /lib/libncursesw.so.6 \
+                    /etc/terminfo/x/xterm /etc/terminfo/x/xterm-256color; do
             install_dependency "$path" "/htop-files/${path##*/}" || exit 1
         done
         disktool install "$pending" /bin/htop /htop-files/htop || exit 1
@@ -189,7 +195,7 @@ edit_disk() (
 )
 
 case ${1:-} in
-    install-film|install-xmessage|install-xterm|install-xedit|install-xapps|install-xeyes|install-linux-apps|install-tar|install-sqlite3|install-curl|install-linux-dev-apps|install-dash|install-make|install-git|install-nginx|install-runtime-curl|install-git-https|install-python3|install-runtime-apps) edit_disk "$1"; exit ;;
+    install-film|install-xmessage|install-xterm|install-xedit|install-xapps|install-xeyes|install-linux-apps|install-tar|install-sqlite3|install-curl|install-linux-dev-apps|install-dash|install-make|install-git|install-nginx|install-runtime-curl|install-git-https|install-python3|install-runtime-apps|install-dropbear) edit_disk "$1"; exit ;;
 esac
 if [ "${1:-}" = install-htop ]; then
     edit_disk install-htop
@@ -207,11 +213,18 @@ case $(stat -c %s "$disk") in
     8192|532480|67141632) edit_disk upgrade ;;
     *)
         release=$(disktool release "$disk")
-        if [ "$release" != 31 ]; then edit_disk upgrade; fi
+        if [ "$release" != 32 ]; then edit_disk upgrade; fi
         ;;
 esac
 qemu=qemu-system-aarch64
+# Docker publishes this port only on the host's loopback interface.
+ssh_channel=,hostfwd=tcp:0.0.0.0:2222-10.0.2.15:22
 case ${1:-} in
+    ssh-vm)
+        shift
+        set -- -netdev "user,id=ssh,restrict=on$ssh_channel" \
+            -device virtio-net-device,netdev=ssh,mac=52:54:00:53:15:02 "$@"
+        ;;
     gui)
         shift
         qemu=/usr/bin/solin-qemu-gui
@@ -221,6 +234,7 @@ case ${1:-} in
             *) echo "SOLIN_RESOLUTION accepts 640x480 or 1024x768." >&2; exit 1 ;;
         esac
         channels=
+        mac=52:54:00:53:15:01
         if [ "${SOLIN_FILM_ATTACHED:-0}" = 1 ]; then
             channels=',guestfwd=tcp:10.0.2.4:8040-cmd:python3 /usr/local/bin/solin-film-range /input/film.mp4'
         fi
@@ -236,9 +250,13 @@ case ${1:-} in
             fi
             channels="$channels,guestfwd=tcp:10.0.2.4:8041-cmd:python3 /usr/local/bin/solin-metal-bridge relay"
         fi
+        if [ "${SOLIN_SSH_FORWARD:-0}" = 1 ]; then
+            channels="$channels$ssh_channel"
+            mac=52:54:00:53:15:02
+        fi
         if [ -n "$channels" ]; then
             set -- -netdev "user,id=gui,restrict=on$channels" \
-                -device virtio-net-device,netdev=gui,mac=52:54:00:53:15:01 "$@"
+                -device virtio-net-device,netdev=gui,mac=$mac "$@"
         fi
         audio_socket=/tmp/solin-pcm.sock
         python3 /usr/local/bin/solin-gui-server "$audio_socket" >/tmp/solin-viewer.log 2>&1 &

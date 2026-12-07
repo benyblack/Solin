@@ -84,7 +84,7 @@ RUN patch --directory=/src --strip=1 < /build/vnc.patch && ninja -j 12 qemu-syst
 
 FROM debian:trixie-slim
 ARG SOLIN_RAM_MIB
-RUN apt-get update && apt-get install -y --no-install-recommends qemu-system-arm novnc python3-aiohttp && rm -rf /var/lib/apt/lists/*
+RUN apt-get update && apt-get install -y --no-install-recommends qemu-system-arm novnc python3-aiohttp openssh-client && rm -rf /var/lib/apt/lists/*
 COPY --from=gui-qemu /build/qemu-system-aarch64 /usr/bin/solin-qemu-gui
 COPY --from=compiler-source /solin-compiler-source.tar.gz /usr/share/doc/solin/solin-compiler-source.tar.gz
 COPY --from=user /usr/share/doc/musl/copyright /usr/share/doc/solin/musl-copyright
@@ -105,5 +105,6 @@ COPY tools/film-range.py /usr/local/bin/solin-film-range
 COPY tools/gpu-mailbox.py /usr/local/bin/solin-gpu-mailbox
 COPY tools/metal-bridge.py /usr/local/bin/solin-metal-bridge
 COPY tools/factory-kernels.sha256 /usr/share/solin/
+COPY --chmod=755 tools/configure-ssh.sh /usr/local/bin/solin-configure-ssh
 COPY --chmod=755 tools/launch.sh /usr/local/bin/solin
 ENTRYPOINT ["flock", "--nonblock", "--no-fork", "/data/.solin.lock", "/usr/local/bin/solin"]

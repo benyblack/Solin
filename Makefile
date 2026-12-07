@@ -1,4 +1,6 @@
 SOLIN_VOLUME ?= solin-data
+SSH_PUBLIC_KEY ?= $(HOME)/.ssh/id_ed25519.pub
+export SOLIN_SSH_PORT SSH_PUBLIC_KEY
 export SOLIN_VOLUME SOLIN_VNC_PORT SOLIN_WEB_PORT SOLIN_GUI_OPEN SOLIN_FILM SOLIN_GPU SOLIN_GPU_LOG SOLIN_GPU_WINDOWS SOLIN_RESOLUTION
 
 NAME ?= hello
@@ -77,6 +79,16 @@ install-htop: $(GUI_BUILD)
 		docker build --platform linux/arm64 -f tools/htop.Dockerfile --output "type=local,dest=$$files" tools; \
 		docker run --rm --platform linux/arm64 --network none -v "$(SOLIN_VOLUME):/data" \
 			--mount "type=bind,source=$$files,target=/htop-files,readonly" "$${SOLIN_TEST_IMAGE:-solin-vm}" install-htop
+
+.PHONY: ssh-vm install-dropbear
+ssh-vm: $(GUI_BUILD)
+	@set -eu; tty=; if [ -t 0 ]; then tty=-t; fi; \
+		exec docker run --rm -i $$tty --platform linux/arm64 \
+			--publish "127.0.0.1:$${SOLIN_SSH_PORT:-2222}:2222" -v "$$SOLIN_VOLUME:/data" \
+			"$${SOLIN_TEST_IMAGE:-solin-vm}" ssh-vm
+
+install-dropbear: $(GUI_BUILD)
+	@sh tools/install-dropbear.sh
 
 .PHONY: install-xeyes
 install-xeyes: $(GUI_BUILD)

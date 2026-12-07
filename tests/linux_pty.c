@@ -2,6 +2,7 @@
 #include <assert.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <grp.h>
 #include <poll.h>
 #include <signal.h>
 #include <stdio.h>
@@ -56,6 +57,8 @@ static void expect_output(int master, const char *marker)
 
 static void run_session(int master, const char *path)
 {
+    gid_t groups[2];
+    assert(getgroups(2, groups) == 2 && groups[0] == 0 && groups[1] == 5);
     assert(close(master) == 0);
     assert(setsid() == getpid());
     int slave = open(path, O_RDWR);
@@ -101,6 +104,10 @@ static void run_session(int master, const char *path)
 int main(void)
 {
     check_xterm_startup();
+    assert(setgroups(0, NULL) == 0 && getgroups(0, NULL) == 0);
+    assert(setgroups(2, (gid_t[]){0, 5}) == 0);
+    assert(getgroups(0, NULL) == 2);
+    assert(getgroups(1, (gid_t[1]){0}) < 0 && errno == EINVAL);
     int master = posix_openpt(O_RDWR | O_NOCTTY | O_NONBLOCK);
     assert(master >= 0);
     int number;
@@ -120,6 +127,7 @@ int main(void)
     assert(shell >= 0);
     if (!shell)
         run_session(master, path);
+    assert(setgroups(0, NULL) == 0 && getgroups(0, NULL) == 0);
     /* A slave may briefly be absent while the child opens it. */
     probe = open(path, O_RDWR | O_NOCTTY);
     assert(probe >= 0);

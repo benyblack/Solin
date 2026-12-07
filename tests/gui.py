@@ -255,9 +255,10 @@ def wait_frame(viewer, predicate, output, label, timeout=15):
     raise AssertionError(f"Display did not show {label}")
 
 
-def build_guest(disk):
-    # The matched release installs the core tools. Activate the guest-built GUI
-    # and network setup programs on the same disk for the desktop tests.
+def build_guest(disk, apps=("desktop", "editor", "terminal", "xserver", "movie",
+                            "triangle", "checker", "breakout", "netup")):
+    # The matched release installs the core tools. Activate each additional
+    # guest-built program under test and verify its installed digest on reboot.
     with boot(disk, startup_timeout=90) as sh:
         assert "desktop" not in sh("ps").split()
         report = sh("build-kernel", timeout=300)
@@ -265,7 +266,7 @@ def build_guest(disk):
         report = sh("build-userland", timeout=300)
         assert "Userland staged at /ubuild/bin." in report, report
         hashes = {}
-        for app in ("desktop", "editor", "terminal", "xserver", "movie", "triangle", "checker", "breakout", "netup"):
+        for app in apps:
             hashes[app] = sh(f"pkg digest /ubuild/bin/{app}")
             assert re.fullmatch(r"[a-f0-9]{64}\n", hashes[app]), (app, hashes[app])
             assert hashes[app] != sh(f"pkg digest /bin/{app}"), app

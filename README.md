@@ -19,6 +19,31 @@ my first Solin file
 solin# poweroff
 ```
 
+## SSH from your Mac
+
+Solin can boot an SSH server and accept a Mac OpenSSH client before anyone touches its console. To set up a separate disk, run these commands on the Mac. The installer enrolls the public key for the guest's single `root` account.
+
+```sh
+export SOLIN_VOLUME=solin-ssh-data
+make install-dropbear SSH_PUBLIC_KEY="$HOME/.ssh/id_ed25519.pub"
+make install-htop
+make ssh-vm
+```
+
+Leave the VM running. On the first connection, compare the host fingerprint shown by SSH with the one printed by `run /bin/dropbearkey -y -f /etc/dropbear/dropbear_ed25519_host_key` at the Solin serial console. Then run the following in a second Mac terminal.
+
+```console
+$ ssh -p 2222 root@127.0.0.1 uname
+Solin aarch64
+$ ssh -p 2222 root@127.0.0.1
+```
+
+The login shell is Dash. Run `htop`, resize the terminal, use the arrows to select a process, and press `q` to return to the shell. Type `exit` to disconnect. The bundled ARM64 Dropbear server accepts public keys and disables password logins and TCP forwarding. The launcher publishes port 2222 on Mac loopback. Use `SOLIN_SSH_PORT=2223` to select another port, or run `make gui SOLIN_SSH_PORT=2222` to use SSH and the graphical desktop on the same VM.
+
+Each disk generates its own Ed25519 host key inside Solin and keeps it across reboots. Use `svc status sshd` to see the service state and `svc log sshd` to read its log. To turn it off now and on future boots, run `svc stop sshd` and `svc disable sshd`. Running `make install-dropbear` again on the stopped disk replaces the authorized client key and enables the service. Custom client keys can be selected with `ssh -i path/to/private_key` on the Mac.
+
+To reproduce the three milestones on private factory and guest-built disks, run `make build` and then `uv run tests/ssh.py`. The test uses port 2222 by default. Pass `--port 2223` if it is in use. It checks native `uname`, key rejection, command exit status, interactive stock htop, and a cold boot with a pinned host key and a persistent file. `python3 tests/ssh_provision.py` also checks key replacement, file permissions, and service disablement.
+
 ## Run the graphical desktop
 
 Run `make gui` and leave the terminal open. It prints a local **Solin desktop** link and opens it in your default browser on macOS and Linux desktops. The browser connects directly to the VM through noVNC, without a password. The terminal keeps the serial shell. Both interfaces use the same SolinFS disk as `make run`.
@@ -1083,7 +1108,7 @@ Updates write changed blocks before publishing a checksummed checkpoint. Two alt
 
 `make run` and `make install` use the Docker volume `solin-data`. Files survive reboot, shutdown, and image rebuilds. To use a separate disk, pass the same `SOLIN_VOLUME=solin-second` to both targets.
 
-The launcher converts earlier disk formats offline, including the previous 64-entry filesystem. It migrates into a temporary image and replaces the original after conversion and installation succeed. Upgrades refresh recognized stock tools and sources, preserve user replacements and deletions, and add the SDK and userland sources. When the confirmed kernel and any previous kernel are recognized factory versions, the launcher can stage the new kernel for a trial boot from either slot. It saves the complete pre-upgrade disk before rotating those slots. For a release 29 disk the backup is `/data/solin-before-v30.img`. For a release 28 disk the backup is `/data/solin-before-v29.img`. For a release 26 or 27 disk the backup is `/data/solin-before-v28.img`. The backup for a release 25 disk is `/data/solin-before-v26.img`. Earlier disks use `/data/solin-before-v25.img`. Custom kernels, pending trials and guest-managed releases keep their existing boot selection. Release 30 updates the factory kernel, native desktop applications, and guest-build sources for font rendering and saved text size. Release 31 refreshes the desktop and its font sources on existing factory disks, keeping the release 30 kernel and the saved text-size setting.
+The launcher converts earlier disk formats offline, including the previous 64-entry filesystem. It migrates into a temporary image and replaces the original after conversion and installation succeed. Upgrades refresh recognized stock tools and sources, preserve user replacements and deletions, and add the SDK and userland sources. When the confirmed kernel and any previous kernel are recognized factory versions, the launcher can stage the new kernel for a trial boot from either slot. It saves the complete pre-upgrade disk before rotating those slots. For a release 29 disk the backup is `/data/solin-before-v30.img`. For a release 28 disk the backup is `/data/solin-before-v29.img`. For a release 26 or 27 disk the backup is `/data/solin-before-v28.img`. The backup for a release 25 disk is `/data/solin-before-v26.img`. Earlier disks use `/data/solin-before-v25.img`. Custom kernels, pending trials and guest-managed releases keep their existing boot selection. Release 30 updates the factory kernel, native desktop applications, and guest-build sources for font rendering and saved text size. Release 31 refreshes the desktop and its font sources on existing factory disks, keeping the release 30 kernel and the saved text-size setting. Release 32 adds the kernel support for SSH sessions and a boot-time address for the launcher’s SSH network. Upgrading a recognized release 30 or 31 factory kernel saves the old disk at `/data/solin-before-v32.img`.
 
 ## How it boots
 

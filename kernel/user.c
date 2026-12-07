@@ -45,6 +45,7 @@ enum {
     SCRIPT_DEPTH_MAX = 4,
     SCRIPT_LINE_MAX = 256,
     EXEC_ARG_MAX = SOLIN_ARG_MAX + 2 * SCRIPT_DEPTH_MAX,
+    LINUX_GROUPS_MAX = 32,
 };
 #if SOLIN_RAM_MIB >= 384
 #define LINUX_WINDOW_SIZE (16 * BLOCK_SIZE)
@@ -135,6 +136,11 @@ struct linux_wait {
     bool active;
 };
 
+struct supplementary_groups {
+    unsigned count;
+    uint32_t ids[LINUX_GROUPS_MAX];
+};
+
 struct process {
     struct user_context context;
     struct fd_table descriptors;
@@ -165,6 +171,7 @@ struct process {
     bool linux_execed;
     unsigned stop_signal, wait_event;
     unsigned cwd, executable, umask;
+    struct supplementary_groups supplementary_groups;
     bool blocked, exited, terminal_raw, boot_shell;
     bool service_daemon;
     enum service_request_state service_request;
@@ -1643,7 +1650,7 @@ static long resolve_script(const uint8_t *data, unsigned size, char line[SCRIPT_
 
 static long load_process_image(struct process *process, unsigned slot, unsigned argc,
                                const char *const argv[], unsigned envc, const char *const envp[],
-                               bool linux_only, const char *name)
+                               bool from_linux_exec, const char *name)
 {
     uint8_t *staging = (void *)IMAGE_STAGING_BASE;
     char script_lines[SCRIPT_DEPTH_MAX][SCRIPT_LINE_MAX + 1];
@@ -1657,7 +1664,7 @@ static long load_process_image(struct process *process, unsigned slot, unsigned 
     for (;;) {
         long result = stage_executable(slot, staging, &size);
         if (result < 0)
-            return !linux_only && !depth && result == SOLIN_PROCESS_EXEC_DENIED ?
+            return !from_linux_exec && !depth && result == SOLIN_PROCESS_EXEC_DENIED ?
                 SOLIN_PROCESS_NOT_EXECUTABLE : result;
         if (size < 2 || staging[0] != '#' || staging[1] != '!')
             break;
@@ -1675,13 +1682,13 @@ static long load_process_image(struct process *process, unsigned slot, unsigned 
     if (!program_parse(staging, size, &program))
         return executable ? SOLIN_FILE_BAD_EXECUTABLE : SOLIN_PROCESS_NOT_EXECUTABLE;
     if (program.abi == PROGRAM_SOLIN &&
-        (linux_only || depth || (!executable && !explicit_mode) || size > PROGRAM_MAX))
+        (depth || (!executable && !explicit_mode) || size > PROGRAM_MAX))
         return SOLIN_PROCESS_NOT_EXECUTABLE;
 
     if (program.abi == PROGRAM_SOLIN)
         envc = 0;
     const char *default_environment[] = {"PATH=/bin:/usr/bin", "TERM=xterm", "HOME=/", "DISPLAY=127.0.0.1:0"};
-    if (!linux_only && (program.interpreter || depth)) {
+    if (!from_linux_exec && (program.interpreter || depth)) {
         envc = sizeof(default_environment) / sizeof(*default_environment);
         struct solin_display_size display;
         if (display_dimensions(&display) < 0)
@@ -1805,6 +1812,8 @@ static long spawn_program(unsigned slot, unsigned argc, const char *const argv[]
     process->boot_shell = false;
     process->cwd = current ? current->cwd : ROOT_SLOT;
     process->umask = current ? current->umask : 022;
+    process->supplementary_groups = current ? current->supplementary_groups :
+                                             (struct supplementary_groups){0};
     process->parent = current ? current->pid : 0;
     process->pid = next_pid++;
     process->session = current ? current->session : process->pid;
@@ -2031,6 +2040,7 @@ static long linux_clone(const struct user_context *frame)
     }
 
     memcpy(child->linux_sigactions, leader->linux_sigactions, sizeof(child->linux_sigactions));
+    child->supplementary_groups = leader->supplementary_groups;
     fd_clone(&child->descriptors, &leader->descriptors);
     if (vfork) {
         child->vfork_parent = current;
@@ -2183,7 +2193,7 @@ static long linux_execve(struct user_context *frame)
     }
     arch_switch_tables(current->tables->root);
     *frame = current->context;
-    return 0;
+    return frame->x[0]; /* The native entry point receives argc in x0. */
 }
 
 enum {
@@ -3270,6 +3280,34 @@ static long linux_itimer(unsigned which, bool set, uintptr_t replacement, uintpt
     return 0;
 }
 
+static long linux_supplementary_groups(struct process *leader, bool set, int32_t count,
+                                       uintptr_t groups)
+{
+    struct supplementary_groups *list = &leader->supplementary_groups;
+    if (count < 0 || (set && count > LINUX_GROUPS_MAX))
+        return -LINUX_EINVAL;
+    if (set) {
+        size_t bytes = count * sizeof(list->ids[0]);
+        if (bytes && !user_range(groups, bytes, false))
+            return -LINUX_EFAULT;
+        if (bytes)
+            memcpy(list->ids, (const void *)groups, bytes);
+        list->count = count;
+        return 0;
+    }
+
+    if (!count)
+        return list->count;
+    if ((unsigned)count < list->count)
+        return -LINUX_EINVAL;
+    size_t bytes = list->count * sizeof(list->ids[0]);
+    if (bytes && !user_range(groups, bytes, true))
+        return -LINUX_EFAULT;
+    if (bytes)
+        memcpy((void *)groups, list->ids, bytes);
+    return list->count;
+}
+
 static long linux_runtime_call(struct user_context *frame)
 {
     const uint64_t *a = frame->x;
@@ -3338,6 +3376,9 @@ static long linux_runtime_call(struct user_context *frame)
             if ((uint32_t)a[i] && (uint32_t)a[i] != UINT32_MAX)
                 return -LINUX_EPERM;
         return 0;
+    case LINUX_SYS_GETGROUPS:
+    case LINUX_SYS_SETGROUPS:
+        return linux_supplementary_groups(leader, a[8] == LINUX_SYS_SETGROUPS, a[0], a[1]);
     case LINUX_SYS_RT_SIGACTION:
         return linux_sigaction(a[0], a[1], a[2], a[3]);
     case LINUX_SYS_RT_SIGPROCMASK:
