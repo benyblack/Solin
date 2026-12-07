@@ -99,7 +99,29 @@ To edit a file with the stock ARM64 **xedit**, select a text file in **Files**, 
 
 ![Stock ARM64 xedit confirming that it saved the edited SolinFS file](docs/desktop-xedit.png)
 
-The native desktop supports six simultaneous windows. The VirtIO GPU display defaults to 640×480. Use `make gui SOLIN_RESOLUTION=1024x768` for the larger desktop. The default VM has 400 MiB of RAM. Files and Editor uses a US keyboard layout, an ASCII bitmap font and a 48 KiB limit per text file. Tab moves between controls, Enter activates the selected control, and Ctrl+S saves. Editor checks for changes on disk before overwriting a file.
+The native desktop supports six simultaneous windows. The VirtIO GPU display defaults to 640×480. Use `make gui SOLIN_RESOLUTION=1024x768` for the larger desktop. The default VM has 400 MiB of RAM. Files and Editor uses a US keyboard layout, printable ASCII glyphs and a 48 KiB limit per text file. Tab moves between controls, Enter activates the selected control, and Ctrl+S saves. Editor checks for changes on disk before overwriting a file.
+
+### Fonts and text size
+
+In `make gui`, open **Applications** and choose **Compact** or **Large** under **Text size**. Open windows of **Files and Editor** and **Terminal** update immediately, along with the desktop controls. Solin saves the choice in `/etc/solin/desktop-text-size` and restores it on cold boot. X11 clients such as stock `xterm` use the X server’s own fonts.
+
+Compact uses a 12-pixel DejaVu Sans Mono font for the Applications menu, task buttons, launchers and window titles. The welcome heading uses the 23-pixel font. [Compact navigation before and after the update](docs/desktop-compact-navigation.png)
+
+Both halves below show the same `journal.txt` at 640×480. The left is release 29 and the right is release 31 in Compact mode. Look at the foot of the lowercase `l`, the mark in the zero, and the space between `r` and `n`. The two captures are joined at native resolution.
+
+![Side-by-side Solin guest displays showing journal.txt with the original 5×7 letters and the new antialiased letters](docs/desktop-font-comparison.png)
+
+The native apps draw bundled DejaVu Sans Mono glyphs rasterized separately for each size, with 16 levels of pixel coverage. Terminal uses a 6×11 cell in Compact and a 9×16 cell in Large. An 80×24 Terminal becomes 53×16 when you choose Large in the same window. Programs such as `htop` receive the new terminal dimensions and redraw in place. Unicode box-drawing and DEC line-drawing characters join across cell edges. [Stock htop after resizing](docs/desktop-font-terminal.png) · [Large Keep Both dialog at 640×480](docs/desktop-font-keep-both.png)
+
+Run the visual checks with disposable disks. Each test accepts `--screenshots DIRECTORY`.
+
+```sh
+python3 tests/gui_font_editor.py
+python3 tests/gui_font_terminal.py
+python3 tests/gui_font_settings.py
+```
+
+The generated atlas is checked into the source tree so Solin can rebuild its desktop inside the VM. [Font atlas generator](tools/make-native-font.py) · [Font license](tools/native-font-license.txt)
 
 ### Rename, transfer, and recover files
 
@@ -1061,7 +1083,7 @@ Updates write changed blocks before publishing a checksummed checkpoint. Two alt
 
 `make run` and `make install` use the Docker volume `solin-data`. Files survive reboot, shutdown, and image rebuilds. To use a separate disk, pass the same `SOLIN_VOLUME=solin-second` to both targets.
 
-The launcher converts earlier disk formats offline, including the previous 64-entry filesystem. It migrates into a temporary image and replaces the original after conversion and installation succeed. Upgrades refresh recognized stock tools and sources, preserve user replacements and deletions, and add the SDK and userland sources. When the confirmed kernel and any previous kernel are recognized factory versions, the launcher can stage the new kernel for a trial boot from either slot. It saves the complete pre-upgrade disk before rotating those slots. For a release 28 disk the backup is `/data/solin-before-v29.img`. For a release 26 or 27 disk the backup is `/data/solin-before-v28.img`. The backup for a release 25 disk is `/data/solin-before-v26.img`. Earlier disks use `/data/solin-before-v25.img`. Custom kernels, pending trials and guest-managed releases keep their existing boot selection. Release 29 updates the factory kernel, Files and Editor, and guest-build sources for graphical file management.
+The launcher converts earlier disk formats offline, including the previous 64-entry filesystem. It migrates into a temporary image and replaces the original after conversion and installation succeed. Upgrades refresh recognized stock tools and sources, preserve user replacements and deletions, and add the SDK and userland sources. When the confirmed kernel and any previous kernel are recognized factory versions, the launcher can stage the new kernel for a trial boot from either slot. It saves the complete pre-upgrade disk before rotating those slots. For a release 29 disk the backup is `/data/solin-before-v30.img`. For a release 28 disk the backup is `/data/solin-before-v29.img`. For a release 26 or 27 disk the backup is `/data/solin-before-v28.img`. The backup for a release 25 disk is `/data/solin-before-v26.img`. Earlier disks use `/data/solin-before-v25.img`. Custom kernels, pending trials and guest-managed releases keep their existing boot selection. Release 30 updates the factory kernel, native desktop applications, and guest-build sources for font rendering and saved text size. Release 31 refreshes the desktop and its font sources on existing factory disks, keeping the release 30 kernel and the saved text-size setting.
 
 ## How it boots
 

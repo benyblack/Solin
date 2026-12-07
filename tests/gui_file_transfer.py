@@ -64,8 +64,8 @@ def exercise(disk, output, label):
 
     def action(viewer, origin, name, menu_y):
         click(viewer, origin, 118, 410)
-        wait_text(viewer, name, origin[0] + 25 + (188 - 12 * len(name)) // 2, origin[1] + menu_y + 5)
-        click(viewer, origin, 70, menu_y + 3)
+        wait_text(viewer, name, origin[0] + 25 + (188 - 12 * len(name)) // 2, origin[1] + menu_y + 3)
+        click(viewer, origin, 70, menu_y + 12)
 
     def shortcut(viewer, key):
         viewer.key(ord(key), control=True)
@@ -205,7 +205,7 @@ def exercise(disk, output, label):
         directory(v, compact_target, "/Documents")
         click(v, compact_target, 90, 193)
         shortcut(v, "v")
-        wait_text(v, "Destination name exists", 126, 276, screenshot="compact-conflict")
+        wait_text(v, "Destination name exists", 126, 275, screenshot="compact-conflict")
         v.key(0xff09)
         v.key(0xff0d)
         wait_frame(v, lambda: any(text_at(v, "album (copy)", compact_target[0] + 55,

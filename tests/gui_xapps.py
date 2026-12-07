@@ -1,5 +1,6 @@
 """Drive stock xmessage and xterm over VNC on factory and guest-built Solin."""
 import argparse
+from functools import lru_cache
 from pathlib import Path
 import subprocess
 
@@ -12,7 +13,40 @@ XMESSAGE = "012cac6398e4b6c0fb307dcf15206911a2ac5baee8e81ffec525ac8764125c2f"
 XTERM = "4a8137be8f226e5fd9e80f69d8d9ded2a38acfcd1ae1de9037e77f5dcfb53f4f"
 
 
+@lru_cache(maxsize=128)
+def native_text_rows(text, font, ink, paper):
+    from gui import native_font
+    _, height, masks = native_font(font)
+    # Match the red channel of the antialiased glyph strip.
+    return tuple(bytes((ink * a + paper * (15 - a) + 7) // 15
+                       for char in text for a in masks[char][y]) for y in range(height))
+
+
+def find_native_text(v, red, text, font, ink, paper):
+    rows = native_text_rows(text, font, ink, paper)
+    anchor = max(range(len(rows)), key=lambda y: len(set(rows[y])))
+    if len(set(rows[anchor])) < 2:
+        return None
+    start = (68 + anchor) * v.width
+    while (pos := red.find(rows[anchor], start)) >= 0:
+        y, x = divmod(pos, v.width)
+        top = y - anchor
+        if x + len(rows[0]) <= v.width and top + len(rows) <= v.height and all(
+            red.startswith(row, (top + dy) * v.width + x) for dy, row in enumerate(rows)
+            if font != "term_compact" or dy != len(rows) - 2
+        ):
+            return x, top + (1 if font == "term_compact" else 3)
+        start = pos + 1
+    return None
+
+
 def find_text(v, text):
+    red = v.pixels[::4]
+    # Terminal, then the active and inactive native window titles.
+    for font, ink, paper in (("term_compact", 0xd6, 0x14), ("ui_compact", 0xff, 0x17),
+                             ("ui_compact", 0xff, 0x50)):
+        if result := find_native_text(v, red, text, font, ink, paper):
+            return result
     # Narrow the search with the first bitmap row, then verify every glyph in full color.
     pixels = v.pixels[::4].translate(bytes([0] * 128 + [1] * 128))
     row = bytes(bool(FONT[c][0] & (16 >> x)) for c in text[:8] for x in range(6))

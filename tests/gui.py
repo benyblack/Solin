@@ -2,6 +2,7 @@
 import argparse
 import base64
 from contextlib import contextmanager, ExitStack
+from functools import cache
 import os
 from pathlib import Path
 import pty
@@ -24,6 +25,82 @@ FONT = {" ": [0] * 7}
 for char, rows in re.findall(r"\['([^'\\])' - ' '\] = GLYPH\(([^)]+)\)",
                              (ROOT / "user/desktop_font.h").read_text()):
     FONT[char] = [int(value, 16) for value in rows.split(",")]
+
+
+@cache
+def native_font(name):
+    """Return a strike's advance, height and ASCII glyph coverage masks."""
+    data = (ROOT / "user/native_font_data.h").read_text()
+    pattern = (rf"native_font_mask_{name}\[95\]\[\d+\] = \{{\n(.*?)\n\}};.*?"
+               rf"native_font_{name} = \{{\s+(\d+), (\d+), (\d+),")
+    masks, advance, height, stride = re.search(pattern, data, re.DOTALL).groups()
+    advance, height, stride = int(advance), int(height), int(stride)
+    glyphs = {}
+    for code, glyph in enumerate(masks.split(",")[:-1], ord(" ")):
+        packed = [int(value, 16) for value in re.findall(r"\\x([0-9a-f]{2})", glyph)]
+        assert len(packed) == height * stride
+        glyphs[chr(code)] = tuple(tuple(packed[y * stride + x // 2] >> (0 if x % 2 else 4) & 15
+                                         for x in range(advance)) for y in range(height))
+    assert len(glyphs) == 95
+    return advance, height, glyphs
+
+
+@cache
+def native_pattern(text, name):
+    advance, height, glyphs = native_font(name)
+    samples = tuple((index * advance + col, row, coverage)
+                    for index, char in enumerate(text)
+                    for row, values in enumerate(glyphs.get(char, glyphs["?"]))
+                    for col, coverage in enumerate(values))
+    return advance * len(text), height, max(samples, key=lambda pixel: pixel[2]), samples
+
+
+def native_text_at(viewer, text, x, y, name):
+    """Match grayscale text and verify coverage against inferred ink and paper colors."""
+    if not text:
+        return False
+    width, height, (ink_x, ink_y, alpha), samples = native_pattern(text, name)
+    if x < 0 or y < 0 or x + width > viewer.width or y + height > viewer.height:
+        return False
+    pixels = viewer.pixels
+    start = 4 * (y * viewer.width + x)
+    pitch = 4 * viewer.width
+
+    def rgb(dx, dy):
+        i = start + dy * pitch + 4 * dx
+        return pixels[i:i + 3]
+
+    # Reject blank patches quickly for tests that scan the whole display.
+    peak = rgb(ink_x, ink_y)
+    first = rgb(0, 0)
+    if alpha and peak == first and samples[0][2] == 0:
+        return False
+    caret = b"\x17\x67\x5d"
+    ignore_caret = name.startswith("editor_") and first != caret
+    colors = [None] * 16
+    for dx, dy, coverage in samples:
+        color = rgb(dx, dy)
+        if not coverage and ignore_caret and color == caret:
+            # The editor may draw its caret in a glyph's trailing blank column.
+            continue
+        if colors[coverage] is None:
+            colors[coverage] = color
+        elif colors[coverage] != color:
+            return False
+    paper = colors[0]
+    if not alpha:
+        return paper is not None
+    if paper is None or peak == paper:
+        return False
+    for channel, background in enumerate(paper):
+        # A partial stroke might supply the strongest sample in the string.
+        center = (15 * peak[channel] - (15 - alpha) * background) // alpha
+        spread = 7 // alpha + 2
+        if not any(all(color is None or color[channel] == (ink * level + background *
+                       (15 - level) + 7) // 15 for level, color in enumerate(colors))
+                   for ink in range(max(0, center - spread), min(255, center + spread) + 1)):
+            return False
+    return True
 
 
 @contextmanager
@@ -122,7 +199,22 @@ def gui(disk, explicit_vnc=False, film=None, resolution=None, power_cut=False):
 
 
 def text_at(viewer, text, x, y, scale):
-    """Match the glyph pixels at the chosen position on the real guest display."""
+    """Match legacy and native compact glyphs in the shared GUI tests."""
+    if bitmap_text_at(viewer, text, x, y, scale):
+        return True
+    if scale == 1:
+        # Older probes use the 5×7 ink origin. Centering the 14-pixel UI cell
+        # shifts it three or four pixels up, depending on the control height.
+        return (native_text_at(viewer, text, x, y - 3, "ui_compact")
+                or native_text_at(viewer, text, x, y - 4, "ui_compact")
+                or native_text_at(viewer, text, x, y, "term_compact")
+                or native_text_at(viewer, text, x, y - 1, "term_compact"))
+    if scale == 3:
+        return native_text_at(viewer, text, x, y - 2, "editor_large")
+    return scale == 2 and native_text_at(viewer, text, x, y, "editor_compact")
+
+
+def bitmap_text_at(viewer, text, x, y, scale):
     if x < 0 or y < 0 or x + (len(text) * 6 - 1) * scale > viewer.width or y + 7 * scale > viewer.height:
         return False
     def rgb(px, py):
@@ -130,7 +222,7 @@ def text_at(viewer, text, x, y, scale):
         return viewer.pixels[offset:offset + 3]
     ink = paper = None
     for char in text:
-        for row, bits in enumerate(FONT[char]):
+        for row, bits in enumerate(FONT.get(char, FONT["?"])):
             for col in range(5):
                 color = rgb(x + col * scale, y + row * scale)
                 if bits & (16 >> col):

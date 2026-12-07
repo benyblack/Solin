@@ -1,37 +1,58 @@
 """Verify the graphical Terminal, window manager and stock Linux xeyes over VNC."""
 import argparse
+from functools import lru_cache
 from pathlib import Path
 import re
 import subprocess
 import time
 
-from gui import FONT, ROOT, build_guest, gui, text_at, volume, wait_frame
+from gui import ROOT, build_guest, gui, text_at, volume, wait_frame
 from milestones import background
 
-GLYPHS = {tuple(rows): char for char, rows in FONT.items()}
 TERM = (86, 152)  # Content origin, inside the desktop's title and border.
 HTOP = "5232add81fd06a2793ea473f56f9d4f91c491e86eceac3c7552b119b9c2dd216"
 XEYES = "a54a0cb7b1ec12c27e8c716f02aafa22d10f96e9e0fc59703dbd2c1bcc6d0976"
 
 
-def frame_text(v, origin=TERM, rows=24, columns=80):
-    """Read the Terminal framebuffer and the background of each cell."""
+@lru_cache(maxsize=2)
+def terminal_alphabet(size):
+    from gui import native_font
+    width, height, masks = native_font("term_" + size)
+    # Choose a pixel free of ink in every glyph, including underlined cells.
+    paper = next(y * width + x for y in range(height) if y != height - 2
+                 for x in range(width) if all(not mask[y][x] for mask in masks.values()))
+    alphabet = {}
+    for char, mask in masks.items():
+        marks = bytes(bool(a) for row in mask for a in row)
+        alphabet[marks] = char
+    # Underline spans the penultimate row; the caret leaves the outer pixels
+    # untouched on the final row. The real underscore remains distinguishable.
+    for marks, char in list(alphabet.items()):
+        row = (height - 2) * width
+        underlined = marks[:row] + bytes([1]) * width + marks[row + width:]
+        alphabet.setdefault(underlined, char)
+        for mask in (marks, underlined):
+            cursor = mask[:-width + 1] + bytes([1]) * (width - 2) + mask[-1:]
+            alphabet.setdefault(cursor, char)
+    return width, height, paper, alphabet
+
+
+def frame_text(v, origin=TERM, rows=24, columns=80, size="compact"):
+    """Read glyphs and cell backgrounds from the guest Terminal framebuffer."""
+    width, height, paper_pos, alphabet = terminal_alphabet(size)
+    py, px = divmod(paper_pos, width)
     pixels = memoryview(v.pixels).cast("I")
     lines, backgrounds = [], []
     for row in range(rows):
-        start = (origin[1] + 8 + row * 11) * v.width + origin[0] + 8
+        start = (origin[1] + 7 + row * height) * v.width + origin[0] + 8
         chars, colors = [], []
         for column in range(columns):
-            cell = start + column * 6
-            paper = pixels[cell + 5]
+            cell = start + column * width
+            paper = pixels[cell + py * v.width + px]
+            marks = bytes(px != paper for y in range(cell, cell + height * v.width, v.width)
+                          for px in pixels[y:y + width])
+            chars.append(alphabet.get(marks, "?"))
             colors.append(paper)
-            glyph = []
-            for y in range(cell, cell + 7 * v.width, v.width):
-                bits = 0
-                for x in range(y, y + 5):
-                    bits = (bits << 1) | (pixels[x] != paper)
-                glyph.append(bits)
-            chars.append(GLYPHS.get(tuple(glyph), "?"))
         lines.append("".join(chars))
         backgrounds.append(colors)
     return lines, backgrounds

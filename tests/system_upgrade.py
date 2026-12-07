@@ -51,9 +51,9 @@ def upgrade(old_image, occupied_slots=False):
         original = image_digest(volume, "solin.img")
         shell_tools.IMAGE = IMAGE
         with boot(volume) as sh:
-            if old_release < 29:
+            if old_release < 30:
                 assert "Booting trial kernel." in sh.startup, sh.startup
-            if old_release in (26, 27, 28):
+            if old_release in (26, 27, 28, 29, 30):
                 assets = (("desktop.elf", "/bin/desktop"), ("terminal.elf", "/bin/terminal"),
                           ("editor.elf", "/bin/editor"), ("user/editor.c", "/user/editor.c"),
                           ("user/terminal.c", "/user/terminal.c"))
@@ -95,9 +95,10 @@ def upgrade(old_image, occupied_slots=False):
             assert sh("cat /upgrade-note") == "original\n" and "consistent" in sh("fsck")
         if old_release < 16:
             assert image_digest(volume, "solin-before-v16.img") == original
-        if occupied_slots and old_release < 29:
+        if occupied_slots and old_release < 30:
             backup = {25: "solin-before-v26.img", 26: "solin-before-v28.img",
-                      27: "solin-before-v28.img", 28: "solin-before-v29.img"}.get(old_release, "solin-before-v25.img")
+                      27: "solin-before-v28.img", 28: "solin-before-v29.img",
+                      29: "solin-before-v30.img"}.get(old_release, "solin-before-v25.img")
             assert image_digest(volume, backup) == original
     finally:
         shell_tools.IMAGE = IMAGE

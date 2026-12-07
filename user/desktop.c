@@ -1,14 +1,16 @@
 #include "window.h"
 #include "graphics.h"
 #include "desktop_session.h"
-#include "desktop_font.h"
+#include "desktop_settings.h"
+#include "native_font.h"
 #include <stddef.h>
 
 enum {
     BAND = 128, BAR = 68, TITLE_HEIGHT = 22, CURSOR_SIZE = 16,
     MIN_FRAME_WIDTH = 52, MIN_RESIZABLE_FRAME_WIDTH = 76,
-    RESIZE_MARGIN = 4, MENU_ROWS = 12, MENU_ROW_HEIGHT = 24, MENU_WIDTH = 208,
-    TASK_MARGIN = 16, TASK_GAP = 4, TASK_MAX_WIDTH = 144, TASK_HEIGHT = 18,
+    RESIZE_MARGIN = 4, MENU_ROWS = 12, MENU_ROW_HEIGHT = 24,
+    TASK_MARGIN = 16, TASK_GAP = 4, TASK_HEIGHT = 18,
+    TASK_TEXT_PADDING = 12, TASK_MIN_WIDTH = 52,
 };
 
 enum resize_edge { WEST = 1, EAST = 2, NORTH = 4, SOUTH = 8 };
@@ -82,8 +84,9 @@ static struct desktop {
     unsigned count, focused, dragged, capture, capture_buttons;
     unsigned resize_edges;
     bool xeyes_available;
+    enum desktop_text_size text_size;
     long children[APP_COUNT];
-    bool menu_open, menu_more, menu_error;
+    bool menu_open, menu_more, menu_error, menu_save_error;
     unsigned menu_start, menu_count;
     int menu_selection;
     struct {
@@ -179,11 +182,44 @@ static struct rect taskbar(const struct desktop *d)
     return (struct rect){TASK_MARGIN, 2, d->width - 2 * TASK_MARGIN, TASK_HEIGHT};
 }
 
+static const struct native_font *ui_font(const struct desktop *d)
+{
+    return d->text_size == DESKTOP_TEXT_LARGE ? &native_font_term_large : &native_font_ui_compact;
+}
+
 static struct rect task_button(const struct desktop *d, const struct window *w)
 {
     struct rect bar = taskbar(d);
-    int step = min(TASK_MAX_WIDTH, (bar.w + TASK_GAP) / SOLIN_WINDOW_MAX);
-    return (struct rect){bar.x + w->texture_slot * step, bar.y, step - TASK_GAP, bar.h};
+    int available = bar.w + TASK_GAP;
+    int share = available / d->count;
+    const int advance = ui_font(d)->advance;
+    int preferred[SOLIN_WINDOW_MAX];
+    for (unsigned i = 0; i < d->count; ++i)
+        preferred[i] = TASK_GAP + max(TASK_MIN_WIDTH,
+            (int)strlen(d->windows[i].title) * advance + TASK_TEXT_PADDING);
+
+    /* Divide the width left by shorter titles among the remaining tasks. */
+    for (;;) {
+        int used = 0, flexible = 0;
+        for (unsigned i = 0; i < d->count; ++i) {
+            used += min(share, preferred[i]);
+            flexible += preferred[i] > share;
+        }
+        if (!flexible || available - used < flexible)
+            break;
+        share += (available - used) / flexible;
+    }
+
+    struct rect button = {bar.x, bar.y, 0, bar.h};
+    for (unsigned i = 0; i < d->count; ++i) {
+        const struct window *task = &d->windows[i];
+        int step = min(share, preferred[i]);
+        if (task == w)
+            button.w = step - TASK_GAP;
+        else if (task->texture_slot < w->texture_slot)
+            button.x += step;
+    }
+    return button;
 }
 
 static void fill(struct desktop *d, struct rect region, unsigned color)
@@ -198,20 +234,40 @@ static void fill(struct desktop *d, struct rect region, unsigned color)
     }
 }
 
-static void label(struct desktop *d, int x, int y, const char *s, int scale, unsigned color, int limit)
+static struct rect launcher_button(const struct desktop *d)
 {
-    for (int i = 0; s[i] && i < limit; ++i) {
-        unsigned char c = s[i];
-        if (c < ' ' || c >= 127)
-            c = '?';
-        int left = x + i * (GLYPH_WIDTH + 1) * scale;
-        if (!intersect(d->clip, (struct rect){left, y, GLYPH_WIDTH * scale, GLYPH_HEIGHT * scale}).w)
-            continue;
-        for (int row = 0; row < GLYPH_HEIGHT; ++row)
-            for (int col = 0; col < GLYPH_WIDTH; ++col)
-                if (desktop_font[c - ' '][row] & (1u << (GLYPH_WIDTH - 1 - col)))
-                    fill(d, (struct rect){left + col * scale, y + row * scale, scale, scale}, color);
+    if (d->text_size == DESKTOP_TEXT_LARGE)
+        return (struct rect){219, 49, 126, 18};
+    return applications_button;
+}
+
+static void font_label(struct desktop *d, const struct native_font *font, struct rect bounds, int x,
+                       const char *s, unsigned color, unsigned background, int width)
+{
+    int advance = font->advance, height = font->height;
+    int y = bounds.y + (bounds.h - height) / 2;
+    int count = max(0, width) / advance;
+    bool shortened = strlen(s) > (unsigned)count;
+    for (int i = 0; i < count && s[i]; ++i) {
+        unsigned char c = shortened && i + 3 >= count ? '.' : (unsigned char)s[i];
+        const unsigned char *glyph = native_font_glyph(font, c);
+        int left = x + i * advance;
+        struct rect glyph_area = intersect((struct rect){left, y, advance, height}, d->clip);
+        for (int py = glyph_area.y; py < glyph_area.y + glyph_area.h; ++py) {
+            unsigned *line = d->pixels + (py - d->clip.y) * d->clip.w;
+            for (int px = glyph_area.x; px < glyph_area.x + glyph_area.w; ++px) {
+                unsigned coverage = native_font_coverage(font, glyph, py - y, px - left);
+                if (coverage)
+                    line[px - d->clip.x] = native_font_blend(color, background, coverage);
+            }
+        }
     }
+}
+
+static void ui_label(struct desktop *d, struct rect bounds, int x, const char *s,
+                     unsigned color, unsigned background, int width)
+{
+    font_label(d, ui_font(d), bounds, x, s, color, background, width);
 }
 
 static void draw_pointer(struct desktop *d)
@@ -246,7 +302,7 @@ static void draw_title(struct desktop *d, const struct window *w)
     int controls = w->minimum.width ? maximize.x : minimize.x;
     unsigned background = w->id == d->focused ? ACCENT : INACTIVE;
     fill(d, title, background);
-    label(d, title.x + 9, title.y + 7, w->title, 1, PAPER, max(0, (controls - title.x - 12) / 6));
+    ui_label(d, title, title.x + 9, w->title, PAPER, background, controls - title.x - 12);
     fill(d, minimize, LAUNCHER);
     fill(d, (struct rect){minimize.x + 7, minimize.y + 10, 7, 1}, PAPER);
     if (w->minimum.width) {
@@ -260,7 +316,10 @@ static void draw_title(struct desktop *d, const struct window *w)
         fill(d, (struct rect){x + 1, y + 1, 5, 4}, LAUNCHER);
     }
     fill(d, close, CLOSE);
-    label(d, close.x + 8, close.y + 5, "x", 1, PAPER, 1);
+    for (int i = 0; i < 7; ++i) {
+        fill(d, (struct rect){close.x + 7 + i, close.y + 4 + i, 1, 1}, PAPER);
+        fill(d, (struct rect){close.x + 13 - i, close.y + 4 + i, 1, 1}, PAPER);
+    }
 }
 
 static void draw_window(struct desktop *d, const struct window *w)
@@ -279,20 +338,33 @@ static void draw_window(struct desktop *d, const struct window *w)
     read_surface(d, w, area, clipped, 0);
 }
 
-static struct rect menu_row(unsigned index)
+static int menu_width(const struct desktop *d)
 {
-    return (struct rect){applications_button.x + 1, BAR + 1 + index * MENU_ROW_HEIGHT,
-                         MENU_WIDTH - 2, MENU_ROW_HEIGHT};
+    return d->text_size == DESKTOP_TEXT_LARGE ? 306 : 252;
+}
+
+static struct rect menu_row(const struct desktop *d, unsigned index)
+{
+    return (struct rect){launcher_button(d).x + 1, BAR + 1 + index * MENU_ROW_HEIGHT,
+                         menu_width(d) - 2, MENU_ROW_HEIGHT};
+}
+
+static unsigned menu_content_rows(const struct desktop *d)
+{
+    return max(1, d->menu_count) + (d->menu_start || d->menu_more) + d->menu_error + d->menu_save_error;
+}
+
+static struct rect size_choice(const struct desktop *d, enum desktop_text_size size)
+{
+    struct rect row = menu_row(d, menu_content_rows(d));
+    int step = row.w / 3;
+    return (struct rect){row.x + step * (1 + size), row.y + 2, step - 3, row.h - 4};
 }
 
 static struct rect menu_panel(const struct desktop *d)
 {
-    unsigned rows = max(1, d->menu_count);
-    if (d->menu_start || d->menu_more)
-        ++rows;
-    if (d->menu_error)
-        ++rows;
-    return (struct rect){applications_button.x, BAR, MENU_WIDTH, 2 + rows * MENU_ROW_HEIGHT};
+    return (struct rect){launcher_button(d).x, BAR, menu_width(d),
+                         2 + (menu_content_rows(d) + 1) * MENU_ROW_HEIGHT};
 }
 
 static void draw_menu(struct desktop *d)
@@ -303,23 +375,48 @@ static void draw_menu(struct desktop *d)
     fill(d, panel, EDGE);
     fill(d, (struct rect){panel.x + 1, panel.y + 1, panel.w - 2, panel.h - 2}, LAUNCHER);
     for (unsigned i = 0; i < d->menu_count; ++i) {
-        struct rect row = menu_row(i);
-        if ((int)i == d->menu_selection)
-            fill(d, row, ACCENT);
-        label(d, row.x + 10, row.y + 8, d->menu[i].label, 1, PAPER, DESKTOP_APP_NAME_MAX - 1);
+        struct rect row = menu_row(d, i);
+        unsigned background = (int)i == d->menu_selection ? ACCENT : LAUNCHER;
+        if (background == ACCENT)
+            fill(d, row, background);
+        ui_label(d, row, row.x + 10, d->menu[i].label, PAPER, background, row.w - 20);
     }
-    if (!d->menu_count)
-        label(d, panel.x + 11, BAR + 9, "No applications installed", 1, HINT, 31);
-    struct rect footer = menu_row(max(1, d->menu_count));
+    if (!d->menu_count) {
+        struct rect row = menu_row(d, 0);
+        ui_label(d, row, row.x + 10, "No applications installed", HINT, LAUNCHER, row.w - 20);
+    }
+    struct rect footer = menu_row(d, max(1, d->menu_count));
     if (d->menu_start || d->menu_more) {
         if (d->menu_start)
-            label(d, footer.x + 10, footer.y + 8, "< Previous", 1, PAPER, 15);
-        if (d->menu_more)
-            label(d, footer.x + 149, footer.y + 8, "Next >", 1, PAPER, 10);
+            ui_label(d, footer, footer.x + 10, "< Previous", PAPER, LAUNCHER, footer.w / 2 - 20);
+        if (d->menu_more) {
+            int margin = d->text_size == DESKTOP_TEXT_LARGE ? 64 : 57;
+            ui_label(d, footer, footer.x + footer.w - margin, "Next >", PAPER, LAUNCHER, margin);
+        }
         footer.y += MENU_ROW_HEIGHT;
     }
-    if (d->menu_error)
-        label(d, footer.x + 10, footer.y + 8, "Application could not start", 1, PAPER, 31);
+    if (d->menu_error) {
+        ui_label(d, footer, footer.x + 10, "Application could not start", PAPER, LAUNCHER, footer.w - 20);
+        footer.y += MENU_ROW_HEIGHT;
+    }
+    if (d->menu_save_error) {
+        ui_label(d, footer, footer.x + 10, "Could not save text size", PAPER, LAUNCHER, footer.w - 20);
+        footer.y += MENU_ROW_HEIGHT;
+    }
+    fill(d, (struct rect){footer.x, footer.y, footer.w, 1}, EDGE);
+    ui_label(d, footer, footer.x + 10, "Text size", PAPER, LAUNCHER, footer.w / 3 - 10);
+    for (unsigned size = DESKTOP_TEXT_COMPACT; size <= DESKTOP_TEXT_LARGE; ++size) {
+        struct rect button = size_choice(d, size);
+        struct rect interior = button;
+        unsigned background = size == (unsigned)d->text_size ? ACCENT : HEADER;
+        if (d->menu_selection == (int)(d->menu_count + size)) {
+            fill(d, button, HINT);
+            interior = (struct rect){button.x + 1, button.y + 1, button.w - 2, button.h - 2};
+        }
+        fill(d, interior, background);
+        ui_label(d, button, button.x + 6,
+                 size == DESKTOP_TEXT_COMPACT ? "Compact" : "Large", PAPER, background, button.w - 12);
+    }
 }
 
 static void draw_toolbar(struct desktop *d)
@@ -335,17 +432,21 @@ static void draw_toolbar(struct desktop *d)
         } else {
             fill(d, r, background);
         }
-        label(d, r.x + 7, r.y + 6, w->title, 1, w->minimized ? HINT : PAPER, (r.w - 12) / 6);
+        ui_label(d, r, r.x + 7, w->title, w->minimized ? HINT : PAPER,
+                 w->minimized ? HEADER : background, r.w - TASK_TEXT_PADDING);
     }
     fill(d, (struct rect){16, 22, 4, 33}, HINT);
-    label(d, 31, 28, "Hello from Solin", 3, PAPER, 30);
-    fill(d, applications_button, d->menu_open ? ACCENT : LAUNCHER);
-    label(d, applications_button.x + 9, applications_button.y + 5, "Applications", 1, PAPER, 12);
+    font_label(d, &native_font_editor_large, (struct rect){31, 22, 310, 32}, 31,
+               "Hello from Solin", PAPER, HEADER, 310);
+    struct rect applications = launcher_button(d);
+    unsigned background = d->menu_open ? ACCENT : LAUNCHER;
+    fill(d, applications, background);
+    ui_label(d, applications, applications.x + 9, "Applications", PAPER, background, applications.w - 18);
     for (unsigned i = 0; i < APP_COUNT; ++i) {
         struct rect r = apps[i].button;
         if (r.w && (i != XEYES || d->xeyes_available)) {
             fill(d, r, LAUNCHER);
-            label(d, r.x + 9, r.y + 12, apps[i].label, 1, PAPER, 12);
+            ui_label(d, r, r.x + 9, apps[i].label, PAPER, LAUNCHER, r.w - 15);
         }
     }
 }
@@ -651,6 +752,11 @@ static void send(unsigned id, solin_gui_event_t event)
         window_call(SOLIN_WINDOW_MANAGER_SEND, id, (unsigned long)&event, 0);
 }
 
+static void notify_text_size(const struct desktop *d, unsigned id)
+{
+    send(id, (solin_gui_event_t){.type = SOLIN_WINDOW_TEXT_SIZE, .value = d->text_size});
+}
+
 static void place(const struct window *w)
 {
     struct rect r = content(w);
@@ -946,6 +1052,7 @@ static bool add(struct desktop *d, const struct solin_window_manager_event *even
     struct window *w = &d->windows[d->count++];
     *w = (struct window){.id = event->id, .width = window->width, .minimum = event->minimum,
                          .texture_slot = slot};
+    notify_text_size(d, w->id);
     for (unsigned i = 0; i < sizeof(w->title); ++i)
         w->title[i] = window->title[i];
 
@@ -978,8 +1085,20 @@ static bool add(struct desktop *d, const struct solin_window_manager_event *even
         identify_window(d, w, pid, tag);
     }
     if (w->session_launch.app == SESSION_EDITOR && w->session_launch.fingerprint) {
-        w->frame.x = max(235, d->width - w->frame.w);
-        w->frame.y = BAR + 44;
+        if (d->text_size == DESKTOP_TEXT_LARGE) {
+            struct rect frame = w->frame;
+            frame.w = min(frame.w, d->width);
+            frame.h = min(frame.h, d->height - BAR);
+            frame.x = d->width - frame.w;
+            frame.y = min(BAR + 44, d->height - frame.h);
+            w->frame.x = frame.x;
+            w->frame.y = frame.y;
+            if (frame.w != w->frame.w || frame.h != w->frame.h)
+                resize_frame(w, frame, frame.w - 2);
+        } else {
+            w->frame.x = max(235, d->width - w->frame.w);
+            w->frame.y = BAR + 44;
+        }
     }
     place(w);
     return focus(d, w->id);
@@ -1190,6 +1309,7 @@ static bool menu_page(struct desktop *d, unsigned start)
     d->menu_count = 0;
     d->menu_more = false;
     d->menu_error = false;
+    d->menu_save_error = false;
     d->menu_selection = -1;
     unsigned index = 0, skip = start;
     char entry[SOLIN_COMPONENT_MAX];
@@ -1207,14 +1327,36 @@ static bool menu_page(struct desktop *d, unsigned start)
         memcpy(d->menu[d->menu_count].label, app.name, strlen(app.name) + 1);
         ++d->menu_count;
     }
-    return repaint(d, cover(applications_button, menu_panel(d))) && repaint(d, old);
+    return repaint(d, cover(launcher_button(d), menu_panel(d))) && repaint(d, old);
 }
 
 static bool close_menu(struct desktop *d)
 {
     struct rect panel = menu_panel(d);
     d->menu_open = false;
-    return repaint(d, cover(applications_button, panel));
+    return repaint(d, cover(launcher_button(d), panel));
+}
+
+static bool choose_text_size(struct desktop *d, enum desktop_text_size size)
+{
+    if (size == d->text_size)
+        return true;
+    if (!desktop_text_size_write(size)) {
+        d->menu_save_error = true;
+        d->menu_uploaded = false;
+        return repaint(d, menu_panel(d));
+    }
+
+    d->text_size = size;
+    d->menu_save_error = false;
+    d->toolbar_uploaded = false;
+    d->menu_uploaded = false;
+    for (unsigned i = 0; i < d->count; ++i) {
+        struct window *w = &d->windows[i];
+        w->title_width = 0;
+        notify_text_size(d, w->id);
+    }
+    return repaint(d, (struct rect){0, 0, d->width, d->height});
 }
 
 static bool launch_registered(struct desktop *d, unsigned index)
@@ -1251,9 +1393,17 @@ static bool launch_registered(struct desktop *d, unsigned index)
 static int menu_hit(const struct desktop *d, int x, int y)
 {
     for (unsigned i = 0; i < d->menu_count; ++i)
-        if (contains(menu_row(i), x, y))
+        if (contains(menu_row(d, i), x, y))
             return i;
+    for (unsigned size = DESKTOP_TEXT_COMPACT; size <= DESKTOP_TEXT_LARGE; ++size)
+        if (contains(size_choice(d, size), x, y))
+            return d->menu_count + size;
     return -1;
+}
+
+static struct rect menu_selection_row(const struct desktop *d, unsigned selection)
+{
+    return menu_row(d, selection < d->menu_count ? selection : menu_content_rows(d));
 }
 
 static bool menu_select(struct desktop *d, int selection)
@@ -1263,8 +1413,15 @@ static bool menu_select(struct desktop *d, int selection)
     int previous = d->menu_selection;
     d->menu_selection = selection;
     d->menu_uploaded = false;
-    return (previous < 0 || repaint(d, menu_row(previous))) &&
-           (selection < 0 || repaint(d, menu_row(selection)));
+    return (previous < 0 || repaint(d, menu_selection_row(d, previous))) &&
+           (selection < 0 || repaint(d, menu_selection_row(d, selection)));
+}
+
+static bool menu_activate(struct desktop *d, unsigned selection)
+{
+    if (selection < d->menu_count)
+        return launch_registered(d, selection);
+    return choose_text_size(d, selection - d->menu_count);
 }
 
 static unsigned hit(struct desktop *d, int x, int y)
@@ -1353,15 +1510,15 @@ static bool pointer_button(struct desktop *d, solin_gui_event_t event)
         send_pointer(d, d->fullscreen, event);
         return true;
     }
-    if (primary && contains(applications_button, event.x, event.y))
+    if (primary && contains(launcher_button(d), event.x, event.y))
         return d->menu_open ? close_menu(d) : menu_page(d, 0);
     if (d->menu_open) {
         if (!primary)
             return true;
         int selection = menu_hit(d, event.x, event.y);
         if (selection >= 0)
-            return launch_registered(d, selection);
-        struct rect pages = menu_row(max(1, d->menu_count));
+            return menu_activate(d, selection);
+        struct rect pages = menu_row(d, max(1, d->menu_count));
         if (contains(pages, event.x, event.y)) {
             if (event.x < pages.x + pages.w / 2 && d->menu_start)
                 return menu_page(d, d->menu_start - MENU_ROWS);
@@ -1436,17 +1593,16 @@ static bool menu_key(struct desktop *d, solin_gui_event_t event)
     case SOLIN_GUI_ESCAPE:
         return close_menu(d);
     case SOLIN_GUI_UP:
-        return menu_select(d, d->menu_selection > 0 ? d->menu_selection - 1 : (int)d->menu_count - 1);
+        return menu_select(d, d->menu_selection > 0 ? d->menu_selection - 1 : (int)d->menu_count + 1);
     case SOLIN_GUI_DOWN:
-        return menu_select(d, d->menu_selection + 1 < (int)d->menu_count ? d->menu_selection + 1 :
-                           (d->menu_count ? 0 : -1));
+        return menu_select(d, d->menu_selection + 1 < (int)d->menu_count + 2 ? d->menu_selection + 1 : 0);
     case SOLIN_GUI_LEFT:
         return !d->menu_start || menu_page(d, d->menu_start - MENU_ROWS);
     case SOLIN_GUI_RIGHT:
         return !d->menu_more || menu_page(d, d->menu_start + MENU_ROWS);
     case '\n':
         return event.value != SOLIN_GUI_PRESS || d->menu_selection < 0 ||
-               launch_registered(d, d->menu_selection);
+               menu_activate(d, d->menu_selection);
     }
     return true;
 }
@@ -1658,6 +1814,7 @@ int main(void)
     }
     d->width = size.width;
     d->height = size.height;
+    d->text_size = desktop_text_size_read();
     d->atomic_scanout = display_frame(SOLIN_DISPLAY_FRAME_ABORT, 0, 0, 0, 0) == 0;
     d->mouse_x = d->width / 2;
     d->mouse_y = d->height / 2;

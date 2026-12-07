@@ -33,7 +33,7 @@ RUN gcc -E -P -I/include -x assembler-with-cpp link.ld.S -o link.ld && \
     sh build-kcc.sh && \
     cp cc.c ld.c cc_*.h /programs/ && cp -r guest /programs/src && \
     mkdir -p /programs/user && \
-    cp start.S api.h stream.h window.h desktop.c editor.c editor_*.h terminal.c xserver.c xserver_*.h desktop_*.h movie.c movie_*.h triangle.c checker.c breakout.c graphics.h film_decoder.h audio.h init.c sh.c core.c ed.c grep.c wc.c ls.c hello.c greet.c greet-file.c greet-web.c greet.manifest greet-web.svc greet-web.manifest greet-web.txt spin.c netstat.c ether.c ifconfig.c ping.c udp-echo.c udp-send.c tcp-echo.c tcp-send.c httpd.c fetch.c lookup.c netup.c dhcp.c pkg.c pkg-sign.c pkg-*.h svc.c svcd.c svc-*.h service*.h health.c http-client.h net-config.h dns.h tcp-tools.h http-tools.h http-server.h socket-tools.h udp-tools.h ipv4_text.h userland.units /programs/user/ && \
+    cp start.S api.h stream.h window.h desktop.c editor.c editor_*.h native_font*.h terminal.c terminal_graphics.h xserver.c xserver_*.h desktop_*.h movie.c movie_*.h triangle.c checker.c breakout.c graphics.h film_decoder.h audio.h init.c sh.c core.c ed.c grep.c wc.c ls.c hello.c greet.c greet-file.c greet-web.c greet.manifest greet-web.svc greet-web.manifest greet-web.txt spin.c netstat.c ether.c ifconfig.c ping.c udp-echo.c udp-send.c tcp-echo.c tcp-send.c httpd.c fetch.c lookup.c netup.c dhcp.c pkg.c pkg-sign.c pkg-*.h svc.c svcd.c svc-*.h service*.h health.c http-client.h net-config.h dns.h tcp-tools.h http-tools.h http-server.h socket-tools.h udp-tools.h ipv4_text.h userland.units /programs/user/ && \
     cp -r guest /programs/user/
 
 # Ship the corresponding compiler sources and the same user-stage build recipe.
@@ -42,7 +42,8 @@ COPY Dockerfile ./
 COPY user/ user/
 COPY include/ include/
 COPY kernel/memory.c kernel/memory.c
-RUN tar czf /solin-compiler-source.tar.gz Dockerfile user include kernel
+COPY tools/make-native-font.py tools/native-font-license.txt tools/
+RUN tar czf /solin-compiler-source.tar.gz Dockerfile user include kernel tools
 
 FROM build AS disktool
 COPY kernel/ /src/kernel/
@@ -57,6 +58,7 @@ COPY rootfs/etc/solin/apps/*.app tools/app-entries/*.app /usr/share/solin/app-en
 COPY rootfs/movies/demo.mpg /usr/share/solin/demo.mpg
 COPY tools/stock-v*.sha256 /usr/share/solin/
 COPY --from=user /programs/ /usr/share/solin/
+COPY tools/native-font-license.txt /usr/share/solin/user/native-font-license.txt
 COPY --from=kernel /solin.elf /solin.elf
 COPY kernel/ /usr/share/solin/kernel/
 COPY boot/ /usr/share/solin/boot/

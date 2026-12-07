@@ -240,30 +240,45 @@ static void transfer_drop(struct editor *d, const solin_gui_event_t *event)
 
 static struct rect conflict_panel(const struct editor *d)
 {
-    return (struct rect){(d->width - 422) / 2, TOP + (d->height - 140) / 2, 422, 140};
+    int height = d->text_size == DESKTOP_TEXT_LARGE ? 160 : 140;
+    return (struct rect){(d->width - 422) / 2, TOP + (d->height - height) / 2, 422, height};
 }
+
+static const char *const conflict_buttons[] = {"Cancel", "Keep Both"};
 
 static struct rect conflict_button(const struct editor *d, bool keep_both)
 {
     struct rect panel = conflict_panel(d);
-    return (struct rect){panel.x + (keep_both ? 265 : 156), panel.y + 92, keep_both ? 140 : 98, 30};
+    const struct native_font *font = editor_font(d);
+    int keep_width = max(140, label_width(font, conflict_buttons[1]) + 26);
+    int cancel_width = max(98, label_width(font, conflict_buttons[0]) + 26);
+    int height = d->text_size == DESKTOP_TEXT_LARGE ? (int)font->height + 16 : 30;
+    int x = panel.x + panel.w - 17 - keep_width;
+    return (struct rect){keep_both ? x : x - 11 - cancel_width, panel.y + panel.h - 18 - height,
+                         keep_both ? keep_width : cancel_width, height};
 }
 
 static void draw_transfer_conflict(struct editor *d)
 {
     struct rect panel = conflict_panel(d);
+    const struct native_font *font = editor_font(d), *small = small_font(d);
+    int width = panel.w - 34;
     fill(d, (struct rect){panel.x + 6, panel.y + 7, panel.w, panel.h}, EDGE);
     fill(d, panel, PAPER);
     border(d, panel, 2, ACCENT);
-    label(d, panel.x + 17, panel.y + 17, "Destination name exists", SCALE, INK, 32);
-    label(d, panel.x + 17, panel.y + 42, base_name(d->transfer_conflict.path), SCALE, MUTED, 32);
-    label(d, panel.x + 17, panel.y + 66, "Keep both files or cancel the transfer.", 1, MUTED, 64);
+    int y = panel.y + 17;
+    label(d, panel.x + 17, y, "Destination name exists", font, INK, width);
+    y += font->height + 7;
+    label(d, panel.x + 17, y, base_name(d->transfer_conflict.path), font, MUTED, width);
+    y += font->height + 6;
+    label(d, panel.x + 17, y, "Keep both files or cancel the transfer.", small, MUTED, width);
     for (unsigned i = 0; i < 2; ++i) {
         struct rect r = conflict_button(d, i);
         bool active = d->transfer_keep_both == (bool)i;
         fill(d, r, active ? ACCENT : PAPER);
         border(d, r, 1, active ? ACCENT : EDGE);
-        label(d, r.x + 13, r.y + 8, i ? "Keep Both" : "Cancel", SCALE, active ? PAPER : INK, 12);
+        int y = r.y + (r.h - (int)font->height) / 2;
+        label(d, r.x + 13, y, conflict_buttons[i], font, active ? PAPER : INK, r.w - 26);
     }
 }
 

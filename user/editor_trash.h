@@ -398,11 +398,13 @@ static void draw_trash_confirmation(struct editor *d)
 {
     struct rect cancel = control_rect(d, TRASH_CANCEL);
     struct rect dialog = {cancel.x - 17, cancel.y - 72, 422, 122};
+    const struct native_font *font = editor_font(d), *small = small_font(d);
     fill(d, (struct rect){dialog.x + 6, dialog.y + 7, dialog.w, dialog.h}, EDGE);
     fill(d, dialog, PAPER);
     border(d, dialog, 2, ACCENT);
-    label(d, cancel.x, dialog.y + 17, "Empty Trash?", SCALE, INK, 22);
-    label(d, cancel.x, dialog.y + 40, "Permanently delete all items in Trash?", 1, MUTED, 64);
+    label(d, cancel.x, dialog.y + 17, "Empty Trash?", font, INK, 388);
+    label(d, cancel.x, dialog.y + 17 + (int)font->height + 5,
+          "Permanently delete all items in Trash?", small, MUTED, 388);
     button(d, TRASH_CANCEL, "Cancel", false);
     button(d, TRASH_CONFIRM, "Empty Trash", true);
 }

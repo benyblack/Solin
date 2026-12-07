@@ -27,6 +27,7 @@ struct surface {
     unsigned id, x11_class;
     bool added, removed, closing, resized, fullscreen, wants_fullscreen, fullscreen_request;
     bool gpu_lost;
+    unsigned pending_text_size; /* Zero or the latest size enum value plus one. */
     struct solin_window_gpu_surface gpu, presented_gpu;
     struct solin_window_open window;
     struct solin_display_size minimum;
@@ -476,6 +477,12 @@ static long send_event(struct surface *surface, uintptr_t address)
         event.type == SOLIN_WINDOW_GPU_LOST || event.type == SOLIN_WINDOW_FILES_DROP ||
         event.type == SOLIN_WINDOW_FILES_CHANGED)
         return SOLIN_DISPLAY_INVALID;
+    if (event.type == SOLIN_WINDOW_TEXT_SIZE) {
+        if (event.value != SOLIN_WINDOW_TEXT_COMPACT && event.value != SOLIN_WINDOW_TEXT_LARGE)
+            return SOLIN_DISPLAY_INVALID;
+        surface->pending_text_size = event.value + 1;
+        return 0;
+    }
     if (event.type == SOLIN_WINDOW_FILES_DRAG_END) {
         struct surface *target = find(event.key, false);
         if (!surface->files || !target || !target->files || target == surface)
@@ -506,6 +513,10 @@ static long read_event(struct surface *surface, uintptr_t address, bool wait)
     } else if (surface->gpu_lost) {
         surface->gpu_lost = false;
         event.type = SOLIN_WINDOW_GPU_LOST;
+    } else if (surface->pending_text_size) {
+        event.type = SOLIN_WINDOW_TEXT_SIZE;
+        event.value = surface->pending_text_size - 1;
+        surface->pending_text_size = 0;
     } else if (surface->closing && !surface->close_after) {
         surface->closing = false;
         event.type = SOLIN_WINDOW_CLOSE;
@@ -553,7 +564,8 @@ bool window_ready(uint64_t pid, unsigned long op, unsigned long id)
     if (op == SOLIN_WINDOW_EVENT) {
         struct surface *surface = find(id, false);
         return !surface || surface->owner != pid || surface->resized ||
-               surface->gpu_lost || surface->closing || surface->event_count ||
+               surface->gpu_lost || surface->pending_text_size ||
+               surface->closing || surface->event_count ||
                surface->files_changed || surface->drop_event.type ||
                clipboard_ready(surface, SOLIN_CLIPBOARD_PRIMARY) ||
                clipboard_ready(surface, SOLIN_CLIPBOARD_TEXT);

@@ -1,6 +1,7 @@
 #include "window.h"
 #include "desktop_session.h"
-#include "desktop_font.h"
+#include "desktop_settings.h"
+#include "native_font.h"
 #include <stdbool.h>
 #include <stddef.h>
 #include <string.h>
@@ -11,9 +12,8 @@ enum {
     BAND = 128, EVENT_BATCH = 16, TEXT_LIMIT = 48 * 1024,
     LIST_Y = TOP + DESKTOP_FILES_LIST_Y, LIST_ROWS = DESKTOP_FILES_LIST_ROWS,
     LIST_STEP = DESKTOP_FILES_LIST_STEP,
-    TEXT_X = 250, TEXT_Y = 183, TEXT_STEP = 20,
-    SCALE = 2, CELL = (GLYPH_WIDTH + 1) * SCALE,
-    NAME_COLUMNS = 30, TRASH_ID_SIZE = 17, KEY_F2 = 60,
+    TEXT_X = 250, TEXT_Y = 183,
+    TRASH_ID_SIZE = 17, KEY_F2 = 60,
 };
 
 enum color {
@@ -67,6 +67,7 @@ struct editor {
     unsigned *pixels;
     struct rect clip;
     int width, height;
+    enum desktop_text_size text_size;
     char directory[SOLIN_PATH_MAX];
     struct solin_file_info_long rows[LIST_ROWS];
     unsigned first_entry, row_count, selected;
@@ -110,6 +111,21 @@ static struct editor editor = {
 static int min(int a, int b) { return a < b ? a : b; }
 static int max(int a, int b) { return a > b ? a : b; }
 
+static const struct native_font *editor_font(const struct editor *d)
+{
+    return d->text_size == DESKTOP_TEXT_LARGE ? &native_font_editor_large : &native_font_editor_compact;
+}
+
+static const struct native_font *small_font(const struct editor *d)
+{
+    return d->text_size == DESKTOP_TEXT_LARGE ? &native_font_term_large : &native_font_term_compact;
+}
+
+static int text_step(const struct editor *d)
+{
+    return (int)editor_font(d)->height + (d->text_size == DESKTOP_TEXT_LARGE ? 4 : 2);
+}
+
 static unsigned list_rows(const struct editor *d)
 {
     return min(LIST_ROWS, (d->height - DESKTOP_FILES_LIST_Y - DESKTOP_FILES_LIST_BOTTOM) / LIST_STEP);
@@ -119,21 +135,23 @@ static unsigned text_rows(const struct editor *d)
 {
     struct rect text = controls[EDITOR];
     int bottom = text.y + text.h + d->height - HEIGHT;
-    return 1 + (bottom - TEXT_Y - 18) / TEXT_STEP;
+    return 1 + (bottom - TEXT_Y - (int)editor_font(d)->height - 1) / text_step(d);
 }
 
 static unsigned text_columns(const struct editor *d)
 {
     struct rect text = controls[EDITOR];
     int right = text.x + text.w + d->width - WIDTH;
-    return (right - TEXT_X - 2) / CELL;
+    return (right - TEXT_X - 2) / editor_font(d)->advance;
 }
 
 static struct rect control_rect(const struct editor *d, enum focus control)
 {
     int dx = d->width - WIDTH, dy = d->height - HEIGHT;
-    if (control >= ACTION_RENAME && control <= ACTION_TRASH)
-        return (struct rect){24, 202 + (control - ACTION_RENAME) * 24 + dy, 188, 24};
+    if (control >= ACTION_RENAME && control <= ACTION_TRASH) {
+        int height = max(24, (int)editor_font(d)->height + 4);
+        return (struct rect){24, 394 + dy - (ACTION_TRASH - control + 1) * height, 188, height};
+    }
     struct rect r = controls[control];
     switch (control) {
     case FILES: r.h = list_rows(d) * LIST_STEP; break;
@@ -142,13 +160,35 @@ static struct rect control_rect(const struct editor *d, enum focus control)
             r.w = 88;
         r.y += dy; break;
     case OPEN_WITH:
-        if (d->trash_view) {
+        if (d->text_size == DESKTOP_TEXT_LARGE) {
+            if (d->trash_view)
+                r = (struct rect){102, 139, 110, 29};
+            else {
+                r.x = 94;
+                r.w = 88;
+            }
+        } else if (d->trash_view) {
             r.x = 86;
             r.w = 71;
         }
         break;
+    case UP:
+        if (d->text_size == DESKTOP_TEXT_LARGE && !d->trash_view) {
+            r.x = 184;
+            r.w = 28;
+        }
+        break;
     case PREVIOUS: case NEXT: case FILE_ACTIONS: r.y += dy; break;
-    case NEW: case SAVE: case REVERT: r.x += dx; break;
+    case NEW: case SAVE: case REVERT:
+        r.x += dx;
+        if (control == REVERT && d->text_size == DESKTOP_TEXT_LARGE) {
+            int left = 246 + 6 * (int)editor_font(d)->advance + 4;
+            if (r.x < left) {
+                r.w -= left - r.x;
+                r.x = left;
+            }
+        }
+        break;
     case EDITOR: r.w += dx; r.h += dy; break;
     case NAME: case CREATE: case CANCEL:
     case CHOOSE_EDITOR: case CHOOSE_XEDIT: case CHOOSE_CANCEL:
@@ -183,17 +223,23 @@ static void border(struct editor *d, struct rect r, int width, unsigned color)
     fill(d, (struct rect){r.x + r.w - width, r.y, width, r.h}, color);
 }
 
-static void glyph(struct editor *d, int x, int y, unsigned char c, int scale, unsigned color)
+static void glyph(struct editor *d, int x, int y, unsigned char c, const struct native_font *font,
+                  unsigned color)
 {
-    if (y + GLYPH_HEIGHT * scale <= d->clip.y || y >= d->clip.y + d->clip.h ||
-        x + GLYPH_WIDTH * scale <= d->clip.x || x >= d->clip.x + d->clip.w)
-        return;
-    if (c < ' ' || c >= 127)
-        c = '?';
-    for (int row = 0; row < GLYPH_HEIGHT; ++row)
-        for (int col = 0; col < GLYPH_WIDTH; ++col)
-            if (desktop_font[c - ' '][row] & (1u << (GLYPH_WIDTH - 1 - col)))
-                fill(d, (struct rect){x + col * scale, y + row * scale, scale, scale}, color);
+    int right = min(d->clip.x + d->clip.w - x, (int)font->advance);
+    int bottom = min(d->clip.y + d->clip.h - y, (int)font->height);
+    int left = max(0, d->clip.x - x);
+    const unsigned char *mask = native_font_glyph(font, c);
+    for (int row = max(0, d->clip.y - y); row < bottom; ++row) {
+        unsigned *pixels = d->pixels + (y + row - d->clip.y) * d->clip.w;
+        for (int col = left; col < right; ++col) {
+            unsigned coverage = native_font_coverage(font, mask, row, col);
+            if (coverage) {
+                unsigned *pixel = pixels + (x + col - d->clip.x);
+                *pixel = native_font_blend(color, *pixel, coverage);
+            }
+        }
+    }
 }
 
 static unsigned length(const char *text)
@@ -210,15 +256,21 @@ static void copy(char *out, const char *in, unsigned bytes)
         out[i] = in[i];
 }
 
-static void label(struct editor *d, int x, int y, const char *s, int scale,
-                  unsigned color, unsigned limit)
+static int label_width(const struct native_font *font, const char *s)
 {
+    return (int)(length(s) * font->advance);
+}
+
+static void label(struct editor *d, int x, int y, const char *s, const struct native_font *font,
+                  unsigned color, unsigned width)
+{
+    unsigned limit = width / font->advance;
     unsigned n = 0;
     while (s[n] && s[n] != '\n')
         ++n;
     for (unsigned i = 0; i < n && i < limit; ++i) {
         char c = n > limit && i + 3 >= limit ? '.' : s[i];
-        glyph(d, x + (int)i * (GLYPH_WIDTH + 1) * scale, y, c, scale, color);
+        glyph(d, x + (int)(i * font->advance), y, c, font, color);
     }
 }
 
@@ -268,12 +320,19 @@ static void button(struct editor *d, enum focus control, const char *title, bool
     bool focus = d->focus == control;
     fill(d, r, !active ? DISABLED : primary ? ACCENT : PAPER);
     border(d, r, focus ? 2 : 1, focus || (primary && active) ? ACCENT : EDGE);
-    if (focus && primary && active)
-        border(d, (struct rect){r.x + 3, r.y + 3, r.w - 6, r.h - 6}, 1, PAPER);
-    int scale = control == OPEN_WITH || control == FILE_ACTIONS ? 1 : SCALE;
-    int text_width = (int)length(title) * (GLYPH_WIDTH + 1) * scale;
-    label(d, r.x + (r.w - text_width) / 2 + 1, r.y + (r.h - GLYPH_HEIGHT * scale) / 2,
-          title, scale, active && primary ? PAPER : active ? INK : MUTED, r.w / (6 * scale));
+    const struct native_font *font = editor_font(d);
+    if (control == OPEN_WITH || control == FILE_ACTIONS || label_width(font, title) > r.w - 6)
+        font = small_font(d);
+    if (label_width(font, title) > r.w - 4)
+        font = &native_font_term_compact;
+    int text_width = label_width(font, title);
+    int top = (r.h - (int)font->height) / 2;
+    if (focus && primary && active && top > 2) {
+        int inset = min(3, top - 1);
+        border(d, (struct rect){r.x + inset, r.y + inset, r.w - 2 * inset, r.h - 2 * inset}, 1, PAPER);
+    }
+    label(d, r.x + (r.w - text_width) / 2 + 1, r.y + top, title, font,
+          active && primary ? PAPER : active ? INK : MUTED, r.w - 4);
 }
 
 static void folder_icon(struct editor *d, int x, int y)
@@ -296,15 +355,17 @@ static void file_icon(struct editor *d, int x, int y, unsigned kind)
 
 static void draw_files(struct editor *d)
 {
+    const struct native_font *font = editor_font(d);
     const struct rect panel = {DESKTOP_FILES_PANEL_X, TOP,
         DESKTOP_FILES_PANEL_RIGHT - DESKTOP_FILES_PANEL_X, d->height - DESKTOP_FILES_PANEL_BOTTOM};
     fill(d, panel, PAPER);
     border(d, panel, 1, EDGE);
-    label(d, 27, 109, "Files", SCALE, INK, 5);
-    button(d, OPEN_WITH, d->trash_view ? "Empty Trash" : "Open With", false);
+    label(d, d->text_size == DESKTOP_TEXT_LARGE ? 20 : 27, 109, "Files", font, INK, 70);
     button(d, UP, d->trash_view ? "Back" : "Up", false);
     fill(d, (struct rect){24, 138, 188, 31}, FIELD);
-    label(d, 30, 147, d->trash_view ? "Trash" : d->directory, SCALE, MUTED, 14);
+    label(d, 30, 138 + (31 - (int)font->height) / 2 + 3, d->trash_view ? "Trash" : d->directory,
+          font, MUTED, 168);
+    button(d, OPEN_WITH, d->trash_view ? "Empty Trash" : "Open With", false);
     for (unsigned i = 0; i < d->row_count; ++i) {
         int y = LIST_Y + (int)i * LIST_STEP;
         if (i == d->selected) {
@@ -314,10 +375,12 @@ static void draw_files(struct editor *d)
                 border(d, row, 2, ACCENT);
         }
         file_icon(d, 32, y + 5, d->rows[i].kind);
-        label(d, 55, y + 6, d->rows[i].name, SCALE, INK, 12);
+        int inset = d->text_size == DESKTOP_TEXT_LARGE ? 1 : 6;
+        unsigned width = d->text_size == DESKTOP_TEXT_LARGE ? 154 : 144;
+        label(d, 55, y + inset, d->rows[i].name, font, INK, width);
     }
     if (!d->row_count)
-        label(d, 30, 187, "No entries", SCALE, MUTED, 12);
+        label(d, 30, 187, "No entries", font, MUTED, 156);
     button(d, OPEN, d->trash_view ? "Restore" : "Open", false);
     if (!d->trash_view)
         button(d, FILE_ACTIONS, "...", false);
@@ -434,54 +497,60 @@ static const char *base_name(const char *path)
 
 static void draw_document(struct editor *d)
 {
+    const struct native_font *font = editor_font(d);
+    int step = text_step(d), cell = font->advance;
+    unsigned columns = text_columns(d);
     if (!d->document[0]) {
-        label(d, TEXT_X, 190, "Open a file or choose New.", SCALE, MUTED, text_columns(d));
+        label(d, TEXT_X, 190, "Open a file or click New", font, MUTED, columns * cell);
         return;
     }
 
     unsigned caret_line = line_at(d, d->caret);
     unsigned start = selection_start(d), finish = selection_end(d);
     for (unsigned i = 0; i < text_rows(d) && d->first_line + i < d->line_count; ++i) {
-        int y = TEXT_Y + (int)i * TEXT_STEP;
-        if (y + 16 <= d->clip.y || y >= d->clip.y + d->clip.h)
+        int y = TEXT_Y + (int)i * step;
+        int row_top = y - 2, row_height = font->height + 2;
+        if (row_top + row_height <= d->clip.y || row_top >= d->clip.y + d->clip.h)
             continue;
         unsigned line = d->first_line + i;
         unsigned at = character_at(d, line, d->first_column);
         unsigned end = line_end(d, line);
         if (d->focus == EDITOR && caret_line == line)
-            fill(d, (struct rect){245, y - 2, d->width - 274, 18}, FIELD);
+            fill(d, (struct rect){245, row_top, d->width - 274, row_height}, FIELD);
         unsigned j = 0;
-        for (; at < end && j < text_columns(d); ++j) {
+        for (; at < end && j < columns; ++j) {
             unsigned char c = d->text[at];
             if (at >= start && at < finish)
-                fill(d, (struct rect){TEXT_X + (int)j * CELL, y - 2, CELL, 18}, TINT);
-            glyph(d, TEXT_X + (int)j * CELL, y, c == '\t' ? ' ' : c, SCALE, INK);
+                fill(d, (struct rect){TEXT_X + (int)j * cell, row_top, cell, row_height}, TINT);
+            glyph(d, TEXT_X + (int)j * cell, y, c == '\t' ? ' ' : c, font, INK);
             at = next_character(d, at);
         }
-        if (at == end && j < text_columns(d) && line + 1 < d->line_count &&
+        if (at == end && j < columns && line + 1 < d->line_count &&
             at >= start && at < finish && column_at(d, line, end) >= d->first_column)
-            fill(d, (struct rect){TEXT_X + (int)j * CELL, y - 2, CELL, 18}, TINT);
+            fill(d, (struct rect){TEXT_X + (int)j * cell, row_top, cell, row_height}, TINT);
         if (d->focus == EDITOR && caret_line == line) {
             unsigned col = column_at(d, line, d->caret) - d->first_column;
-            fill(d, (struct rect){TEXT_X + (int)col * CELL - 2, y - 1, 2, 16}, ACCENT);
+            fill(d, (struct rect){TEXT_X + (int)col * cell - 1, y - 1, 1, (int)font->height}, ACCENT);
         }
     }
 }
 
 static void draw_editor(struct editor *d)
 {
+    const struct native_font *font = editor_font(d);
     struct rect panel = {232, TOP, d->width - 248, d->height - 47};
     fill(d, panel, PAPER);
     border(d, panel, 1, EDGE);
-    label(d, 246, 109, "Editor", SCALE, INK, 8);
+    label(d, 246, 109, "Editor", font, INK, 96);
     button(d, REVERT, "Revert", false);
     button(d, NEW, "New", false);
     button(d, SAVE, "Save", true);
     fill(d, (struct rect){243, 138, d->width - 270, 31}, FIELD);
-    label(d, TEXT_X, 147, d->document[0] ? base_name(d->document) : "No file open",
-          SCALE, MUTED, text_columns(d) - 2);
+    int heading_y = 138 + (31 - (int)font->height) / 2 + 3;
+    label(d, TEXT_X, heading_y, d->document[0] ? base_name(d->document) : "No file open",
+          font, MUTED, d->width - TEXT_X - 53);
     if (d->dirty)
-        label(d, d->width - 47, 147, "*", SCALE, ERROR, 1);
+        label(d, d->width - 47, heading_y, "*", font, ERROR, font->advance);
     border(d, control_rect(d, EDITOR), d->focus == EDITOR ? 2 : 1,
            d->focus == EDITOR ? ACCENT : EDGE);
     draw_document(d);
@@ -489,6 +558,7 @@ static void draw_editor(struct editor *d)
 
 static void draw_dialog(struct editor *d)
 {
+    const struct native_font *font = editor_font(d);
     struct rect field = control_rect(d, NAME);
     struct rect dialog = {field.x - 17, field.y - 61, 422, 164};
     fill(d, (struct rect){dialog.x + 6, dialog.y + 7, dialog.w, dialog.h}, EDGE);
@@ -496,18 +566,20 @@ static void draw_dialog(struct editor *d)
     border(d, dialog, 2, ACCENT);
     const char *title = d->naming == NAME_RENAME ? "Rename" :
                         d->naming == NAME_FOLDER ? "New Folder" : "New text file";
-    label(d, field.x, dialog.y + 17, title, SCALE, INK, 25);
-    label(d, field.x, dialog.y + 40, d->name_parent, SCALE, MUTED, 32);
+    int title_y = dialog.y + (d->text_size == DESKTOP_TEXT_LARGE ? 7 : 17);
+    label(d, field.x, title_y, title, font, INK, field.w);
+    label(d, field.x, title_y + (int)font->height + 5, d->name_parent, font, MUTED, field.w);
     fill(d, field, FIELD);
     border(d, field, d->focus == NAME ? 2 : 1, d->focus == NAME ? ACCENT : EDGE);
-    unsigned first = d->name_size > NAME_COLUMNS ? d->name_size - NAME_COLUMNS : 0;
+    unsigned columns = (field.w - 24) / font->advance;
+    unsigned first = d->name_size > columns ? d->name_size - columns : 0;
+    int y = field.y + (field.h - (int)font->height) / 2 + 2;
+    int name_width = (int)((d->name_size - first) * font->advance);
     if (d->name_selected)
-        fill(d, (struct rect){field.x + 10, field.y + 9,
-                             (int)(d->name_size - first) * CELL, 18}, TINT);
-    label(d, field.x + 10, field.y + 11, d->name + first, SCALE, INK, NAME_COLUMNS);
+        fill(d, (struct rect){field.x + 10, y - 2, name_width, (int)font->height + 2}, TINT);
+    label(d, field.x + 10, y, d->name + first, font, INK, columns * font->advance);
     if (d->focus == NAME && !d->name_selected)
-        fill(d, (struct rect){field.x + 8 + (int)(d->name_size - first) * CELL,
-                             field.y + 10, 2, 16}, ACCENT);
+        fill(d, (struct rect){field.x + 9 + name_width, y - 1, 1, (int)font->height}, ACCENT);
     button(d, CANCEL, "Cancel", false);
     button(d, CREATE, d->naming == NAME_RENAME ? "Rename" : "Create", true);
 }
@@ -543,13 +615,15 @@ static void draw_actions(struct editor *d)
 
 static void draw_open_with(struct editor *d)
 {
+    const struct native_font *font = editor_font(d);
     struct rect first = control_rect(d, CHOOSE_EDITOR);
     struct rect dialog = {first.x - 17, first.y - 72, 422, 122};
     fill(d, (struct rect){dialog.x + 6, dialog.y + 7, dialog.w, dialog.h}, EDGE);
     fill(d, dialog, PAPER);
     border(d, dialog, 2, ACCENT);
-    label(d, first.x, dialog.y + 17, "Open With", SCALE, INK, 22);
-    label(d, first.x, dialog.y + 40, d->rows[d->selected].name, SCALE, MUTED, 32);
+    label(d, first.x, dialog.y + 17, "Open With", font, INK, 388);
+    label(d, first.x, dialog.y + 40 + (d->text_size == DESKTOP_TEXT_LARGE ? 4 : 0),
+          d->rows[d->selected].name, font, MUTED, 388);
     button(d, CHOOSE_EDITOR, "Editor", false);
     button(d, CHOOSE_XEDIT, "xedit", false);
     button(d, CHOOSE_CANCEL, "Cancel", false);
@@ -563,8 +637,9 @@ static void draw(struct editor *d)
     draw_files(d);
     draw_editor(d);
     fill(d, (struct rect){0, TOP + d->height - 35, d->width, 1}, EDGE);
-    label(d, 17, TOP + d->height - 23, d->status, SCALE, d->error ? ERROR : MUTED,
-          (d->width - 34) / CELL);
+    const struct native_font *font = editor_font(d);
+    int status_y = TOP + d->height - (d->text_size == DESKTOP_TEXT_LARGE ? 29 : 23);
+    label(d, 17, status_y, d->status, font, d->error ? ERROR : MUTED, d->width - 34);
     if (d->transfer_conflict.path[0])
         draw_transfer_conflict(d);
     else if (d->naming)
@@ -1433,8 +1508,9 @@ static bool keypress(struct editor *d, unsigned key, unsigned modifiers, bool re
 
 static void place_caret(struct editor *d, int x, int y)
 {
-    unsigned line = min(d->line_count - 1, d->first_line + max(0, y - TEXT_Y) / TEXT_STEP);
-    unsigned column = d->first_column + max(0, x - TEXT_X + CELL / 2) / CELL;
+    int cell = editor_font(d)->advance;
+    unsigned line = min(d->line_count - 1, d->first_line + max(0, y - TEXT_Y + 2) / text_step(d));
+    unsigned column = d->first_column + max(0, x - TEXT_X + cell / 2) / cell;
     d->caret = character_at(d, line, column);
     follow_caret(d);
 }
@@ -1545,6 +1621,7 @@ static long wait_event(struct editor *d, solin_gui_event_t *event)
 int main(int argc, char **argv)
 {
     struct editor *d = &editor;
+    d->text_size = desktop_text_size_read();
     bool new_window = argc == 3 && !strcmp(argv[1], "--new-window");
     if (argc == 3 && (new_window || !strcmp(argv[1], "--restore-window")) &&
         argv[2][0] >= '1' && argv[2][0] <= '0' + SOLIN_WINDOW_MAX && !argv[2][1])
@@ -1592,6 +1669,12 @@ int main(int argc, char **argv)
                 } else if (event.type == SOLIN_WINDOW_RESIZE) {
                     resize(d, event.x, event.y);
                     redraw = true;
+                } else if (event.type == SOLIN_WINDOW_TEXT_SIZE) {
+                    if (event.value == DESKTOP_TEXT_COMPACT || event.value == DESKTOP_TEXT_LARGE) {
+                        d->text_size = event.value;
+                        follow_caret(d);
+                        redraw = true;
+                    }
                 } else if (event.type == SOLIN_WINDOW_FILES_DRAG_END && d->transfer_drag.path[0]) {
                     d->transfer_drag.token = event.value;
                     transfer_call(d, SOLIN_FILES_SEND_DROP, (unsigned long)&d->transfer_drag);

@@ -78,6 +78,12 @@ enum solin_window_event_type {
     SOLIN_WINDOW_FILES_DROP,
     SOLIN_WINDOW_FILES_CHANGED,
     SOLIN_WINDOW_FILES_NEW_FAILED,
+    SOLIN_WINDOW_TEXT_SIZE, /* Desktop preference changed; value is the selected size. */
+};
+
+enum solin_window_text_size {
+    SOLIN_WINDOW_TEXT_COMPACT,
+    SOLIN_WINDOW_TEXT_LARGE,
 };
 
 enum solin_window_files_operation {

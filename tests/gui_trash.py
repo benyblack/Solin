@@ -26,7 +26,7 @@ def exercise(disk, output, label):
     def action(v, name, x, y):
         v.click(119, 410)
         v.pointer(630, 54)
-        wait_frame(v, lambda: text_at(v, name, x, y + 5, 2), None, name)
+        wait_frame(v, lambda: text_at(v, name, x, y + 3, 2), None, name)
         v.click(115, y + 13)
 
     def open_trash(v):

@@ -1,19 +1,23 @@
 #include "window.h"
-#include "desktop_font.h"
+#include "desktop_settings.h"
+#include "native_font.h"
+#include "terminal_graphics.h"
 #include <string.h>
 
 enum {
-    INITIAL_COLS = 80, INITIAL_ROWS = 24, CELL_WIDTH = 6, CELL_HEIGHT = 11,
-    LEFT = 8, TOP = 7, PARAMS = 16, BAND_ROWS = 8,
-    BAND_HEIGHT = (BAND_ROWS + 1) * CELL_HEIGHT + 2 * TOP,
-    INITIAL_WIDTH = INITIAL_COLS * CELL_WIDTH + 2 * LEFT,
-    INITIAL_HEIGHT = INITIAL_ROWS * CELL_HEIGHT + 2 * TOP,
-    MAX_COLS = (SOLIN_DISPLAY_MAX_WIDTH - 2 * LEFT) / CELL_WIDTH,
-    MAX_ROWS = (SOLIN_DISPLAY_MAX_HEIGHT - 2 * TOP) / CELL_HEIGHT,
+    INITIAL_COLS = 80, INITIAL_ROWS = 24, COMPACT_WIDTH = 6, COMPACT_HEIGHT = 11,
+    LARGE_WIDTH = 9, LARGE_HEIGHT = 16,
+    LEFT = 8, TOP = 7, PARAMS = 16, BAND_ROWS = 6,
+    BAND_HEIGHT = BAND_ROWS * LARGE_HEIGHT + LARGE_HEIGHT - 1 + 2 * TOP,
+    INITIAL_WIDTH = INITIAL_COLS * COMPACT_WIDTH + 2 * LEFT,
+    INITIAL_HEIGHT = INITIAL_ROWS * COMPACT_HEIGHT + 2 * TOP,
+    MAX_COLS = (SOLIN_DISPLAY_MAX_WIDTH - 2 * LEFT) / COMPACT_WIDTH,
+    MAX_ROWS = (SOLIN_DISPLAY_MAX_HEIGHT - 2 * TOP) / COMPACT_HEIGHT,
+    GRAPHIC_PIXELS = LARGE_WIDTH * LARGE_HEIGHT,
     MAX_BANDS = (MAX_ROWS + BAND_ROWS - 1) / BAND_ROWS,
     CURSOR_HIDDEN = MAX_ROWS * MAX_COLS,
-    MIN_WIDTH = 40 * CELL_WIDTH + 2 * LEFT,
-    MIN_HEIGHT = 12 * CELL_HEIGHT + 2 * TOP,
+    MIN_WIDTH = 40 * COMPACT_WIDTH + 2 * LEFT,
+    MIN_HEIGHT = 12 * COMPACT_HEIGHT + 2 * TOP,
     BOLD = 1, INVERSE = 2, UNDERLINE = 4,
 };
 enum parser_state { TEXT, ESCAPE, CSI, OSC, OSC_ESCAPE, CHARSET, ESC_INTERMEDIATE };
@@ -26,7 +30,8 @@ enum { DEFAULT_FG = 0xd6e0e9, DEFAULT_BG = 0x141920 };
 
 struct cell {
     unsigned fg, bg;
-    unsigned char ch, flags;
+    unsigned short ch;
+    unsigned char flags;
 };
 
 struct cursor {
@@ -47,12 +52,15 @@ static unsigned scroll_top, scroll_bottom = INITIAL_ROWS - 1;
 static unsigned width = INITIAL_WIDTH, height = INITIAL_HEIGHT;
 static unsigned cols = INITIAL_COLS, rows = INITIAL_ROWS;
 static bool application_keys, focused, cursor_visible = true, auto_wrap = true, dirty;
-static bool line_drawing;
+static bool line_drawing[2];
+static unsigned charset, charset_target;
 static unsigned last_character = ' ';
 static enum parser_state state;
 static unsigned params[PARAMS], parameter, prefix;
 static unsigned utf8_value, utf8_remaining;
 static unsigned *pixels;
+static const struct native_font *font;
+static unsigned char graphics[GRAPHIC_END - BOX_FIRST][GRAPHIC_PIXELS];
 static struct cell (*painted_cells)[MAX_COLS];
 static unsigned painted_cursor = CURSOR_HIDDEN;
 static bool full_repaint = true;
@@ -302,15 +310,24 @@ static void ansi_command(unsigned byte)
 
 static unsigned unicode_glyph(unsigned value)
 {
-    if (value == 0x2500 || value == 0x2501)
-        return '-';
-    if (value == 0x2502 || value == 0x2503)
-        return '|';
-    if (value >= 0x2500 && value <= 0x257f)
-        return '+';
-    if (value >= 0x2580 && value <= 0x259f)
-        return '#';
-    return '?';
+    if (value == 0x25b3) /* △ */
+        return SORT_UP;
+    if (value == 0x25bd) /* ▽ */
+        return SORT_DOWN;
+    return value >= BOX_FIRST && value < BLOCK_END ? value : '?';
+}
+
+static unsigned dec_glyph(unsigned byte)
+{
+    static const unsigned short glyphs[] = {
+        0x2518, 0x2510, 0x250c, 0x2514, 0x253c, 0x2500, 0x2500, 0x2500,
+        0x2500, 0x2500, 0x251c, 0x2524, 0x2534, 0x252c, 0x2502,
+    };
+    if (byte >= 'j' && byte <= 'x')
+        return glyphs[byte - 'j'];
+    if (byte == 'a')
+        return 0x2592;
+    return byte;
 }
 
 static void terminal_byte(unsigned byte)
@@ -343,7 +360,7 @@ static void terminal_byte(unsigned byte)
         return;
     }
     if (state == CHARSET) {
-        line_drawing = byte == '0';
+        line_drawing[charset_target] = byte == '0';
         state = TEXT;
         return;
     }
@@ -360,7 +377,7 @@ static void terminal_byte(unsigned byte)
             memset(params, 0, sizeof(params));
             break;
         case ']': state = OSC; break;
-        case '(': case ')': state = CHARSET; break;
+        case '(': case ')': charset_target = byte == ')'; state = CHARSET; break;
         case '#': case '%': state = ESC_INTERMEDIATE; break;
         case '7': screen->saved = screen->cursor; break;
         case '8': screen->cursor = screen->saved; break;
@@ -370,7 +387,8 @@ static void terminal_byte(unsigned byte)
         case 'c':
             scroll_top = 0;
             scroll_bottom = rows - 1;
-            line_drawing = application_keys = false;
+            line_drawing[0] = line_drawing[1] = application_keys = false;
+            charset = 0;
             auto_wrap = cursor_visible = true;
             reset_screen();
             break;
@@ -387,13 +405,13 @@ static void terminal_byte(unsigned byte)
         case '\n': case '\v': case '\f': index_line(false); break;
         case '\b': move_cursor(c->x - (c->x && !c->wrap), c->y); break;
         case '\t': move_cursor((c->x + 8) & ~7u, c->y); break;
+        case 14: charset = 1; break; /* Shift out. */
+        case 15: charset = 0; break; /* Shift in. */
         }
         dirty = true;
     } else if (byte < 127) {
         utf8_remaining = 0;
-        if (line_drawing && byte >= 'j' && byte <= 'x')
-            byte = byte == 'q' ? '-' : byte == 'x' ? '|' : '+';
-        put_character(byte);
+        put_character(line_drawing[charset] ? dec_glyph(byte) : byte);
     } else if (byte >= 0xc2 && byte <= 0xf4) {
         utf8_remaining = byte < 0xe0 ? 1 : byte < 0xf0 ? 2 : 3;
         utf8_value = byte & (0x7f >> (utf8_remaining + 1));
@@ -433,8 +451,8 @@ static void resize(unsigned new_width, unsigned new_height, int master)
     unsigned old_rows = rows, old_cols = cols;
     width = new_width;
     height = new_height;
-    rows = (height - 2 * TOP) / CELL_HEIGHT;
-    cols = (width - 2 * LEFT) / CELL_WIDTH;
+    rows = (height - 2 * TOP) / font->height;
+    cols = (width - 2 * LEFT) / font->advance;
     dirty = true;
     full_repaint = true;
     if (rows == old_rows && cols == old_cols)
@@ -449,11 +467,37 @@ static void resize(unsigned new_width, unsigned new_height, int master)
         scroll_top = 0;
         scroll_bottom = rows - 1;
     }
-    pty_resize(master, rows, cols);
+    if (master >= 0)
+        pty_resize(master, rows, cols);
+}
+
+static void select_font(enum desktop_text_size size, int master)
+{
+    const struct native_font *next = size == DESKTOP_TEXT_LARGE ?
+                                     &native_font_term_large : &native_font_term_compact;
+    if (font == next)
+        return;
+    font = next;
+    for (unsigned ch = BOX_FIRST; ch < GRAPHIC_END; ++ch)
+        for (unsigned y = 0; y < font->height; ++y)
+            for (unsigned x = 0; x < font->advance; ++x)
+                graphics[ch - BOX_FIRST][y * font->advance + x] =
+                    terminal_graphic_coverage(ch, x, y, font->advance, font->height);
+    if (master >= 0)
+        resize(width, height, master);
+    else {
+        rows = (height - 2 * TOP) / font->height;
+        cols = (width - 2 * LEFT) / font->advance;
+        scroll_bottom = rows - 1;
+    }
 }
 
 struct paint_band {
     unsigned left, top, right, bottom; /* Cell bounds, with exclusive ends. */
+};
+
+struct paint_colors {
+    unsigned fg, bg, pixels[16];
 };
 
 static struct paint_band changed_band(unsigned top, unsigned bottom, unsigned cursor)
@@ -476,7 +520,8 @@ static struct paint_band changed_band(unsigned top, unsigned bottom, unsigned cu
     return band;
 }
 
-static void paint_cell(struct cell cell, bool cursor, unsigned *out, unsigned stride)
+static void paint_cell(struct cell cell, bool cursor, unsigned *out, unsigned stride,
+                       struct paint_colors *colors)
 {
     unsigned fg = cell.fg, bg = cell.bg;
     if ((cell.flags & BOLD) && fg == DEFAULT_FG)
@@ -486,21 +531,30 @@ static void paint_cell(struct cell cell, bool cursor, unsigned *out, unsigned st
         fg = bg;
         bg = swap;
     }
-    const unsigned char *glyph = desktop_font[cell.ch - ' '];
-    for (unsigned y = 0; y < CELL_HEIGHT; ++y) {
-        unsigned bits = y && y <= GLYPH_HEIGHT ? glyph[y - 1] : 0;
-        bool underline = (cursor || (cell.flags & UNDERLINE)) && y == CELL_HEIGHT - 2;
-        for (unsigned x = 0; x < GLYPH_WIDTH; ++x)
-            out[x] = (underline || (bits & (1u << (GLYPH_WIDTH - 1 - x)))) ? fg : bg;
-        out[GLYPH_WIDTH] = underline ? fg : bg;
+    if (fg != colors->fg || bg != colors->bg) {
+        colors->fg = fg;
+        colors->bg = bg;
+        for (unsigned i = 0; i < 16; ++i)
+            colors->pixels[i] = native_font_blend(fg, bg, i);
+    }
+    const unsigned char *graphic = cell.ch >= BOX_FIRST ? graphics[cell.ch - BOX_FIRST] : NULL;
+    const unsigned char *glyph = graphic ? NULL : native_font_glyph(font, cell.ch);
+    for (unsigned y = 0; y < font->height; ++y) {
+        bool underline = (cell.flags & UNDERLINE) && y == font->height - 2;
+        for (unsigned x = 0; x < font->advance; ++x) {
+            unsigned coverage = graphic ? graphic[y * font->advance + x] :
+                                native_font_coverage(font, glyph, y, x);
+            bool caret = cursor && y == font->height - 1 && x > 0 && x + 1 < font->advance;
+            out[x] = underline || caret ? fg : colors->pixels[coverage];
+        }
         out += stride;
     }
 }
 
 static bool present_band(unsigned window, struct paint_band band, unsigned cursor, bool commit)
 {
-    unsigned left = LEFT + band.left * CELL_WIDTH, top = TOP + band.top * CELL_HEIGHT;
-    unsigned right = LEFT + band.right * CELL_WIDTH, bottom = TOP + band.bottom * CELL_HEIGHT;
+    unsigned left = LEFT + band.left * font->advance, top = TOP + band.top * font->height;
+    unsigned right = LEFT + band.right * font->advance, bottom = TOP + band.bottom * font->height;
     if (full_repaint) {
         left = 0;
         right = width;
@@ -513,12 +567,14 @@ static bool present_band(unsigned window, struct paint_band band, unsigned curso
     if (full_repaint)
         for (unsigned i = 0; i < stride * (bottom - top); ++i)
             pixels[i] = DEFAULT_BG;
+    struct paint_colors colors = {.fg = ~0u};
     for (unsigned row = band.top; row < band.bottom; ++row) {
-        unsigned *out = pixels + (TOP + row * CELL_HEIGHT - top) * stride +
-                        LEFT + band.left * CELL_WIDTH - left;
+        unsigned *out = pixels + (TOP + row * font->height - top) * stride +
+                        LEFT + band.left * font->advance - left;
         for (unsigned col = band.left; col < band.right; ++col) {
-            paint_cell(screen->cells[row][col], row * MAX_COLS + col == cursor, out, stride);
-            out += CELL_WIDTH;
+            paint_cell(screen->cells[row][col], row * MAX_COLS + col == cursor, out, stride,
+                       &colors);
+            out += font->advance;
         }
     }
     return window_present(window, left, top, stride, bottom - top, pixels, stride, commit) >= 0;
@@ -592,6 +648,7 @@ int main(void)
     painted_cells = user_alloc(MAX_ROWS * sizeof(*painted_cells));
     if (!pixels || !primary.cells || !alternate.cells || !painted_cells)
         return 1;
+    select_font(desktop_text_size_read(), -1);
     long window = window_open_resizable(width, height, MIN_WIDTH, MIN_HEIGHT, "Terminal");
     if (window < 0)
         return 1;
@@ -627,6 +684,8 @@ int main(void)
                 dirty = true;
             } else if (event.type == SOLIN_WINDOW_RESIZE) {
                 resize(event.x, event.y, pair[0]);
+            } else if (event.type == SOLIN_WINDOW_TEXT_SIZE) {
+                select_font(event.value, pair[0]);
             } else if (event.type == SOLIN_GUI_KEY && event.key && event.value != SOLIN_GUI_RELEASE &&
                        queued + 4 <= sizeof(input)) {
                 queued += key_bytes(event.key, input + queued);
@@ -662,6 +721,9 @@ int main(void)
             while (window_event_read(window, &event, true) > 0 && event.type != SOLIN_WINDOW_CLOSE) {
                 if (event.type == SOLIN_WINDOW_RESIZE) {
                     resize(event.x, event.y, pair[0]);
+                    display(window);
+                } else if (event.type == SOLIN_WINDOW_TEXT_SIZE) {
+                    select_font(event.value, pair[0]);
                     display(window);
                 }
             }

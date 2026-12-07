@@ -4,7 +4,7 @@ from pathlib import Path
 import re
 import subprocess
 
-from gui import ROOT, build_guest, gui, text_at, volume, wait_frame
+from gui import ROOT, build_guest, gui, native_text_at, text_at, volume, wait_frame
 from gui_apps import HTOP, frame_text, wait_process
 from gui_launcher import open_application
 from gui_xapps import focused_corner
@@ -16,7 +16,7 @@ HEADER = bytes.fromhex("182e35")
 LAUNCHER = bytes.fromhex("29454b")
 TRIANGLE_BACKGROUND = bytes.fromhex("122126")
 RETURN, TAB = 0xff0d, 0xff09
-EDITOR_TASK, TERMINAL_TASK, TRIANGLE_TASK = 16, 118, 220
+EDITOR_TASK, TERMINAL_TASK, TRIANGLE_TASK = 16, 160, 240
 
 
 def exercise(disk, output, label):
@@ -63,10 +63,11 @@ def exercise(disk, output, label):
 
         sh.send(b"pkg digest /bin/htop\n")
         assert sh.until().splitlines()[-1] == HTOP
-        wait(lambda: text_at(v, "Files and Edit", EDITOR_TASK + 7, 8, 1) and
+        wait(lambda: text_at(v, "Files and Editor", EDITOR_TASK + 7, 8, 1) and
              task(EDITOR_TASK, ACCENT), "editor-task")
         click(490, 38)
         wait(lambda: text_at(v, "solin#", 94, 160, 1) and task(EDITOR_TASK, LAUNCHER) and
+             native_text_at(v, "Files and Editor", EDITOR_TASK + 7, 4, "ui_compact") and
              text_at(v, "Terminal", TERMINAL_TASK + 7, 8, 1) and task(TERMINAL_TASK, ACCENT),
              "terminal-task")
         terminal = next(pid for pid, name in wait_process(sh, lambda p: "terminal" in p.values()).items()
@@ -153,8 +154,10 @@ def exercise(disk, output, label):
         wait_process(sh, lambda procs: pid not in procs)
         assert sh(f"kill {job}") == ""
         click(right - 12, y + 10)
-        wait(lambda: task(TERMINAL_TASK, HEADER) and pixel(TERMINAL_TASK, 2) == HEADER and
-             task(EDITOR_TASK, HEADER), "closed-task-removed")
+        wait_process(sh, lambda procs: terminal not in procs)
+        wait(lambda: native_text_at(v, "Files and Editor", EDITOR_TASK + 7, 4, "ui_compact")
+             and task(EDITOR_TASK, HEADER) and pixel(TERMINAL_TASK, 2) == HEADER,
+             "closed-task-removed")
         click(EDITOR_TASK + 20, 10)
         wait(lambda: task(EDITOR_TASK, ACCENT) and focused_corner(v) == (0, 68), "editor-restored")
         assert "consistent" in sh("fsck")

@@ -45,8 +45,9 @@ class Screen:
     def unpack(self, fmt):
         return struct.unpack(fmt, self.read(struct.calcsize(fmt)))
 
-    def capture(self):
-        self.socket.sendall(struct.pack(">BBHHHH", 3, 0, 0, 0, self.width, self.height))
+    def capture(self, region=None):
+        bounds = region if region is not None else (0, 0, self.width, self.height)
+        self.socket.sendall(struct.pack(">BBHHHH", 3, 0, *bounds))
         while True:
             kind = self.read(1)[0]
             if kind == 2:  # Bell.

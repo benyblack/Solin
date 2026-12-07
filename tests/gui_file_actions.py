@@ -21,8 +21,8 @@ def exercise(disk, output, label):
 
     def action(v, text, y):
         v.click(119, 410)
-        # The menu labels are centered in a 188-pixel row.
-        expect(v, text, 25 + (188 - len(text) * 12) // 2, y + 5)
+        # The 18-pixel font canvas is centered in a 24-pixel menu row.
+        expect(v, text, 25 + (188 - len(text) * 12) // 2, y + 3)
         v.click(100, y + 12)
 
     def submit(v, name):

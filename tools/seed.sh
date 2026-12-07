@@ -128,7 +128,7 @@ else
     disktool source "$disk" /movies/demo.mpg "$files/demo.mpg"
 fi
 case "$mode" in
-stock-v[3-9]|stock-v1[0-9]|stock-v2[0-8])
+stock-v[3-9]|stock-v1[0-9]|stock-v2[0-9]|stock-v30)
     upgrade_stock
     # Release 3 had core.elf but did not yet expose its release-install alias.
     if [ "$mode" = stock-v3 ]; then
