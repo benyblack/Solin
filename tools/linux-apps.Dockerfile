@@ -33,6 +33,22 @@ RUN cd /export && find bin lib deps extras -type f | sort | xargs sha256sum >SHA
 FROM scratch AS ssh-apps
 COPY --from=ssh-packages /export/ /
 
+FROM alpine AS ssh-client-packages
+COPY ssh-client.conf /tmp/ssh_config
+RUN apk add --no-cache openssh-client-default=10.0_p1-r11 openssh-keygen=10.0_p1-r11 && \
+    echo 'fe830f67aa3c2a1ea559e1845e730a87ad89787a3dbf4bd00f6940d721906f0f  /usr/bin/ssh' | sha256sum -c - && \
+    echo '210e902c348ac2c76f790555e4e3019768a6eba7a95ce4ef7b390afd7ef4fac5  /usr/bin/ssh-keygen' | sha256sum -c - && \
+    sh /usr/local/bin/export-linux-apps ssh ssh-keygen && \
+    mkdir -p /export/extras/ssh/etc/ssh && \
+    cp /tmp/ssh_config /export/extras/ssh/etc/ssh/ssh_config && \
+    cd /export && printf '%s\n' 'root:!:0:0:root:/root:/bin/sh' >passwd && \
+    find bin lib deps extras -type f | sort | xargs sha256sum >SHA256SUMS && \
+    sha256sum passwd >>SHA256SUMS && \
+    apk info -v | grep -E '^openssh-(client-default|keygen)-[0-9]' >VERSIONS
+
+FROM scratch AS ssh-client-apps
+COPY --from=ssh-client-packages /export/ /
+
 FROM alpine AS packages
 RUN apk add --no-cache tar=1.35-r3 sqlite=3.49.2-r1 curl=8.14.1-r4 && \
     sh /usr/local/bin/export-linux-apps tar sqlite3 curl && \

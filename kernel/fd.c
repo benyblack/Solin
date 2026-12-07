@@ -15,9 +15,10 @@
 #include <string.h>
 
 enum { DESCRIPTION_COUNT = SOLIN_PROCESS_MAX * SOLIN_FD_MAX, PIPE_COUNT = 16, PIPE_BYTES = 4096 };
+enum { LOCAL_SOCKET_PAIR_COUNT = 8 };
 enum fd_kind {
     REGULAR, DIRECTORY, CONSOLE_IN, CONSOLE_OUT, PIPE_IN, PIPE_OUT, UDP_SOCKET, TCP_SOCKET,
-    SERVICE_LOG, PROC_FILE, PROC_DIRECTORY, EPOLL, EVENTFD, PTY_MASTER, PTY_SLAVE
+    LOCAL_SOCKET, SERVICE_LOG, PROC_FILE, PROC_DIRECTORY, EPOLL, EVENTFD, PTY_MASTER, PTY_SLAVE
 };
 
 struct pipe {
@@ -59,6 +60,7 @@ struct fd_description {
         } file;
         struct { uint64_t offset; procfs_node node; } proc;
         struct pipe *pipe;
+        struct { struct pipe *input, *output; } local;
         struct udp_socket *udp;
         struct tcp_socket *tcp;
         struct service_log *log;
@@ -70,6 +72,7 @@ struct fd_description {
 
 static struct fd_description descriptions[DESCRIPTION_COUNT];
 static struct pipe pipes[PIPE_COUNT];
+static struct pipe local_channels[LOCAL_SOCKET_PAIR_COUNT][2];
 static struct service_log service_logs[SOLIN_SERVICE_MAX];
 static struct fd_description console_in = {.kind = CONSOLE_IN};
 static struct fd_description console_out = {.kind = CONSOLE_OUT, .flags = SOLIN_FD_WRONLY};
@@ -246,6 +249,10 @@ long fd_close(struct fd_table *table, int fd)
     case DIRECTORY: store_stream_drop(description->file.slot); break;
     case PIPE_IN: description->pipe->reader = false; break;
     case PIPE_OUT: description->pipe->writer = false; break;
+    case LOCAL_SOCKET:
+        description->local.input->reader = false;
+        description->local.output->writer = false;
+        break;
     case PTY_MASTER:
     case PTY_SLAVE: pty_close(description->pty, description->kind == PTY_MASTER); break;
     case UDP_SOCKET: udp_close(description->udp); break;
@@ -397,6 +404,7 @@ long fd_get_info(const struct fd_table *table, int fd, struct fd_info *info)
     case PIPE_IN:
     case PIPE_OUT: info->type = FD_PIPE; break;
     case UDP_SOCKET:
+    case LOCAL_SOCKET:
     case TCP_SOCKET: info->type = FD_SOCKET; break;
     case SERVICE_LOG: info->type = FD_LOG; break;
     case EPOLL:
@@ -657,7 +665,7 @@ static void service_log_write(struct service_log *log, const char *buffer, size_
     }
 }
 
-static long pipe_read(struct pipe *pipe, void *buffer, size_t count)
+static long pipe_read(struct pipe *pipe, void *buffer, size_t count, bool peek)
 {
     if (!pipe->length)
         return pipe->writer ? SOLIN_FD_BLOCKED : 0;
@@ -668,8 +676,10 @@ static long pipe_read(struct pipe *pipe, void *buffer, size_t count)
         first = count;
     memcpy(buffer, pipe->data + pipe->head, first);
     memcpy((char *)buffer + first, pipe->data, count - first);
-    pipe->head = (pipe->head + count) % PIPE_BYTES;
-    pipe->length -= count;
+    if (!peek) {
+        pipe->head = (pipe->head + count) % PIPE_BYTES;
+        pipe->length -= count;
+    }
     return count;
 }
 
@@ -722,7 +732,9 @@ long fd_read(struct fd_table *table, int fd, void *buffer, size_t count, bool co
         return console_read_input(buffer, count);
     }
     if (description->kind == PIPE_IN)
-        return pipe_read(description->pipe, buffer, count);
+        return pipe_read(description->pipe, buffer, count, false);
+    if (description->kind == LOCAL_SOCKET)
+        return pipe_read(description->local.input, buffer, count, false);
     if (is_pty(description)) {
         bool master = description->kind == PTY_MASTER;
         if (!master && !pty_is_linux(description->pty) && !console_input && pty_session(description->pty) &&
@@ -884,6 +896,8 @@ long fd_write(struct fd_table *table, int fd, const void *buffer, size_t count)
     }
     if (description->kind == PIPE_OUT)
         return pipe_write(description->pipe, buffer, count);
+    if (description->kind == LOCAL_SOCKET)
+        return pipe_write(description->local.output, buffer, count);
     if (is_pty(description))
         return pty_write_end(description->pty, description->kind == PTY_MASTER, buffer, count);
     if (description->kind == TCP_SOCKET)
@@ -913,6 +927,10 @@ bool fd_ready(struct fd_table *table, int fd, bool writing, bool console_input)
         return !description->pipe->reader || description->pipe->length < PIPE_BYTES;
     if (!writing && description->kind == PIPE_IN)
         return !description->pipe->writer || description->pipe->length;
+    if (description->kind == LOCAL_SOCKET) {
+        const struct pipe *pipe = writing ? description->local.output : description->local.input;
+        return writing ? !pipe->reader || pipe->length < PIPE_BYTES : !pipe->writer || pipe->length;
+    }
     if (!writing && description->kind == CONSOLE_IN)
         return console_input && console_input_ready();
     if (is_pty(description)) {
@@ -959,6 +977,19 @@ static unsigned poll_description(const struct fd_description *description, unsig
         if (!description->pipe->reader)
             available |= LINUX_POLLERR;
         break;
+    case LOCAL_SOCKET: {
+        const struct pipe *input = description->local.input, *output = description->local.output;
+        available = 0;
+        if (input->length || !input->writer)
+            available |= LINUX_POLLIN | LINUX_POLLRDNORM;
+        if (!output->reader || output->length < PIPE_BYTES)
+            available |= LINUX_POLLOUT | LINUX_POLLWRNORM;
+        if (!input->writer)
+            available |= LINUX_POLLRDHUP;
+        if (!input->writer && !output->reader)
+            available |= LINUX_POLLHUP;
+        break;
+    }
     case TCP_SOCKET: {
         unsigned state = tcp_events(description->tcp);
         available = 0;
@@ -1084,7 +1115,8 @@ long fd_linux_epoll_ctl(struct fd_table *table, int epfd, int operation, int fd,
         return -LINUX_EBADF;
     if (description->kind != EPOLL || epfd == fd)
         return -LINUX_EINVAL;
-    if (target->kind != TCP_SOCKET && target->kind != UDP_SOCKET && target->kind != PIPE_IN &&
+    if (target->kind != TCP_SOCKET && target->kind != UDP_SOCKET && target->kind != LOCAL_SOCKET &&
+        target->kind != PIPE_IN &&
         target->kind != PIPE_OUT && target->kind != EVENTFD)
         return -LINUX_EPERM;
     if (operation != EPOLL_CTL_ADD && operation != EPOLL_CTL_DEL && operation != EPOLL_CTL_MOD)
@@ -1376,6 +1408,7 @@ long fd_linux_socket_result(long result, bool nonblocking)
     case SOLIN_FD_BLOCKED: return nonblocking ? -LINUX_EAGAIN : result;
     case SOLIN_FD_BAD_FD: return -LINUX_EBADF;
     case SOLIN_FD_TABLE_FULL: return -LINUX_EMFILE;
+    case SOLIN_FD_BROKEN_PIPE: return -LINUX_EPIPE;
     case SOLIN_NET_NO_DEVICE: return -LINUX_ENODEV;
     case SOLIN_NET_INVALID:
     case SOLIN_NET_NOT_BOUND: return -LINUX_EINVAL;
@@ -1398,11 +1431,12 @@ long fd_linux_socket_result(long result, bool nonblocking)
 }
 
 enum {
+    LINUX_AF_UNIX = 1,
     LINUX_SOCK_NONBLOCK = 04000, LINUX_SOCK_CLOEXEC = 02000000,
     LINUX_SOL_SOCKET = 1, LINUX_SO_REUSEADDR = 2, LINUX_SO_TYPE = 3, LINUX_SO_ERROR = 4,
     LINUX_SO_PROTOCOL = 38, LINUX_SO_DOMAIN = 39,
     LINUX_TCP_NODELAY = 1,
-    LINUX_MSG_PEEK = 2, LINUX_MSG_DONTWAIT = 0x40, LINUX_MSG_NOSIGNAL = 0x4000,
+    LINUX_MSG_PEEK = 2, LINUX_MSG_DONTWAIT = 0x40,
 };
 
 struct linux_sockaddr_in {
@@ -1410,6 +1444,50 @@ struct linux_sockaddr_in {
     uint8_t port[2], address[4], padding[8];
 };
 _Static_assert(sizeof(struct linux_sockaddr_in) == 16, "Linux sockaddr_in layout");
+
+static long linux_socket_pair(struct fd_table *table, int domain, unsigned type, int protocol,
+                              uintptr_t pointer)
+{
+    int pair[2];
+    if (domain == SOLIN_AF_INET)
+        return -LINUX_EOPNOTSUPP;
+    if (domain != LINUX_AF_UNIX)
+        return -LINUX_EAFNOSUPPORT;
+    if ((type & ~(LINUX_SOCK_NONBLOCK | LINUX_SOCK_CLOEXEC)) != SOLIN_SOCK_STREAM)
+        return -LINUX_ESOCKTNOSUPPORT;
+    if (protocol && protocol != LINUX_AF_UNIX)
+        return -LINUX_EPROTONOSUPPORT;
+    if (!user_range(pointer, sizeof(pair), true))
+        return -LINUX_EFAULT;
+
+    pair[0] = find_fd(table, 0);
+    pair[1] = pair[0] < 0 ? -1 : find_fd(table, pair[0] + 1);
+    struct fd_description *first = find_description(0);
+    struct fd_description *second = first ? find_description(first - descriptions + 1) : NULL;
+    if (pair[1] < 0 || !second)
+        return -LINUX_EMFILE;
+
+    for (unsigned i = 0; i < LOCAL_SOCKET_PAIR_COUNT; ++i) {
+        struct pipe *channels = local_channels[i];
+        if (channels[0].reader || channels[0].writer || channels[1].reader || channels[1].writer)
+            continue;
+        for (unsigned end = 0; end < 2; ++end)
+            channels[end] = (struct pipe){.reader = true, .writer = true};
+        struct fd_description *ends[2] = {first, second};
+        for (unsigned end = 0; end < 2; ++end) {
+            *ends[end] = (struct fd_description){
+                .kind = LOCAL_SOCKET, .refs = 1,
+                .flags = SOLIN_FD_RDWR | (type & LINUX_SOCK_NONBLOCK ? FD_NONBLOCK : 0),
+                .local = {.input = &channels[end], .output = &channels[1 - end]},
+            };
+            table->entries[pair[end]] = ends[end];
+            table->close_on_exec[pair[end]] = (type & LINUX_SOCK_CLOEXEC) != 0;
+        }
+        memcpy((void *)pointer, pair, sizeof(pair));
+        return 0;
+    }
+    return -LINUX_ENOBUFS;
+}
 
 static long linux_socket_open(struct fd_table *table, int domain, unsigned type, int protocol)
 {
@@ -1550,18 +1628,28 @@ static long linux_socket_transfer(struct fd_description *description, bool sendi
     uintptr_t buffer = args[1], address = args[4], length = args[5];
     size_t count = args[2];
     unsigned flags = args[3];
+    bool local = description->kind == LOCAL_SOCKET;
     bool stream = description->kind == TCP_SOCKET;
     bool peek = (flags & LINUX_MSG_PEEK) != 0;
     bool nonblocking = (description->flags & FD_NONBLOCK) || (flags & LINUX_MSG_DONTWAIT);
     if (flags & ~(LINUX_MSG_DONTWAIT | LINUX_MSG_NOSIGNAL | (sending ? 0 : LINUX_MSG_PEEK)))
         return -LINUX_EOPNOTSUPP;
-    if (!stream && count > SOLIN_UDP_MAX_PAYLOAD) {
+    if (!stream && !local && count > SOLIN_UDP_MAX_PAYLOAD) {
         if (sending)
             return -LINUX_EMSGSIZE;
         count = SOLIN_UDP_MAX_PAYLOAD;
     }
     if (!user_range(buffer, count, !sending))
         return -LINUX_EFAULT;
+    if (local) {
+        if (sending && address)
+            return -LINUX_EISCONN;
+        if (!count)
+            return 0;
+        long result = sending ? pipe_write(description->local.output, (const void *)buffer, count) :
+                                pipe_read(description->local.input, (void *)buffer, count, peek);
+        return fd_linux_socket_result(result, nonblocking);
+    }
     struct solin_sockaddr_in peer;
     long result;
     if (sending) {
@@ -1602,9 +1690,16 @@ long fd_linux_socket_syscall(struct fd_table *table, unsigned long call, const u
 {
     if (call == LINUX_SYS_SOCKET)
         return linux_socket_open(table, args[0], args[1], args[2]);
+    if (call == LINUX_SYS_SOCKETPAIR)
+        return linux_socket_pair(table, args[0], args[1], args[2], args[3]);
     struct fd_description *description = lookup(table, (int)args[0]);
     if (!description)
         return -LINUX_EBADF;
+    if (description->kind == LOCAL_SOCKET) {
+        if (call == LINUX_SYS_SENDTO || call == LINUX_SYS_RECVFROM)
+            return linux_socket_transfer(description, call == LINUX_SYS_SENDTO, args);
+        return -LINUX_EOPNOTSUPP;
+    }
     bool stream = description->kind == TCP_SOCKET;
     if (!stream && description->kind != UDP_SOCKET)
         return -LINUX_ENOTSOCK;
@@ -1678,6 +1773,10 @@ bool fd_linux_socket_ready(const struct fd_table *table, unsigned long call, int
     if (call == LINUX_SYS_ACCEPT || call == LINUX_SYS_ACCEPT4)
         return description->kind != TCP_SOCKET || tcp_accept_ready(description->tcp);
     bool sending = call == LINUX_SYS_SENDTO;
+    if (description->kind == LOCAL_SOCKET) {
+        const struct pipe *pipe = sending ? description->local.output : description->local.input;
+        return sending ? !pipe->reader || pipe->length < PIPE_BYTES : !pipe->writer || pipe->length;
+    }
     if (description->kind == TCP_SOCKET)
         return tcp_ready(description->tcp, sending);
     if (description->kind == UDP_SOCKET)

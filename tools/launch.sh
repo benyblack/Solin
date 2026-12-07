@@ -11,7 +11,7 @@ edit_disk() (
     exec 9<>"$disk"
     flock --fcntl --nonblock 9 || { echo "Disk is in use." >&2; exit 1; }
     pending=$(mktemp /data/.solin-img.XXXXXX) || exit 1
-    trap 'rm -f "$pending" "$pending.dependency"' EXIT
+    trap 'rm -f "$pending" "$pending.dependency" "$pending.accounts"' EXIT
     bytes=$(stat -c %s "$disk")
     case $bytes in
         8192|532480|67141632)
@@ -28,15 +28,15 @@ edit_disk() (
         *:0) solin-seed "$pending" existing-userland || exit 1 ;;
         *:1) solin-seed "$pending" existing-shell || exit 1 ;;
         *:2) solin-seed "$pending" existing-native || exit 1 ;;
-        *:3|*:4|*:5|*:6|*:7|*:8|*:9|*:10|*:11|*:12|*:13|*:14|*:15|*:16|*:17|*:18|*:19|*:20|*:21|*:22|*:23|*:24|*:25|*:26|*:27|*:28|*:29|*:30|*:31|*:32)
+        *:3|*:4|*:5|*:6|*:7|*:8|*:9|*:10|*:11|*:12|*:13|*:14|*:15|*:16|*:17|*:18|*:19|*:20|*:21|*:22|*:23|*:24|*:25|*:26|*:27|*:28|*:29|*:30|*:31|*:32|*:33)
             solin-seed "$pending" "stock-v$release" || exit 1 ;;
-        *:33) ;;
+        *:34) ;;
         *) echo "Unsupported system release $release." >&2; exit 1 ;;
     esac
     if [ "$(stat -c %s "$pending")" = 134217728 ]; then
         disktool boot-seed "$pending" /solin.elf || exit 1
     fi
-    if [ "$release" -ge 3 ] && [ "$release" -lt 33 ] && [ "$bytes" != 134217728 ]; then
+    if [ "$release" -ge 3 ] && [ "$release" -lt 34 ] && [ "$bytes" != 134217728 ]; then
         # A previous upgrade may already have moved the confirmed kernel to B.
         # Only rotate factory slots, preserving custom kernels and managed releases.
         slot=$(disktool factory-upgrade-slot "$pending") || exit 1
@@ -64,6 +64,7 @@ edit_disk() (
                         29) backup=/data/solin-before-v30.img ;;
                         30|31) backup=/data/solin-before-v32.img ;;
                         32) backup=/data/solin-before-v33.img ;;
+                        33) backup=/data/solin-before-v34.img ;;
                     esac
                     if [ ! -e "$backup" ]; then
                         ln "$disk" "$backup" || exit 1
@@ -89,6 +90,33 @@ edit_disk() (
             disktool "${3:-install-file}" "$pending" "$destination" "$input"
         fi
     }
+    install_accounts() (
+        destination=$1 input=$2
+        if disktool extract "$pending" "$destination" > "$pending.dependency"; then
+            # Keep current accounts and reject aliases for an already allocated ID.
+            awk -F: '
+                FILENAME == ARGV[1] {
+                    names[$1] = 1
+                    if ($3 ~ /^[0-9]+$/) ids[$3 + 0] = 1
+                    print
+                    next
+                }
+                !($1 in names) {
+                    if (($3 + 0) in ids) exit 1
+                    names[$1] = ids[$3 + 0] = 1
+                    print
+                }
+            ' "$pending.dependency" "$input" > "$pending.accounts" || {
+                echo "An account ID in $destination is already in use." >&2
+                exit 1
+            }
+            cmp -s "$pending.dependency" "$pending.accounts" ||
+                disktool install-file "$pending" "$destination" "$pending.accounts"
+        else
+            [ "$?" = 3 ] || exit 1
+            disktool source "$pending" "$destination" "$input"
+        fi
+    )
     install_tree() (
         tree=$1
         cd "$tree" || exit 1
@@ -99,7 +127,10 @@ edit_disk() (
             operation=install-file
             case "$file" in
                 ./usr/bin/python3|./usr/libexec/git-core/git-remote-https) operation=install ;;
-                ./etc/passwd|./etc/group|./etc/ssl/cert.pem|./etc/ssl/certs/ca-certificates.crt)
+                ./etc/passwd|./etc/group)
+                    install_accounts "/${file#./}" "$tree/${file#./}" || exit 1
+                    continue ;;
+                ./etc/ssh/ssh_config|./etc/ssl/cert.pem|./etc/ssl/certs/ca-certificates.crt)
                     disktool source "$pending" "/${file#./}" "$tree/${file#./}" || exit 1
                     continue ;;
             esac
@@ -125,6 +156,8 @@ edit_disk() (
         install-python3) assets=/linux-runtime-apps; apps="sqlite3 python3" ;;
         install-runtime-apps) assets=/linux-runtime-apps; apps="nginx curl busybox dash git sqlite3 python3" ;;
         install-dropbear) assets=/linux-ssh-apps; apps="busybox dash dropbear dropbearkey sftp-server" ;;
+        install-ssh-client) assets=/linux-ssh-client-apps; apps="ssh ssh-keygen" ;;
+        install-rsync) assets=/linux-rsync; apps="rsync" ;;
         *) apps="" ;;
     esac
     if [ -n "$apps" ]; then
@@ -180,6 +213,22 @@ edit_disk() (
     if [ "$1" = install-dropbear ]; then
         solin-configure-ssh "$pending" /input/authorized_key || exit 1
     fi
+    if [ "$1" = install-ssh-client ]; then
+        if disktool stat "$pending" /etc/passwd >/dev/null; then
+            :
+        else
+            [ "$?" = 3 ] || exit 1
+            # A disk with just the client still needs an account for getpwuid(0).
+            if disktool stat "$pending" /root >/dev/null; then
+                disktool mkdir "$pending" /root || exit 1
+            else
+                [ "$?" = 3 ] || exit 1
+                disktool mkdir "$pending" /root || exit 1
+                disktool set-permissions "$pending" /root 0:0:700 || exit 1
+            fi
+            disktool source "$pending" /etc/passwd "$assets/passwd" || exit 1
+        fi
+    fi
     if [ "$1" = install-film ]; then
         disktool install "$pending" /bin/film-decode /film-assets/film-decode || exit 1
         solin-seed "$pending" register-app film || exit 1
@@ -213,7 +262,7 @@ edit_disk() (
 )
 
 case ${1:-} in
-    install-film|install-xmessage|install-xterm|install-xedit|install-xapps|install-xeyes|install-linux-apps|install-tar|install-sqlite3|install-curl|install-linux-dev-apps|install-dash|install-make|install-git|install-nginx|install-runtime-curl|install-git-https|install-python3|install-runtime-apps|install-dropbear) edit_disk "$1"; exit ;;
+    install-film|install-xmessage|install-xterm|install-xedit|install-xapps|install-xeyes|install-linux-apps|install-tar|install-sqlite3|install-curl|install-linux-dev-apps|install-dash|install-make|install-git|install-nginx|install-runtime-curl|install-git-https|install-python3|install-runtime-apps|install-dropbear|install-ssh-client|install-rsync) edit_disk "$1"; exit ;;
 esac
 if [ "${1:-}" = install-htop ]; then
     edit_disk install-htop
@@ -231,12 +280,21 @@ case $(stat -c %s "$disk") in
     8192|532480|67141632) edit_disk upgrade ;;
     *)
         release=$(disktool release "$disk")
-        if [ "$release" != 33 ]; then edit_disk upgrade; fi
+        if [ "$release" != 34 ]; then edit_disk upgrade; fi
         ;;
 esac
 qemu=qemu-system-aarch64
 # Docker publishes this port only on the host's loopback interface.
 ssh_channel=,hostfwd=tcp:0.0.0.0:2222-10.0.2.15:22
+# Both graphical and serial peers use the same private Ethernet link.
+peer_network() {
+    case "$1" in
+        a) backend=server=on; mac=52:54:00:53:00:01 ;;
+        b) backend=server=off,reconnect-ms=250; mac=52:54:00:53:00:02 ;;
+        *) echo "Invalid peer endpoint." >&2; exit 1 ;;
+    esac
+    wire="stream,id=wire,$backend,addr.type=unix,addr.path=/link/solin.sock"
+}
 case ${1:-} in
     ssh-vm)
         shift
@@ -272,7 +330,10 @@ case ${1:-} in
             channels="$channels$ssh_channel"
             mac=52:54:00:53:15:02
         fi
-        if [ -n "$channels" ]; then
+        if [ -n "${SOLIN_PEER:-}" ]; then
+            peer_network "$SOLIN_PEER"
+            set -- -netdev "$wire" -device "virtio-net-device,netdev=wire,mac=$mac" "$@"
+        elif [ -n "$channels" ]; then
             set -- -netdev "user,id=gui,restrict=on$channels" \
                 -device virtio-net-device,netdev=gui,mac=$mac "$@"
         fi
@@ -297,12 +358,9 @@ case ${1:-} in
     peer-a|peer-b)
         # Docker networking is disabled for both peers. The Unix socket
         # connects their QEMU NICs, and each peer has its own persistent disk.
-        case $1 in
-            peer-a) backend='server=on'; mac=52:54:00:53:00:01 ;;
-            peer-b) backend='server=off,reconnect-ms=250'; mac=52:54:00:53:00:02 ;;
-        esac
+        peer_network "${1#peer-}"
         shift
-        set -- -netdev "stream,id=wire,$backend,addr.type=unix,addr.path=/link/solin.sock" \
+        set -- -netdev "$wire" \
             -device "virtio-net-device,netdev=wire,mac=$mac" "$@"
         ;;
 esac

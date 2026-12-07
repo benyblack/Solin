@@ -106,7 +106,8 @@ enum service_request_state {
     SERVICE_REQUEST_NONE, SERVICE_REQUEST_QUEUED, SERVICE_REQUEST_IN_FLIGHT, SERVICE_REQUEST_REPLIED
 };
 enum {
-    LINUX_SIGHUP = 1, LINUX_SIGINT = 2, LINUX_SIGKILL = 9, LINUX_SIGALRM = 14, LINUX_SIGCHLD = 17,
+    LINUX_SIGHUP = 1, LINUX_SIGINT = 2, LINUX_SIGKILL = 9, LINUX_SIGPIPE = 13, LINUX_SIGALRM = 14,
+    LINUX_SIGCHLD = 17,
     LINUX_SIGCONT = 18, LINUX_SIGSTOP = 19, LINUX_SIGTSTP = 20, LINUX_SIGTTIN = 21,
     LINUX_SIGTTOU = 22, LINUX_SIGURG = 23, LINUX_SIGWINCH = 28,
 };
@@ -3545,6 +3546,7 @@ static long linux_runtime_call(struct user_context *frame)
     case LINUX_SYS_IOCTL:
         return linux_terminal_ioctl((int)a[0], a[1], a[2]);
     case LINUX_SYS_SOCKET:
+    case LINUX_SYS_SOCKETPAIR:
     case LINUX_SYS_BIND:
     case LINUX_SYS_LISTEN:
     case LINUX_SYS_ACCEPT:
@@ -3675,8 +3677,15 @@ uint32_t user_gpu_session(bool compositor)
 
 static long dispatch(struct user_context *frame)
 {
-    if (current->abi == PROGRAM_LINUX)
-        return linux_dispatch(frame);
+    if (current->abi == PROGRAM_LINUX) {
+        uint64_t call = frame->x[8], flags = frame->x[3];
+        long result = linux_dispatch(frame);
+        if (result == -LINUX_EPIPE &&
+            (call == LINUX_SYS_WRITE || call == LINUX_SYS_WRITEV ||
+             (call == LINUX_SYS_SENDTO && !(flags & LINUX_MSG_NOSIGNAL))))
+            linux_queue_signal(linux_process(current), current, LINUX_SIGPIPE);
+        return result;
+    }
     /* Native calls can manage services, devices and the raw filesystem. */
     if (current->uid.effective)
         return -LINUX_EPERM;

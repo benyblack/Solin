@@ -145,13 +145,16 @@ def check_browser_link(url):
 
 
 @contextmanager
-def gui(disk, explicit_vnc=False, film=None, resolution=None, power_cut=False, ssh_port=None):
+def gui(disk, explicit_vnc=False, film=None, resolution=None, power_cut=False, ssh_port=None, peer=None, link=None):
     # A host PTY exercises Docker's interactive serial console as well as VNC.
     options = ["SOLIN_GUI_OPEN=0", "SOLIN_FILM=" + (str(Path(film).resolve()) if film else "")]
     if resolution:
         options.append("SOLIN_RESOLUTION=" + resolution)
     if ssh_port is not None:
         options.append(f"SOLIN_SSH_PORT={ssh_port}")
+    if peer:
+        assert peer in ("a", "b") and link
+        options.extend(["SOLIN_PEER=" + peer, "SOLIN_PEER_LINK=" + link])
     if explicit_vnc:
         with socket.socket() as available:
             available.bind(("127.0.0.1", 0))

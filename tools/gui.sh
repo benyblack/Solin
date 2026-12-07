@@ -49,6 +49,15 @@ case ${SOLIN_GPU:-} in
     ''|off) ;;
     *) echo "Use SOLIN_GPU=metal or SOLIN_GPU=off." >&2; exit 1 ;;
 esac
+if [ -n "${SOLIN_PEER:-}" ]; then
+    case "$SOLIN_PEER" in a|b) ;; *) echo "Use SOLIN_PEER=a or b." >&2; exit 1 ;; esac
+    : "${SOLIN_PEER_LINK:?Choose a shared Docker volume with SOLIN_PEER_LINK}"
+    if [ -n "${SOLIN_SSH_PORT:-}${SOLIN_FILM:-}" ] || [ "${SOLIN_GPU:-off}" = metal ]; then
+        echo "The guest has one network interface. Choose the peer link or the forwarded services." >&2
+        exit 1
+    fi
+    set -- "$@" --env "SOLIN_PEER=$SOLIN_PEER" -v "$SOLIN_PEER_LINK:/link"
+fi
 if [ -n "${SOLIN_SSH_PORT:-}" ]; then
     set -- "$@" --publish "127.0.0.1:$SOLIN_SSH_PORT:2222" --env SOLIN_SSH_FORWARD=1
 fi

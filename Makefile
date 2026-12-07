@@ -1,6 +1,7 @@
 SOLIN_VOLUME ?= solin-data
 SSH_PUBLIC_KEY ?= $(HOME)/.ssh/id_ed25519.pub
 export SOLIN_SSH_PORT SSH_PUBLIC_KEY DEV_SSH_PUBLIC_KEY
+export SOLIN_PEER SOLIN_PEER_LINK
 export SOLIN_VOLUME SOLIN_VNC_PORT SOLIN_WEB_PORT SOLIN_GUI_OPEN SOLIN_FILM SOLIN_GPU SOLIN_GPU_LOG SOLIN_GPU_WINDOWS SOLIN_RESOLUTION
 
 NAME ?= hello
@@ -89,6 +90,20 @@ ssh-vm: $(GUI_BUILD)
 
 install-dropbear: $(GUI_BUILD)
 	@sh tools/install-dropbear.sh
+
+.PHONY: install-ssh-client
+install-ssh-client: $(GUI_BUILD)
+	@set -eu; files=$$(mktemp -d); trap 'rm -rf "$$files"' EXIT; \
+		docker build --platform linux/arm64 --target ssh-client-apps -f tools/linux-apps.Dockerfile --output "type=local,dest=$$files" tools; \
+		docker run --rm --platform linux/arm64 --network none -v "$(SOLIN_VOLUME):/data" \
+			--mount "type=bind,source=$$files,target=/linux-ssh-client-apps,readonly" "$${SOLIN_TEST_IMAGE:-solin-vm}" $@
+
+.PHONY: install-rsync
+install-rsync: $(GUI_BUILD)
+	@set -eu; files=$$(mktemp -d); trap 'rm -rf "$$files"' EXIT; \
+		docker build --platform linux/arm64 -f tools/linux-rsync.Dockerfile --output "type=local,dest=$$files" tools; \
+		docker run --rm --platform linux/arm64 --network none -v "$(SOLIN_VOLUME):/data" \
+			--mount "type=bind,source=$$files,target=/linux-rsync,readonly" "$${SOLIN_TEST_IMAGE:-solin-vm}" $@
 
 .PHONY: install-xeyes
 install-xeyes: $(GUI_BUILD)

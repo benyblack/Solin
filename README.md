@@ -100,6 +100,64 @@ python3 tests/linux_credentials.py
 
 The transfer test compares the edited journal and a 1,048,593-byte binary on both ends. The Git test compares both branches, their commits, an annotated tag, and binary contents after a cold boot. The account tests check separate keys, file permissions, persisted ownership, and access through SSH and SFTP.
 
+### Connect two Solin VMs over SSH
+
+The graphical Terminal can run the stock ARM64 OpenSSH client. A second Solin VM can host files and Git repositories for the first. On the Mac, provision two stopped disks using the two distinct public keys from the developer account example above.
+
+```sh
+for disk in solin-workstation solin-server; do
+    make install-dropbear install-ssh-client install-rsync install-git \
+        SOLIN_VOLUME="$disk" SSH_PUBLIC_KEY="$HOME/.ssh/id_ed25519.pub" \
+        DEV_SSH_PUBLIC_KEY="$HOME/.ssh/solin-dev.pub"
+done
+```
+
+Start the server and workstation in separate Mac terminals. Each opens its own desktop. Both use the same private QEMU Ethernet link.
+
+```sh
+make gui SOLIN_VOLUME=solin-server SOLIN_PEER=a SOLIN_PEER_LINK=solin-office-link
+make gui SOLIN_VOLUME=solin-workstation SOLIN_PEER=b SOLIN_PEER_LINK=solin-office-link
+```
+
+At the **server’s serial console**, run `write /etc/network.conf static 10.77.0.2 255.255.255.0`, then `netup`. On the **workstation**, do the same with `10.77.0.1`. Both disks retain their settings across boots. At the workstation’s graphical Terminal, switch to the developer account and create its client key. Choose a passphrase when prompted.
+
+```console
+solin# busybox su - dev
+$ ssh-keygen -t ed25519 -f .ssh/id_ed25519
+$ busybox cat .ssh/id_ed25519.pub
+```
+
+Append that public line to the server developer’s `/home/dev/.ssh/authorized_keys`. For example, enter `busybox su - dev` at the server console and run `printf '%s\n' 'PUBLIC_LINE' >> .ssh/authorized_keys`, replacing `PUBLIC_LINE` with the full public key. Read the server fingerprint with `dropbearkey -y -f /etc/dropbear/dropbear_ed25519_host_key` at its root console. Compare it with the first connection prompt on the workstation before accepting.
+
+```console
+$ ssh dev@10.77.0.2 'busybox id -un'
+dev
+```
+
+![Graphical Terminal on the factory workstation showing the SSH command and the peer username dev](docs/ssh-peer-terminal.png)
+
+OpenSSH stores the peer identity in `/home/dev/.ssh/known_hosts`. An unexpected replacement key stops the connection. For an incremental copy, run the following in the workstation’s developer shell. Open `/home/dev/notes/journal.txt` in Files and Editor, save an edit, and repeat the rsync command to send the changed file.
+
+```sh
+busybox mkdir -p notes
+(umask 077; printf '%s' 'Solin field journal' > notes/journal.txt)
+rsync -aO --itemize-changes notes/ dev@10.77.0.2:notes/
+```
+
+For Git, create a bare repository on the peer, then clone and push from the workstation. Git launches the guest's SSH client using the same developer key and pinned host identity.
+
+```sh
+ssh dev@10.77.0.2 'git init --bare -b main /home/dev/project.git'
+git clone ssh://dev@10.77.0.2/home/dev/project.git project
+cd project
+printf '%s\n' 'Workstation Git' > guide.txt
+git add guide.txt
+git -c user.name=Dev -c user.email=dev@solin.test commit -m 'Add guide'
+git push origin main
+```
+
+To reproduce milestones 7–9, run `make build` and `uv run tests/ssh_peers.py --screenshots /tmp/solin-ssh-peers`. The test uses disposable disks, reads the remote username from the graphical Terminal framebuffer, and checks rsync’s changed-file list and Git’s commit and file bytes after reboot. It swaps client and server roles between factory and guest-built Solin. Use `--ssh-only` for the login and host identity checks alone.
+
 ## Run the graphical desktop
 
 Run `make gui` and leave the terminal open. It prints a local **Solin desktop** link and opens it in your default browser on macOS and Linux desktops. The browser connects directly to the VM through noVNC, without a password. The terminal keeps the serial shell. Both interfaces use the same SolinFS disk as `make run`.
@@ -1164,7 +1222,7 @@ Updates write changed blocks before publishing a checksummed checkpoint. Two alt
 
 `make run` and `make install` use the Docker volume `solin-data`. Files survive reboot, shutdown, and image rebuilds. To use a separate disk, pass the same `SOLIN_VOLUME=solin-second` to both targets.
 
-The launcher converts earlier disk formats offline, including the previous 64-entry filesystem. It migrates into a temporary image and replaces the original after conversion and installation succeed. Upgrades refresh recognized stock tools and sources, preserve user replacements and deletions, and add the SDK and userland sources. When the confirmed kernel and any previous kernel are recognized factory versions, the launcher can stage the new kernel for a trial boot from either slot. It saves the complete pre-upgrade disk before rotating those slots. For a release 29 disk the backup is `/data/solin-before-v30.img`. For a release 28 disk the backup is `/data/solin-before-v29.img`. For a release 26 or 27 disk the backup is `/data/solin-before-v28.img`. The backup for a release 25 disk is `/data/solin-before-v26.img`. Earlier disks use `/data/solin-before-v25.img`. Custom kernels, pending trials and guest-managed releases keep their existing boot selection. Release 30 updates the factory kernel, native desktop applications, and guest-build sources for font rendering and saved text size. Release 31 refreshes the desktop and its font sources on existing factory disks, keeping the release 30 kernel and the saved text-size setting. Release 32 adds the kernel support for SSH sessions and a boot-time address for the launcher’s SSH network. Upgrading a recognized release 30 or 31 factory kernel saves the old disk at `/data/solin-before-v32.img`. Release 33 adds the SFTP and user credential support and updates the guest linker for the larger kernel. A recognized release 32 factory kernel gets a trial upgrade with a backup at `/data/solin-before-v33.img`. Re-run `make install-dropbear` on a stopped SSH disk to install the SFTP executable and updated service script. On a managed disk, boot the rebuilt release 33 kernel to enable dev access.
+The launcher converts earlier disk formats offline, including the previous 64-entry filesystem. It migrates into a temporary image and replaces the original after conversion and installation succeed. Upgrades refresh recognized stock tools and sources, preserve user replacements and deletions, and add the SDK and userland sources. When the confirmed kernel and any previous kernel are recognized factory versions, the launcher can stage the new kernel for a trial boot from either slot. It saves the complete pre-upgrade disk before rotating those slots. For a release 29 disk the backup is `/data/solin-before-v30.img`. For a release 28 disk the backup is `/data/solin-before-v29.img`. For a release 26 or 27 disk the backup is `/data/solin-before-v28.img`. The backup for a release 25 disk is `/data/solin-before-v26.img`. Earlier disks use `/data/solin-before-v25.img`. Custom kernels, pending trials and guest-managed releases keep their existing boot selection. Release 30 updates the factory kernel, native desktop applications, and guest-build sources for font rendering and saved text size. Release 31 refreshes the desktop and its font sources on existing factory disks, keeping the release 30 kernel and the saved text-size setting. Release 32 adds the kernel support for SSH sessions and a boot-time address for the launcher’s SSH network. Upgrading a recognized release 30 or 31 factory kernel saves the old disk at `/data/solin-before-v32.img`. Release 33 adds the SFTP and user credential support and updates the guest linker for the larger kernel. A recognized release 32 factory kernel gets a trial upgrade with a backup at `/data/solin-before-v33.img`. Re-run `make install-dropbear` on a stopped SSH disk to install the SFTP executable and updated service script. On a managed disk, boot the rebuilt release 33 kernel to enable dev access. Release 34 adds the local stream socket pairs used by rsync. A recognized release 33 factory kernel gets a trial upgrade with a backup at `/data/solin-before-v34.img`. On a guest-managed disk, rebuild and activate the matched release to use the new kernel support.
 
 ## How it boots
 
