@@ -210,7 +210,7 @@ int main(int argc, char **argv)
         return 0;
     }
     if (argc == 3 && strcmp(argv[1], "mark-release") == 0)
-        return store_set_system_release(20) && fclose(disk) == 0 ? 0 : error("Cannot mark system release.");
+        return store_set_system_release(21) && fclose(disk) == 0 ? 0 : error("Cannot mark system release.");
     if (argc == 5 && strcmp(argv[1], "rename") == 0)
         return rename_file(argv[3], argv[4]);
     bool symlink = strcmp(argv[1], "symlink") == 0;
@@ -225,8 +225,8 @@ int main(int argc, char **argv)
         return error("Unknown operation or missing argument.");
     const char *name = argv[3];
     for (const unsigned char *p = (const unsigned char *)name; *p; ++p)
-        if (*p < 33 || *p > 126)
-            return error("Use a printable path without spaces.");
+        if (*p < 32 || *p > 126)
+            return error("Use a printable path.");
     struct path path;
     const char *reason = store_lookup(name, directory, &path);
     if (reason)

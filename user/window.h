@@ -49,4 +49,18 @@ static inline long window_get_pointer(unsigned id, struct solin_window_pointer *
     return window_call(SOLIN_WINDOW_POINTER, id, (unsigned long)out, 0);
 }
 
+static inline long window_clipboard_copy(unsigned id, unsigned selection,
+                                         const char *bytes, unsigned length)
+{
+    struct solin_clipboard_text text = {(char *)bytes, length, selection, 0};
+    return window_call(SOLIN_WINDOW_CLIPBOARD_COPY, id, (unsigned long)&text, 0);
+}
+
+static inline long window_clipboard_paste(unsigned id, unsigned selection, char *bytes,
+                                          unsigned capacity, unsigned token)
+{
+    struct solin_clipboard_text text = {bytes, capacity, selection, token};
+    return window_call(SOLIN_WINDOW_CLIPBOARD_PASTE, id, (unsigned long)&text, 0);
+}
+
 #endif

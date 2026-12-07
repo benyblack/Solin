@@ -28,7 +28,7 @@ edit_disk() (
         *:0) solin-seed "$pending" existing-userland || exit 1 ;;
         *:1) solin-seed "$pending" existing-shell || exit 1 ;;
         *:2) solin-seed "$pending" existing-native || exit 1 ;;
-        *:3|*:4|*:5|*:6|*:7|*:8|*:9|*:10|*:11|*:12|*:13|*:14|*:15|*:16|*:17|*:18|*:19)
+        *:3|*:4|*:5|*:6|*:7|*:8|*:9|*:10|*:11|*:12|*:13|*:14|*:15|*:16|*:17|*:18|*:19|*:20)
             case $release in
                 3) factory_hash=fc9048fc4643fb8577e693a410327b4f2b69a41a314847626ca18f3c072c2f79 ;;
                 4) factory_hash=b1f6148dcf81bd032c63fa3945aa82fea9ffb713898edd5262206c078b8e04c7 ;;
@@ -41,6 +41,7 @@ edit_disk() (
                 11) factory_hash=7db0899abd7f331441e0f171127cdb2ee61cec774e58ee226b7aa9e6b70e64ce ;;
                 12) factory_hash=020a2625f8a08326c6830421afb7b27c7abd32dc3c1ea855d3c11f7e4644cec1 ;;
                 13) factory_hash=127819c29ab4891baac4ba59378cb0c35ba539c481c42ab40b842bc9bec87c1b ;;
+                20) factory_hash=0c530a68fa7637e02c7b1e3c3128c9282dbbce6eb96f8ba3f2a5fc205a40a612 ;;
                 19) factory_hash=1b5854084a54f268e4a65494664a3a90a3d8be18afefef375b1f9d1a556c59fb ;;
                 18) factory_hash=5ccffe7ffa2d885319e2beb4aa97f09fe77e8552fab60fc43c0585fc7812b56f ;;
                 17) factory_hash=dcd5f63bb2f44fac5c8a25dd4c865e29b34e1aaa99e23cf2f6863975de34a2af ;;
@@ -63,7 +64,7 @@ edit_disk() (
                     fi
                 fi
             fi ;;
-        *:20) ;;
+        *:21) ;;
         *) echo "Unsupported system release $release." >&2; exit 1 ;;
     esac
     if [ "$(stat -c %s "$pending")" = 134217728 ]; then
@@ -99,9 +100,10 @@ edit_disk() (
     )
     assets=/linux-apps
     case "$1" in
+        install-xedit) assets=/linux-xapps; apps="xedit" ;;
         install-xmessage) assets=/linux-xapps; apps="xmessage" ;;
         install-xterm) assets=/linux-xapps; apps="busybox dash xterm" ;;
-        install-xapps) assets=/linux-xapps; apps="busybox dash xmessage xterm" ;;
+        install-xapps) assets=/linux-xapps; apps="busybox dash xmessage xterm xedit" ;;
         install-xeyes) assets=/linux-xeyes; apps="xeyes" ;;
         install-linux-apps) apps="tar sqlite3 curl" ;;
         install-tar|install-sqlite3|install-curl) apps=${1#install-} ;;
@@ -131,6 +133,9 @@ edit_disk() (
                 *:busybox|install-xterm:dash|install-xapps:dash|install-make:dash|install-git:dash|install-git-https:dash|install-python3:sqlite3)
                     install_dependency "/bin/$app" "$assets/bin/$app" install || exit 1 ;;
                 *) disktool install "$pending" "/bin/$app" "$assets/bin/$app" || exit 1 ;;
+            esac
+            case "$app" in
+                xterm|xmessage|xedit|xeyes) solin-seed "$pending" register-app "$app" || exit 1 ;;
             esac
             if [ "$app" = xterm ]; then
                 disktool mkdir "$pending" /usr || exit 1
@@ -179,7 +184,7 @@ edit_disk() (
 )
 
 case ${1:-} in
-    install-xmessage|install-xterm|install-xapps|install-xeyes|install-linux-apps|install-tar|install-sqlite3|install-curl|install-linux-dev-apps|install-dash|install-make|install-git|install-nginx|install-runtime-curl|install-git-https|install-python3|install-runtime-apps) edit_disk "$1"; exit ;;
+    install-xmessage|install-xterm|install-xedit|install-xapps|install-xeyes|install-linux-apps|install-tar|install-sqlite3|install-curl|install-linux-dev-apps|install-dash|install-make|install-git|install-nginx|install-runtime-curl|install-git-https|install-python3|install-runtime-apps) edit_disk "$1"; exit ;;
 esac
 if [ "${1:-}" = install-htop ]; then
     edit_disk install-htop
@@ -197,7 +202,7 @@ case $(stat -c %s "$disk") in
     8192|532480|67141632) edit_disk upgrade ;;
     *)
         release=$(disktool release "$disk")
-        if [ "$release" != 20 ]; then edit_disk upgrade; fi
+        if [ "$release" != 21 ]; then edit_disk upgrade; fi
         ;;
 esac
 case ${1:-} in

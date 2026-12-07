@@ -38,14 +38,16 @@ def frame_text(v, origin=TERM, rows=24, columns=80):
 
 
 def running(sh):
-    # GUI launcher diagnostics share the serial output. Read the actual ps table
-    # after its header, so an Xlib warning before the command echo is harmless.
+    # An Xlib warning can split the serial command echo between its two letters.
+    # Validate the table that ps produced after the echo.
     sh.send(b"ps\n")
     output = sh.until()
-    before, header, table = output.partition("PID  STATE       COMMAND\n")
-    assert header and "ps\n" in before, output
-    return {int(pid): name for pid, state, name in
-            (line.split() for line in table.splitlines()) if state != "exited"}
+    _, header, table = output.partition("PID  STATE       COMMAND\n")
+    assert header, output
+    processes = {int(pid): name for pid, state, name in
+                 (line.split() for line in table.splitlines()) if state != "exited"}
+    assert "ps" in processes.values(), output
+    return processes
 
 
 def wait_process(sh, predicate, timeout=8):

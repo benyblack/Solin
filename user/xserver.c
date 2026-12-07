@@ -11,11 +11,12 @@
 enum {
     X_ROOT = 0x100, X_VISUAL = 2, X_COLORMAP = 3,
     X_PROTOCOL = 11, X_SHAPE = 128,
-    X_CLIENTS = 2, X_DRAWABLES = 20, X_GCS = 24, X_PROPERTIES = 24,
-    X_FONTS = 16, X_CURSORS = 24, X_BUTTON_GRABS = 16,
-    X_WIRE_BYTES = 8192, X_PROPERTY_BYTES = 512,
+    X_CLIENTS = 2, X_DRAWABLES = 64, X_GCS = 64, X_PROPERTIES = 24,
+    X_FONTS = 16, X_CURSORS = 24, X_BUTTON_GRABS = 64,
+    X_WIRE_BYTES = 8192, X_PROPERTY_BYTES = SOLIN_CLIPBOARD_TEXT_MAX,
     X_ATOM_NAME = 80, X_DYNAMIC_ATOMS = 64,
-    X_PIXELS = SOLIN_HEAP_SIZE / sizeof(unsigned), X_TILE_ROWS = 8,
+    X_PIXEL_ROWS = 16, X_PIXEL_BANDS = (SOLIN_DISPLAY_HEIGHT + X_PIXEL_ROWS - 1) / X_PIXEL_ROWS,
+    X_TILE_ROWS = 8,
     X_CLIP_RECTS = 12,
     X_RESOURCE_BITS = 20, X_RESOURCE_MASK = (1 << X_RESOURCE_BITS) - 1,
     X_PORT = 6000, X_LOOPBACK = 0x7f000001,
@@ -23,17 +24,19 @@ enum {
 
 enum x_opcode {
     X_CREATE_WINDOW = 1, X_CHANGE_WINDOW_ATTRIBUTES = 2, X_GET_WINDOW_ATTRIBUTES = 3,
-    X_DESTROY_WINDOW = 4, X_MAP_WINDOW = 8, X_MAP_SUBWINDOWS = 9,
+    X_DESTROY_WINDOW = 4, X_REPARENT_WINDOW = 7, X_MAP_WINDOW = 8, X_MAP_SUBWINDOWS = 9,
     X_UNMAP_WINDOW = 10, X_CONFIGURE_WINDOW = 12, X_GET_GEOMETRY = 14, X_QUERY_TREE = 15,
     X_INTERN_ATOM = 16, X_GET_ATOM_NAME = 17, X_CHANGE_PROPERTY = 18,
-    X_DELETE_PROPERTY = 19, X_GET_PROPERTY = 20, X_GRAB_BUTTON = 28, X_UNGRAB_BUTTON = 29,
+    X_DELETE_PROPERTY = 19, X_GET_PROPERTY = 20,
+    X_SET_SELECTION_OWNER = 22, X_GET_SELECTION_OWNER = 23, X_CONVERT_SELECTION = 24,
+    X_SEND_EVENT = 25, X_GRAB_BUTTON = 28, X_UNGRAB_BUTTON = 29,
     X_QUERY_POINTER = 38,
     X_TRANSLATE_COORDINATES = 40, X_SET_INPUT_FOCUS = 42, X_GET_INPUT_FOCUS = 43,
     X_QUERY_KEYMAP = 44, X_OPEN_FONT = 45, X_CLOSE_FONT = 46, X_QUERY_FONT = 47,
     X_QUERY_TEXT_EXTENTS = 48, X_LIST_FONTS = 49, X_LIST_FONTS_WITH_INFO = 50,
     X_CREATE_PIXMAP = 53, X_FREE_PIXMAP = 54, X_CREATE_GC = 55,
     X_CHANGE_GC = 56, X_SET_CLIP_RECTANGLES = 59, X_FREE_GC = 60,
-    X_CLEAR_AREA = 61, X_COPY_AREA = 62,
+    X_CLEAR_AREA = 61, X_COPY_AREA = 62, X_COPY_PLANE = 63,
     X_POLY_LINE = 65, X_POLY_SEGMENT = 66, X_POLY_RECTANGLE = 67,
     X_POLY_FILL_RECTANGLE = 70, X_POLY_FILL_ARC = 71, X_PUT_IMAGE = 72,
     X_POLY_TEXT8 = 74, X_POLY_TEXT16 = 75, X_IMAGE_TEXT8 = 76, X_IMAGE_TEXT16 = 77,
@@ -55,8 +58,9 @@ enum x_event {
     X_KEY_PRESS = 2, X_KEY_RELEASE = 3, X_BUTTON_PRESS = 4, X_BUTTON_RELEASE = 5, X_MOTION_NOTIFY = 6,
     X_FOCUS_IN = 9, X_FOCUS_OUT = 10, X_EXPOSE = 12, X_GRAPHICS_EXPOSE = 13,
     X_NO_EXPOSE = 14, X_DESTROY_NOTIFY = 17,
-    X_UNMAP_NOTIFY = 18, X_MAP_NOTIFY = 19, X_CONFIGURE_NOTIFY = 22,
-    X_PROPERTY_NOTIFY = 28, X_CLIENT_MESSAGE = 33,
+    X_UNMAP_NOTIFY = 18, X_MAP_NOTIFY = 19, X_REPARENT_NOTIFY = 21, X_CONFIGURE_NOTIFY = 22,
+    X_PROPERTY_NOTIFY = 28, X_SELECTION_CLEAR = 29, X_SELECTION_REQUEST = 30,
+    X_SELECTION_NOTIFY = 31, X_CLIENT_MESSAGE = 33,
 };
 
 enum {
@@ -72,12 +76,23 @@ enum {
     X_GC_CAP_STYLE = 1 << 6, X_GC_FONT = 1 << 14,
     X_GC_GRAPHICS_EXPOSURES = 1 << 16, X_GC_CLIP_X = 1 << 17,
     X_GC_CLIP_Y = 1 << 18, X_GC_CLIP_MASK = 1 << 19,
-    X_ATOM = 4, X_STRING = 31, X_WM_NAME = 39, X_WM_NORMAL_HINTS = 40, X_WM_SIZE_HINTS = 41,
+    X_PRIMARY = 1, X_ATOM = 4, X_INTEGER = 19, X_STRING = 31,
+    X_WM_NAME = 39, X_WM_NORMAL_HINTS = 40, X_WM_SIZE_HINTS = 41,
+    X_CLIPBOARD = 69, X_TARGETS, X_TIMESTAMP, X_UTF8_STRING, X_TEXT,
+    X_SOLIN_PRIMARY, X_SOLIN_CLIPBOARD, X_MULTIPLE, X_ATOM_PAIR,
 };
 
 struct pixel_span {
     unsigned first, count;
 };
+
+enum {
+    X_BACKING_SLOTS = X_CLIENTS * X_DRAWABLES,
+    X_BACKING_BYTES = X_BACKING_SLOTS * X_PIXEL_BANDS * sizeof(struct pixel_span),
+    X_PIXELS = (SOLIN_HEAP_SIZE - X_BACKING_BYTES) / sizeof(unsigned),
+};
+
+_Static_assert(X_PIXEL_BANDS <= 32, "drawable backing band mask");
 
 struct rectangle {
     int left, top, right, bottom;
@@ -85,7 +100,9 @@ struct rectangle {
 
 struct x_drawable {
     uint32_t id, parent, background, uniform, border_color, event_mask, no_propagate;
-    struct pixel_span pixels, shape, clip_shape;
+    struct pixel_span shape, clip_shape;
+    unsigned pixel_slot;
+    uint32_t pixel_bands;
     unsigned order, native;
     unsigned width, height, border, depth;
     int x, y;
@@ -130,7 +147,7 @@ struct x_client {
     uint32_t cursors[X_CURSORS];
     struct x_button_grab button_grabs[X_BUTTON_GRABS], active_grab;
     uint32_t focus, focus_time;
-    unsigned focus_revert;
+    unsigned focus_revert, input_buttons;
     struct x_property properties[X_PROPERTIES];
 };
 
@@ -153,12 +170,16 @@ static const char *const predefined_atoms[] = {
     "STRIKEOUT_ASCENT", "STRIKEOUT_DESCENT", "ITALIC_ANGLE", "X_HEIGHT", "QUAD_WIDTH",
     "WEIGHT", "POINT_SIZE", "RESOLUTION", "COPYRIGHT", "NOTICE", "FONT_NAME", "FAMILY_NAME",
     "FULL_NAME", "CAP_HEIGHT", "WM_CLASS", "WM_TRANSIENT_FOR",
+    "CLIPBOARD", "TARGETS", "TIMESTAMP", "UTF8_STRING", "TEXT",
+    "_SOLIN_PRIMARY_TRANSFER", "_SOLIN_CLIPBOARD_TRANSFER", "MULTIPLE", "ATOM_PAIR",
 };
 
 enum { X_PREDEFINED_ATOMS = sizeof(predefined_atoms) / sizeof(*predefined_atoms) };
 static char dynamic_atoms[X_DYNAMIC_ATOMS][X_ATOM_NAME];
 static struct x_client clients[X_CLIENTS];
+static struct pixel_span (*backing)[X_PIXEL_BANDS];
 static unsigned *pixels;
+static bool backing_failed;
 static unsigned tile[SOLIN_DISPLAY_WIDTH * X_TILE_ROWS];
 static unsigned order;
 static struct solin_display_size screen;
@@ -369,7 +390,15 @@ static bool new_id(struct x_client *c, uint32_t id)
            !drawable(c, id) && !graphics_context(c, id) && !font(c, id) && !cursor(c, id);
 }
 
-/* Find the first reusable gap between live drawable and shape allocations. */
+static unsigned after_span(struct pixel_span span, unsigned first, unsigned count, unsigned next)
+{
+    if (span.count && first < span.first + span.count &&
+        span.first < first + count && next < span.first + span.count)
+        return span.first + span.count;
+    return next;
+}
+
+/* Find the first reusable gap among live backing bands and shape masks. */
 static struct pixel_span allocate_pixels(unsigned count)
 {
     unsigned first = 0;
@@ -378,13 +407,11 @@ static struct pixel_span allocate_pixels(unsigned count)
         for (unsigned i = 0; i < X_CLIENTS; ++i) {
             for (unsigned j = 0; j < X_DRAWABLES; ++j) {
                 const struct x_drawable *d = &clients[i].drawables[j];
-                const struct pixel_span spans[] = {d->pixels, d->shape, d->clip_shape};
-                for (unsigned k = 0; k < sizeof(spans) / sizeof(*spans); ++k) {
-                    const struct pixel_span s = spans[k];
-                    if (s.count && first < s.first + s.count &&
-                        s.first < first + count && next < s.first + s.count)
-                        next = s.first + s.count;
-                }
+                next = after_span(d->shape, first, count, next);
+                next = after_span(d->clip_shape, first, count, next);
+                for (unsigned band = 0, mask = d->pixel_bands; mask; ++band, mask >>= 1)
+                    if (mask & 1u)
+                        next = after_span(backing[d->pixel_slot][band], first, count, next);
             }
         }
         if (first == next)
@@ -405,6 +432,7 @@ static struct x_drawable *create_drawable(struct x_client *c, uint32_t id,
             continue;
         *d = (struct x_drawable){
             .id = id, .width = width, .height = height, .order = ++order,
+            .pixel_slot = (unsigned)(c - clients) * X_DRAWABLES + i,
         };
         return d;
     }
@@ -425,22 +453,39 @@ static void invalidate(struct x_client *c, struct x_drawable *d)
         top->dirty = true;
 }
 
-static void background(struct x_drawable *d, uint32_t color)
+static unsigned *pixel_row(const struct x_drawable *d, unsigned y)
 {
-    for (unsigned i = 0; i < d->pixels.count; ++i)
-        pixels[d->pixels.first + i] = color;
+    unsigned band = y / X_PIXEL_ROWS;
+    if (!(d->pixel_bands & (1u << band)))
+        return NULL;
+    return pixels + backing[d->pixel_slot][band].first + (y % X_PIXEL_ROWS) * d->width;
 }
 
-static bool ensure_pixels(struct x_drawable *d)
+static unsigned drawable_pixel(const struct x_drawable *d, unsigned x, unsigned y)
 {
-    /* A window with a uniform background needs no backing store until drawn on. */
-    if (!d->pixels.count) {
-        d->pixels = allocate_pixels(d->width * d->height);
-        if (!d->pixels.count)
-            return false;
-        background(d, d->uniform);
+    const unsigned *row = pixel_row(d, y);
+    return row ? row[x] : d->uniform;
+}
+
+/* Untouched rows have the drawable's uniform color. Allocate only the band
+ * containing a changed pixel, so a thin border does not back an entire pane.
+ */
+static unsigned *allocate_band(struct x_drawable *d, unsigned y)
+{
+    unsigned band = y / X_PIXEL_ROWS;
+    unsigned rows = d->height - band * X_PIXEL_ROWS;
+    if (rows > X_PIXEL_ROWS)
+        rows = X_PIXEL_ROWS;
+    struct pixel_span span = allocate_pixels(d->width * rows);
+    if (!span.count) {
+        backing_failed = true;
+        return NULL;
     }
-    return true;
+    backing[d->pixel_slot][band] = span;
+    d->pixel_bands |= 1u << band;
+    for (unsigned i = 0; i < span.count; ++i)
+        pixels[span.first + i] = d->uniform;
+    return pixels + span.first + (y % X_PIXEL_ROWS) * d->width;
 }
 
 static void position(struct x_client *c, struct x_drawable *d, int *x, int *y)
@@ -586,7 +631,7 @@ static void configure_size(struct x_client *c, struct x_drawable *d,
 {
     if (width == d->width && height == d->height)
         return;
-    d->pixels.count = 0;
+    d->pixel_bands = 0;
     d->shape = resize_shape(d, d->shape, width, height);
     d->clip_shape = resize_shape(d, d->clip_shape, width, height);
     d->uniform = d->background;
@@ -660,8 +705,52 @@ static void unmap_window(struct x_client *c, struct x_drawable *d)
     structure_event(c, d, X_UNMAP_NOTIFY);
 }
 
+static unsigned reparent_window(const struct x_request *r, struct x_drawable *d)
+{
+    struct x_client *c = r->client;
+    uint32_t parent_id = req32(r, 8);
+    struct x_drawable *parent = window(c, parent_id);
+    if (!d)
+        return X_BAD_MATCH;
+    if (parent_id != X_ROOT && !parent)
+        return X_BAD_WINDOW;
+    for (struct x_drawable *ancestor = parent; ancestor; ancestor = window(c, ancestor->parent))
+        if (ancestor == d)
+            return X_BAD_MATCH;
+
+    struct x_drawable *old_parent = window(c, d->parent);
+    const uint32_t recipients[] = {
+        d->event_mask & X_MASK_STRUCTURE ? d->id : 0,
+        old_parent && (old_parent->event_mask & X_MASK_SUBSTRUCTURE) ? old_parent->id : 0,
+        parent && parent != old_parent && (parent->event_mask & X_MASK_SUBSTRUCTURE) ? parent->id : 0,
+    };
+    bool was_mapped = d->mapped;
+    unmap_window(c, d);
+    d->parent = parent_id;
+    d->x = req_position(r, 12);
+    d->y = req_position(r, 14);
+    d->order = ++order;
+    for (unsigned i = 0; i < sizeof(recipients) / sizeof(*recipients); ++i) {
+        if (!recipients[i])
+            continue;
+        uint8_t *p = event(c, X_REPARENT_NOTIFY);
+        if (p) {
+            write32(c, p + 4, recipients[i]);
+            write32(c, p + 8, d->id);
+            write32(c, p + 12, d->parent);
+            write16(c, p + 16, d->x);
+            write16(c, p + 18, d->y);
+            p[20] = d->override_redirect;
+        }
+    }
+    return !was_mapped || map_window(c, d) ? 0 : X_BAD_ALLOC;
+}
+
+static void release_selections(struct x_client *c, uint32_t window_id);
+
 static void destroy_window(struct x_client *c, struct x_drawable *d)
 {
+    release_selections(NULL, d->id);
     unmap_window(c, d);
     for (unsigned i = 0; i < X_DRAWABLES; ++i)
         if (c->drawables[i].parent == d->id)
@@ -703,7 +792,7 @@ static bool empty_rectangle(struct rectangle r)
 static void put_pixel(struct x_drawable *d, const struct x_gc *gc,
                       unsigned x, unsigned y, uint32_t source)
 {
-    if (d->clip_shape.count && !pixels[d->clip_shape.first + y * d->width + x])
+    if (backing_failed || (d->clip_shape.count && !pixels[d->clip_shape.first + y * d->width + x]))
         return;
     if (gc->clip_set) {
         bool visible = false;
@@ -718,8 +807,8 @@ static void put_pixel(struct x_drawable *d, const struct x_gc *gc,
         if (!visible)
             return;
     }
-    unsigned *out = pixels + d->pixels.first + y * d->width + x;
-    uint32_t prior = *out;
+    unsigned *row = pixel_row(d, y);
+    uint32_t prior = row ? row[x] : d->uniform;
     uint32_t result;
     switch (gc->function) {
     case 0: result = 0; break;
@@ -741,7 +830,13 @@ static void put_pixel(struct x_drawable *d, const struct x_gc *gc,
     }
     unsigned depth_mask = d->depth == 1 ? 1u : 0xffffffu;
     unsigned plane_mask = gc->plane_mask & depth_mask;
-    *out = (prior & ~plane_mask) | (result & plane_mask);
+    result = (prior & ~plane_mask) | (result & plane_mask);
+    if (result != prior) {
+        if (!row)
+            row = allocate_band(d, y);
+        if (row)
+            row[x] = result;
+    }
 }
 
 static void fill_rectangle(struct x_drawable *d, const struct x_gc *gc,
@@ -1035,6 +1130,8 @@ static void property_event(struct x_client *c, struct x_drawable *d, uint32_t at
     p[16] = state;
 }
 
+#include "xserver_selection.h"
+
 static unsigned change_property(const struct x_request *r, struct x_drawable *d)
 {
     struct x_client *c = r->client;
@@ -1047,7 +1144,10 @@ static unsigned change_property(const struct x_request *r, struct x_drawable *d)
     unsigned unit = format / 8;
     if (count > (r->length - 24) / unit || padded(count * unit) != r->length - 24)
         return X_BAD_LENGTH;
-    struct x_property *p = property(c, id, atom, true);
+    if (id == X_SELECTION_WINDOW)
+        return bridge_property(r, atom, type, format, count * unit);
+    struct x_client *owner = d ? client_for_window(id) : c;
+    struct x_property *p = property(owner, id, atom, true);
     if (!p)
         return X_BAD_ALLOC;
     unsigned size = count * unit, prior = !r->detail || !p->window ? 0 : p->length;
@@ -1057,13 +1157,14 @@ static unsigned change_property(const struct x_request *r, struct x_drawable *d)
         return X_BAD_ALLOC;
     if (prior && r->detail == 1)
         memmove(p->bytes + size, p->bytes, prior);
-    memcpy(p->bytes + (r->detail == 2 ? prior : 0), r->bytes + 24, size);
+    uint8_t *bytes = p->bytes + (r->detail == 2 ? prior : 0);
+    change_byte_order(owner, bytes, c, r->bytes + 24, format, size);
     p->window = id;
     p->name = atom;
     p->type = type;
     p->format = format;
     p->length = size + prior;
-    property_event(c, d, atom, 0);
+    property_event(owner, d, atom, 0);
     return 0;
 }
 
@@ -1073,7 +1174,8 @@ static unsigned get_property(const struct x_request *r, struct x_drawable *d)
     uint32_t atom = req32(r, 8), type = req32(r, 12);
     if (!atom_name(atom) || (type && !atom_name(type)))
         return X_BAD_ATOM;
-    struct x_property *property_value = property(c, req32(r, 4), atom, false);
+    struct x_client *owner = d ? client_for_window(d->id) : c;
+    struct x_property *property_value = property(owner, req32(r, 4), atom, false);
     if (!property_value) {
         reply(c, 0, 0);
         return 0;
@@ -1099,11 +1201,12 @@ static unsigned get_property(const struct x_request *r, struct x_drawable *d)
         write32(c, p + 8, property_value->type);
         write32(c, p + 12, after);
         write32(c, p + 16, size / (property_value->format / 8));
-        memcpy(p + 32, property_value->bytes + offset, size);
+        change_byte_order(c, p + 32, owner, property_value->bytes + offset,
+                          property_value->format, size);
     }
     if (r->detail && !after) {
         property_value->window = 0;
-        property_event(c, d, atom, 1);
+        property_event(owner, d, atom, 1);
     }
     return 0;
 }
@@ -1182,10 +1285,9 @@ static unsigned shape_request(const struct x_request *r)
         for (unsigned row = 0; row < d->height; ++row) {
             for (unsigned col = 0; col < d->width; ++col) {
                 int mx = (int)col - x, my = (int)row - y;
-                bool inside = mx >= 0 && my >= 0 && mask->pixels.count &&
-                    mx < (int)mask->width && my < (int)mask->height;
+                bool inside = mx >= 0 && my >= 0 && mx < (int)mask->width && my < (int)mask->height;
                 pixels[shape->first + row * d->width + col] =
-                    inside && pixels[mask->pixels.first + my * mask->width + mx];
+                    inside && drawable_pixel(mask, mx, my);
             }
         }
     }
@@ -1196,11 +1298,13 @@ static unsigned shape_request(const struct x_request *r)
 /* Protocol request lengths include the four-byte request header. */
 static const uint8_t minimum_lengths[128] = {
     [X_CREATE_WINDOW] = 32, [X_CHANGE_WINDOW_ATTRIBUTES] = 12,
-    [X_GET_WINDOW_ATTRIBUTES] = 8, [X_DESTROY_WINDOW] = 8, [X_MAP_WINDOW] = 8,
+    [X_GET_WINDOW_ATTRIBUTES] = 8, [X_DESTROY_WINDOW] = 8, [X_REPARENT_WINDOW] = 16, [X_MAP_WINDOW] = 8,
     [X_MAP_SUBWINDOWS] = 8, [X_UNMAP_WINDOW] = 8, [X_CONFIGURE_WINDOW] = 12,
     [X_GET_GEOMETRY] = 8, [X_QUERY_TREE] = 8,
     [X_INTERN_ATOM] = 8, [X_GET_ATOM_NAME] = 8, [X_CHANGE_PROPERTY] = 24,
-    [X_DELETE_PROPERTY] = 12, [X_GET_PROPERTY] = 24, [X_GRAB_BUTTON] = 24,
+    [X_DELETE_PROPERTY] = 12, [X_GET_PROPERTY] = 24,
+    [X_SET_SELECTION_OWNER] = 16, [X_GET_SELECTION_OWNER] = 8, [X_CONVERT_SELECTION] = 24,
+    [X_SEND_EVENT] = 44, [X_GRAB_BUTTON] = 24,
     [X_UNGRAB_BUTTON] = 12, [X_QUERY_POINTER] = 8,
     [X_TRANSLATE_COORDINATES] = 16, [X_SET_INPUT_FOCUS] = 12,
     [X_GET_INPUT_FOCUS] = 4, [X_QUERY_KEYMAP] = 4,
@@ -1208,7 +1312,7 @@ static const uint8_t minimum_lengths[128] = {
     [X_QUERY_TEXT_EXTENTS] = 8, [X_LIST_FONTS] = 8, [X_LIST_FONTS_WITH_INFO] = 8,
     [X_CREATE_PIXMAP] = 16, [X_FREE_PIXMAP] = 8, [X_CREATE_GC] = 16,
     [X_CHANGE_GC] = 12, [X_SET_CLIP_RECTANGLES] = 12, [X_FREE_GC] = 8,
-    [X_CLEAR_AREA] = 16, [X_COPY_AREA] = 28,
+    [X_CLEAR_AREA] = 16, [X_COPY_AREA] = 28, [X_COPY_PLANE] = 32,
     [X_POLY_FILL_RECTANGLE] = 12, [X_POLY_FILL_ARC] = 12, [X_PUT_IMAGE] = 24,
     [X_POLY_LINE] = 12, [X_POLY_SEGMENT] = 12, [X_POLY_RECTANGLE] = 12,
     [X_POLY_TEXT8] = 16, [X_POLY_TEXT16] = 16, [X_IMAGE_TEXT8] = 16, [X_IMAGE_TEXT16] = 16,
@@ -1306,7 +1410,12 @@ static unsigned window_request(const struct x_request *r)
     struct x_client *c = r->client;
     uint32_t id = req32(r, 4);
     struct x_drawable *d = window(c, id);
-    if (!d && id != X_ROOT)
+    if (r->op >= X_CHANGE_PROPERTY && r->op <= X_GET_PROPERTY) {
+        struct x_client *owner = client_for_window(id);
+        if (owner)
+            d = window(owner, id);
+    }
+    if (!d && id != X_ROOT && !(id == X_SELECTION_WINDOW && r->op == X_CHANGE_PROPERTY))
         return X_BAD_WINDOW;
     if (r->op != X_CHANGE_WINDOW_ATTRIBUTES && r->op != X_CHANGE_PROPERTY &&
         r->op != X_CONFIGURE_WINDOW &&
@@ -1341,6 +1450,8 @@ static unsigned window_request(const struct x_request *r)
         if (d)
             destroy_window(c, d);
         return 0;
+    case X_REPARENT_WINDOW:
+        return reparent_window(r, d);
     case X_MAP_WINDOW:
         return !d || map_window(c, d) ? 0 : X_BAD_ALLOC;
     case X_MAP_SUBWINDOWS:
@@ -1383,10 +1494,11 @@ static unsigned window_request(const struct x_request *r)
         uint32_t atom = req32(r, 8);
         if (!atom_name(atom))
             return X_BAD_ATOM;
-        struct x_property *p = property(c, id, atom, false);
+        struct x_client *owner = d ? client_for_window(id) : c;
+        struct x_property *p = property(owner, id, atom, false);
         if (p) {
             p->window = 0;
-            property_event(c, d, atom, 1);
+            property_event(owner, d, atom, 1);
         }
         return 0;
     }
@@ -1430,8 +1542,8 @@ static unsigned window_request(const struct x_request *r)
     }
 }
 
-static void copy_exposure(struct x_client *c, uint32_t dest, struct rectangle rect,
-                          struct rectangle source)
+static void copy_exposure(struct x_client *c, unsigned opcode, uint32_t dest,
+                          struct rectangle rect, struct rectangle source)
 {
     struct rectangle copied = intersect(rect, source);
     struct rectangle missing[4] = {rect};
@@ -1453,7 +1565,7 @@ static void copy_exposure(struct x_client *c, uint32_t dest, struct rectangle re
         uint8_t *p = event(c, X_NO_EXPOSE);
         if (p) {
             write32(c, p + 4, dest);
-            p[10] = X_COPY_AREA;
+            p[10] = opcode;
         }
     }
     for (unsigned i = 0; i < count; ++i) {
@@ -1467,13 +1579,41 @@ static void copy_exposure(struct x_client *c, uint32_t dest, struct rectangle re
         write16(c, p + 12, r->right - r->left);
         write16(c, p + 14, r->bottom - r->top);
         write16(c, p + 18, count - i - 1);
-        p[20] = X_COPY_AREA;
+        p[20] = opcode;
     }
+}
+
+static unsigned fill_rectangles(const struct x_request *r, struct x_drawable *d,
+                                const struct x_gc *gc)
+{
+    if ((r->length - 12) % 8)
+        return X_BAD_LENGTH;
+    uint32_t mask = (1u << d->depth) - 1;
+    uint32_t color = gc->foreground & mask;
+    bool solid_copy = gc->function == 3 && (gc->plane_mask & mask) == mask;
+    for (unsigned off = 12; off < r->length; off += 8) {
+        int x = req_position(r, off), y = req_position(r, off + 2);
+        unsigned width = req16(r, off + 4), height = req16(r, off + 6);
+        struct rectangle rect = clipped(d, x, y, width, height);
+        if (empty_rectangle(rect) || (solid_copy && !d->pixel_bands && d->uniform == color))
+            continue;
+        if (solid_copy && !gc->clip_set && !d->clip_shape.count && !rect.left && !rect.top &&
+            rect.right == (int)d->width && rect.bottom == (int)d->height) {
+            d->pixel_bands = 0;
+            d->uniform = color;
+            continue;
+        }
+        fill_rectangle(d, gc, x, y, width, height);
+        if (backing_failed)
+            return X_BAD_ALLOC;
+    }
+    return 0;
 }
 
 static unsigned graphics_request(const struct x_request *r)
 {
     struct x_client *c = r->client;
+    backing_failed = false;
     uint32_t id = req32(r, 4);
     struct x_drawable *d = drawable(c, id);
     unsigned depth = d ? d->depth : 24;
@@ -1594,31 +1734,33 @@ static unsigned graphics_request(const struct x_request *r)
             height = (int)d->height - y;
         if (x <= 0 && y <= 0 && x + (int)width >= (int)d->width &&
             y + (int)height >= (int)d->height) {
-            d->pixels.count = 0;
+            d->pixel_bands = 0;
             d->uniform = d->background;
-        } else if (d->pixels.count || d->uniform != d->background) {
-            if (!ensure_pixels(d))
-                return X_BAD_ALLOC;
+        } else if (d->pixel_bands || d->uniform != d->background) {
             fill_rectangle(d, &gc, x, y, width, height);
         }
         invalidate(c, d);
+        if (backing_failed)
+            return X_BAD_ALLOC;
         if (r->detail && mapped(c, d))
             expose(c, d);
         return 0;
     }
-    case X_COPY_AREA: {
-        if (r->length != 28)
+    case X_COPY_AREA: case X_COPY_PLANE: {
+        if (r->length != minimum_lengths[r->op])
             return X_BAD_LENGTH;
+        bool copy_plane = r->op == X_COPY_PLANE;
+        uint32_t plane = copy_plane ? req32(r, 28) : 0;
         struct x_drawable *dest = drawable(c, req32(r, 8));
         struct x_gc *gc = graphics_context(c, req32(r, 12));
         if (!d || !dest)
             return X_BAD_DRAWABLE;
         if (!gc)
             return X_BAD_GC;
-        if (d->depth != dest->depth || gc->depth != dest->depth)
+        if ((!copy_plane && d->depth != dest->depth) || gc->depth != dest->depth)
             return X_BAD_MATCH;
-        if (!ensure_pixels(dest))
-            return X_BAD_ALLOC;
+        if (copy_plane && (!plane || (plane & (plane - 1)) || plane >= (1u << d->depth)))
+            return X_BAD_VALUE;
         int dx = req_position(r, 20), dy = req_position(r, 22);
         int sx = req_position(r, 16) - dx, sy = req_position(r, 18) - dy;
         struct rectangle rect = clipped(dest, dx, dy, req16(r, 24), req16(r, 26));
@@ -1629,17 +1771,20 @@ static unsigned graphics_request(const struct x_request *r)
             for (int i = rect.left; i < rect.right; ++i) {
                 int x = d == dest && sx < 0 ? rect.left + rect.right - i - 1 : i;
                 if (x + sx >= 0 && x + sx < (int)d->width) {
-                    unsigned color = d->pixels.count ?
-                        pixels[d->pixels.first + (y + sy) * d->width + x + sx] : d->uniform;
+                    unsigned color = drawable_pixel(d, x + sx, y + sy);
+                    if (copy_plane)
+                        color = color & plane ? gc->foreground : gc->background;
                     put_pixel(dest, gc, x, y, color);
                 }
             }
         }
+        invalidate(c, dest);
+        if (backing_failed)
+            return X_BAD_ALLOC;
         if (gc->graphics_exposures) {
             struct rectangle source = {-sx, -sy, (int)d->width - sx, (int)d->height - sy};
-            copy_exposure(c, dest->id, rect, source);
+            copy_exposure(c, r->op, dest->id, rect, source);
         }
-        invalidate(c, dest);
         return 0;
     }
     case X_POLY_TEXT8: case X_POLY_TEXT16: case X_IMAGE_TEXT8: case X_IMAGE_TEXT16:
@@ -1654,8 +1799,11 @@ static unsigned graphics_request(const struct x_request *r)
             return X_BAD_GC;
         if (gc->depth != d->depth)
             return X_BAD_MATCH;
-        if (!ensure_pixels(d))
-            return X_BAD_ALLOC;
+        if (r->op == X_POLY_FILL_RECTANGLE) {
+            unsigned error = fill_rectangles(r, d, gc);
+            invalidate(c, d);
+            return error;
+        }
         if (r->op >= X_POLY_LINE && r->op <= X_POLY_RECTANGLE) {
             unsigned error = outlines(r, d, gc);
             if (error)
@@ -1669,27 +1817,21 @@ static unsigned graphics_request(const struct x_request *r)
             if (error)
                 return error;
         } else {
-            bool arc = r->op == X_POLY_FILL_ARC;
-            unsigned step = arc ? 12 : 8;
-            if ((r->length - 12) % step)
+            if ((r->length - 12) % 12)
                 return X_BAD_LENGTH;
-            if (arc)
-                for (unsigned off = 12; off < r->length; off += step) {
-                    int angle = req_position(r, off + 10);
-                    if (angle > -360 * 64 && angle < 360 * 64)
-                        return X_BAD_IMPLEMENTATION;
-                }
-            for (unsigned off = 12; off < r->length; off += step) {
+            for (unsigned off = 12; off < r->length; off += 12) {
+                int angle = req_position(r, off + 10);
+                if (angle > -360 * 64 && angle < 360 * 64)
+                    return X_BAD_IMPLEMENTATION;
+            }
+            for (unsigned off = 12; off < r->length; off += 12) {
                 int x = req_position(r, off), y = req_position(r, off + 2);
                 unsigned width = req16(r, off + 4), height = req16(r, off + 6);
-                if (arc)
-                    fill_ellipse(d, gc, x, y, width, height);
-                else
-                    fill_rectangle(d, gc, x, y, width, height);
+                fill_ellipse(d, gc, x, y, width, height);
             }
         }
         invalidate(c, d);
-        return 0;
+        return backing_failed ? X_BAD_ALLOC : 0;
     }
     default:
         return X_BAD_REQUEST;
@@ -1903,6 +2045,8 @@ static unsigned dispatch(const struct x_request *r)
         return X_BAD_LENGTH;
     if (r->op == X_CREATE_WINDOW)
         return create_window(r);
+    if (r->op >= X_SET_SELECTION_OWNER && r->op <= X_SEND_EVENT)
+        return selection_request(r, minimum_lengths[r->op]);
     if ((r->op >= X_CHANGE_WINDOW_ATTRIBUTES && r->op <= X_UNMAP_WINDOW) ||
         r->op == X_CONFIGURE_WINDOW ||
         r->op == X_QUERY_TREE || (r->op >= X_CHANGE_PROPERTY && r->op <= X_GET_PROPERTY) ||
@@ -2045,8 +2189,7 @@ static void compose_window(struct x_client *c, struct x_drawable *d, int x, int 
     if (empty_rectangle(clip))
         return;
     for (int row = clip.top; row < clip.bottom; ++row) {
-        const unsigned *source = d->pixels.count ?
-            pixels + d->pixels.first + (row - y) * d->width : NULL;
+        const unsigned *source = pixel_row(d, row - y);
         unsigned *destination = tile + (row - first_row) * stride;
         for (int col = clip.left; col < clip.right; ++col) {
             unsigned index = (row - y) * d->width + col - x;
@@ -2168,7 +2311,8 @@ static void pointer_event(struct x_client *c, struct x_drawable *d, const solin_
     position(c, d, &x, &y);
     int root_x = x + input->x, root_y = y + input->y;
     unsigned select = X_MASK_POINTER_MOTION, kind = X_MOTION_NOTIFY, detail = 0;
-    unsigned buttons = x_button_mask(pointer_buttons);
+    /* A queued drag can precede a release already visible through QueryPointer. */
+    unsigned buttons = c->input_buttons;
     if (input->type == SOLIN_GUI_BUTTON) {
         detail = x_button(input->key);
         if (detail < 1 || detail > 3)
@@ -2176,11 +2320,11 @@ static void pointer_event(struct x_client *c, struct x_drawable *d, const solin_
         if (input->value == SOLIN_GUI_PRESS) {
             kind = X_BUTTON_PRESS;
             select = X_MASK_BUTTON_PRESS;
-            buttons &= ~(1u << (7 + detail));
+            c->input_buttons |= 1u << (7 + detail);
         } else {
             kind = X_BUTTON_RELEASE;
             select = X_MASK_BUTTON_RELEASE;
-            buttons |= 1u << (7 + detail);
+            c->input_buttons &= ~(1u << (7 + detail));
         }
     } else if (buttons) {
         select |= (1u << 13) | (buttons & 0x1f00);
@@ -2239,7 +2383,7 @@ static void keyboard_event(struct x_client *c, struct x_drawable *top,
         focus = top;
     int x, y;
     position(c, top, &x, &y);
-    unsigned state = input->y | x_button_mask(pointer_buttons);
+    unsigned state = input->y | c->input_buttons;
     struct x_drawable *start = descendant_at(c, focus, pointer_x, pointer_y);
     /* A repeated key produces an adjacent Release and Press with the same time. */
     unsigned first = input->value == SOLIN_GUI_PRESS ? X_KEY_PRESS : X_KEY_RELEASE;
@@ -2317,6 +2461,7 @@ static void update_windows(struct x_client *c)
 
 static void disconnect(struct x_client *c)
 {
+    release_selections(c, 0);
     if ((desktop_focus & ~X_RESOURCE_MASK) == c->base)
         desktop_focus = 0;
     for (unsigned i = 0; i < X_DRAWABLES; ++i)
@@ -2360,8 +2505,9 @@ int main(void)
     if (display_size(&screen) < 0 || !screen.width || !screen.height ||
         screen.width > SOLIN_DISPLAY_WIDTH || screen.height > SOLIN_DISPLAY_HEIGHT)
         return 1;
+    backing = user_alloc(X_BACKING_BYTES);
     pixels = user_alloc(X_PIXELS * sizeof(*pixels));
-    if (!pixels)
+    if (!backing || !pixels)
         return 1;
     const struct solin_sockaddr_in local = {SOLIN_AF_INET, X_PORT, X_LOOPBACK};
     long listener = socket(SOLIN_AF_INET, SOLIN_SOCK_STREAM, SOLIN_IPPROTO_TCP);
@@ -2373,6 +2519,7 @@ int main(void)
     for (unsigned i = 0; i < X_CLIENTS; ++i)
         clients[i].fd = -1;
     for (;;) {
+        poll_selections();
         bool active = false;
         for (unsigned i = 0; i < X_CLIENTS; ++i) {
             struct x_client *c = &clients[i];

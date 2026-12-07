@@ -31,7 +31,7 @@ RUN gcc -E -P -I/include -x assembler-with-cpp link.ld.S -o link.ld && \
     sh build-kcc.sh && \
     cp cc.c ld.c cc_*.h /programs/ && cp -r guest /programs/src && \
     mkdir -p /programs/user && \
-    cp start.S api.h stream.h window.h desktop.c editor.c terminal.c xserver.c xserver_font.h xserver_keymap.h desktop_font.h init.c sh.c core.c ed.c grep.c wc.c ls.c hello.c greet.c greet-file.c greet-web.c greet.manifest greet-web.svc greet-web.manifest greet-web.txt spin.c netstat.c ether.c ifconfig.c ping.c udp-echo.c udp-send.c tcp-echo.c tcp-send.c httpd.c fetch.c lookup.c netup.c dhcp.c pkg.c pkg-sign.c pkg-*.h svc.c svcd.c svc-*.h service*.h health.c http-client.h net-config.h dns.h tcp-tools.h http-tools.h http-server.h socket-tools.h udp-tools.h ipv4_text.h userland.units /programs/user/ && \
+    cp start.S api.h stream.h window.h desktop.c editor.c terminal.c xserver.c xserver_*.h desktop_*.h init.c sh.c core.c ed.c grep.c wc.c ls.c hello.c greet.c greet-file.c greet-web.c greet.manifest greet-web.svc greet-web.manifest greet-web.txt spin.c netstat.c ether.c ifconfig.c ping.c udp-echo.c udp-send.c tcp-echo.c tcp-send.c httpd.c fetch.c lookup.c netup.c dhcp.c pkg.c pkg-sign.c pkg-*.h svc.c svcd.c svc-*.h service*.h health.c http-client.h net-config.h dns.h tcp-tools.h http-tools.h http-server.h socket-tools.h udp-tools.h ipv4_text.h userland.units /programs/user/ && \
     cp -r guest /programs/user/
 
 # Ship the corresponding compiler sources and the same user-stage build recipe.
@@ -51,6 +51,7 @@ RUN gcc -std=gnu11 -O2 -Wall -Wextra -Werror -DSOLIN_IMAGE_TOOL -Ikernel -I/incl
 
 FROM disktool AS image
 COPY --chmod=755 tools/seed.sh /usr/local/bin/solin-seed
+COPY rootfs/etc/solin/apps/*.app tools/app-entries/*.app /usr/share/solin/app-entries/
 COPY tools/stock-v*.sha256 /usr/share/solin/
 COPY --from=user /programs/ /usr/share/solin/
 COPY --from=kernel /solin.elf /solin.elf

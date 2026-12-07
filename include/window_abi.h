@@ -4,6 +4,7 @@
 #define SOLIN_SYS_WINDOW 84
 #define SOLIN_WINDOW_MAX 3
 #define SOLIN_WINDOW_TITLE_MAX 32
+#define SOLIN_CLIPBOARD_TEXT_MAX 3072
 /* This pixel leaves the covered pixels visible. All other pixels are XRGB8888. */
 #define SOLIN_WINDOW_TRANSPARENT 0xff000000u
 
@@ -25,12 +26,43 @@ enum solin_window_operation {
     SOLIN_WINDOW_MANAGER_SEND,
     SOLIN_WINDOW_MANAGER_PLACE,
     SOLIN_WINDOW_MANAGER_RESIZE,
+    SOLIN_WINDOW_CLIPBOARD_COPY,   /* Window ID and solin_clipboard_text. */
+    SOLIN_WINDOW_CLIPBOARD_PASTE,  /* Window ID (zero for bridge) and solin_clipboard_text. */
+    SOLIN_WINDOW_CLIPBOARD_BRIDGE, /* Manager assigns a process as the session's X bridge. */
+    SOLIN_WINDOW_CLIPBOARD_STATE,  /* Selection and output solin_clipboard_state. */
+    SOLIN_WINDOW_CLIPBOARD_OWNER,  /* Selection, external ownership, unconditional clear. */
+    SOLIN_WINDOW_CLIPBOARD_RESULT, /* Bridge supplies a conversion for the pending token. */
 };
 
 enum solin_window_event_type {
     SOLIN_WINDOW_CLOSE = SOLIN_GUI_KEY + 1,
     SOLIN_WINDOW_FOCUS,
     SOLIN_WINDOW_RESIZE, /* x and y are the new content width and height. */
+    SOLIN_WINDOW_CLIPBOARD, /* key is the selection and value is the transfer token. */
+};
+
+enum solin_clipboard_selection {
+    SOLIN_CLIPBOARD_PRIMARY,
+    SOLIN_CLIPBOARD_TEXT,
+    SOLIN_CLIPBOARD_COUNT,
+};
+
+enum solin_clipboard_source {
+    SOLIN_CLIPBOARD_EMPTY,
+    SOLIN_CLIPBOARD_NATIVE,
+    SOLIN_CLIPBOARD_EXTERNAL,
+};
+
+enum { SOLIN_CLIPBOARD_PENDING = -4 };
+
+struct solin_clipboard_state {
+    unsigned source, owner, transfer, time;
+};
+
+struct solin_clipboard_text {
+    char *bytes;
+    /* A zero token starts a paste. A completion event supplies the token for a second read. */
+    unsigned length, selection, token;
 };
 
 enum solin_window_manager_event_type {

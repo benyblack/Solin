@@ -17,10 +17,20 @@ struct surface {
     struct solin_window_position position;
     struct solin_window_rect pending, damage;
     unsigned head, event_count, close_after;
+    unsigned clipboard_wait[SOLIN_CLIPBOARD_COUNT];
     solin_gui_event_t events[EVENT_CAPACITY];
 };
 
+struct clipboard {
+    struct solin_clipboard_state state;
+    unsigned completed, length;
+    char bytes[SOLIN_CLIPBOARD_TEXT_MAX];
+};
+
 static uint64_t manager;
+static uint64_t clipboard_bridge;
+static unsigned clipboard_serial;
+static struct clipboard clipboards[SOLIN_CLIPBOARD_COUNT];
 static unsigned *backing;
 static unsigned next_id;
 static struct surface surfaces[SOLIN_WINDOW_MAX];
@@ -50,15 +60,45 @@ static void remove_window(struct surface *surface)
         memset(surface, 0, sizeof(*surface));
 }
 
+static unsigned clipboard_token(void)
+{
+    if (!++clipboard_serial)
+        ++clipboard_serial;
+    return clipboard_serial;
+}
+
+static void clipboard_reset(struct clipboard *clipboard, unsigned source)
+{
+    clipboard->completed = 0;
+    clipboard->state = (struct solin_clipboard_state){
+        .source = source, .owner = clipboard_token(), .time = uptime_millis(),
+    };
+    clipboard->length = 0;
+}
+
+static void set_clipboard_bridge(uint64_t pid)
+{
+    if (clipboard_bridge == pid)
+        return;
+    clipboard_bridge = pid;
+    for (unsigned i = 0; i < SOLIN_CLIPBOARD_COUNT; ++i)
+        if (clipboards[i].state.source == SOLIN_CLIPBOARD_EXTERNAL)
+            clipboard_reset(&clipboards[i], SOLIN_CLIPBOARD_EMPTY);
+}
+
 void window_process_exit(uint64_t pid)
 {
     if (manager == pid) {
         manager = 0;
+        clipboard_bridge = 0;
+        memset(clipboards, 0, sizeof(clipboards));
         memset(surfaces, 0, sizeof(surfaces));
         pointer_buttons = 0;
         prefer_input = false;
         return;
     }
+    if (clipboard_bridge == pid)
+        set_clipboard_bridge(0);
     for (unsigned i = 0; i < SOLIN_WINDOW_MAX; ++i)
         if (surfaces[i].owner == pid && !surfaces[i].removed)
             remove_window(&surfaces[i]);
@@ -204,7 +244,7 @@ static long send_event(struct surface *surface, uintptr_t address)
     if (!user_range(address, sizeof(event), false))
         return SOLIN_DISPLAY_INVALID;
     memcpy(&event, (const void *)address, sizeof(event));
-    if (event.type == SOLIN_WINDOW_RESIZE)
+    if (event.type == SOLIN_WINDOW_RESIZE || event.type == SOLIN_WINDOW_CLIPBOARD)
         return SOLIN_DISPLAY_INVALID;
     if (event.type == SOLIN_WINDOW_CLOSE) {
         if (!surface->closing) {
@@ -234,6 +274,12 @@ static long send_event(struct surface *surface, uintptr_t address)
     return 0;
 }
 
+static bool clipboard_ready(const struct surface *surface, unsigned selection)
+{
+    unsigned token = surface->clipboard_wait[selection];
+    return token && token != clipboards[selection].state.transfer;
+}
+
 static long read_event(struct surface *surface, uintptr_t address, bool wait)
 {
     if (!user_range(address, sizeof(solin_gui_event_t), true))
@@ -255,7 +301,17 @@ static long read_event(struct surface *surface, uintptr_t address, bool wait)
         if (surface->close_after)
             --surface->close_after;
     } else {
-        return wait ? SOLIN_FD_BLOCKED : 0;
+        for (unsigned i = 0; i < SOLIN_CLIPBOARD_COUNT; ++i) {
+            if (!clipboard_ready(surface, i))
+                continue;
+            event.type = SOLIN_WINDOW_CLIPBOARD;
+            event.key = i;
+            event.value = surface->clipboard_wait[i];
+            surface->clipboard_wait[i] = 0;
+            break;
+        }
+        if (!event.type)
+            return wait ? SOLIN_FD_BLOCKED : 0;
     }
     memcpy((void *)address, &event, sizeof(event));
     return 1;
@@ -271,7 +327,9 @@ bool window_ready(uint64_t pid, unsigned long op, unsigned long id)
     if (op == SOLIN_WINDOW_EVENT) {
         struct surface *surface = find(id);
         return !surface || surface->owner != pid || surface->resized ||
-               surface->closing || surface->event_count;
+               surface->closing || surface->event_count ||
+               clipboard_ready(surface, SOLIN_CLIPBOARD_PRIMARY) ||
+               clipboard_ready(surface, SOLIN_CLIPBOARD_TEXT);
     }
 
     if (op != SOLIN_WINDOW_MANAGER_EVENT || manager != pid)
@@ -342,6 +400,52 @@ static long manage_event(uintptr_t address)
     return result ? result : SOLIN_FD_BLOCKED;
 }
 
+static long clipboard_text(unsigned long op, struct surface *surface, uintptr_t address)
+{
+    struct solin_clipboard_text text;
+    if (!user_range(address, sizeof(text), false))
+        return SOLIN_DISPLAY_INVALID;
+    memcpy(&text, (const void *)address, sizeof(text));
+    if (text.selection >= SOLIN_CLIPBOARD_COUNT || text.length > SOLIN_CLIPBOARD_TEXT_MAX)
+        return SOLIN_DISPLAY_INVALID;
+    struct clipboard *clipboard = &clipboards[text.selection];
+    if (op == SOLIN_WINDOW_CLIPBOARD_COPY || op == SOLIN_WINDOW_CLIPBOARD_RESULT) {
+        if (text.length && !user_range((uintptr_t)text.bytes, text.length, false))
+            return SOLIN_DISPLAY_INVALID;
+        if (op == SOLIN_WINDOW_CLIPBOARD_COPY) {
+            clipboard_reset(clipboard, SOLIN_CLIPBOARD_NATIVE);
+        } else {
+            if (!text.token || text.token != clipboard->state.transfer)
+                return SOLIN_DISPLAY_UNAVAILABLE;
+            clipboard->completed = text.token;
+            clipboard->state.transfer = 0;
+        }
+        if (text.length)
+            memcpy(clipboard->bytes, text.bytes, text.length);
+        clipboard->length = text.length;
+        return text.length;
+    }
+    if (text.length && !user_range((uintptr_t)text.bytes, text.length, true))
+        return SOLIN_DISPLAY_INVALID;
+    if (text.token) {
+        if (clipboard->state.source != SOLIN_CLIPBOARD_EXTERNAL ||
+            text.token != clipboard->completed)
+            return SOLIN_DISPLAY_UNAVAILABLE;
+    } else if (clipboard->state.source == SOLIN_CLIPBOARD_EXTERNAL) {
+        if (!surface)
+            return SOLIN_DISPLAY_UNAVAILABLE;
+        if (!clipboard->state.transfer)
+            clipboard->state.transfer = clipboard_token();
+        surface->clipboard_wait[text.selection] = clipboard->state.transfer;
+        return SOLIN_CLIPBOARD_PENDING;
+    }
+    if (clipboard->length > text.length)
+        return SOLIN_DISPLAY_INVALID;
+    if (clipboard->length)
+        memcpy(text.bytes, clipboard->bytes, clipboard->length);
+    return clipboard->length;
+}
+
 long window_syscall(unsigned long op, unsigned long id, unsigned long a0, unsigned long a1)
 {
     uint64_t pid = process_current_pid();
@@ -363,6 +467,28 @@ long window_syscall(unsigned long op, unsigned long id, unsigned long a0, unsign
         return open_window(pid, a0, a1);
     if (op == SOLIN_WINDOW_MANAGER_EVENT)
         return manager == pid ? manage_event(a0) : SOLIN_DISPLAY_INVALID;
+    if (op == SOLIN_WINDOW_CLIPBOARD_BRIDGE) {
+        if (manager != pid)
+            return SOLIN_DISPLAY_INVALID;
+        set_clipboard_bridge(a0);
+        return 0;
+    }
+    if (op == SOLIN_WINDOW_CLIPBOARD_STATE || op == SOLIN_WINDOW_CLIPBOARD_OWNER) {
+        if (pid != clipboard_bridge || id >= SOLIN_CLIPBOARD_COUNT)
+            return SOLIN_DISPLAY_INVALID;
+        struct clipboard *clipboard = &clipboards[id];
+        if (op == SOLIN_WINDOW_CLIPBOARD_OWNER) {
+            if (a0 || a1 || clipboard->state.source == SOLIN_CLIPBOARD_EXTERNAL)
+                clipboard_reset(clipboard, a0 ? SOLIN_CLIPBOARD_EXTERNAL : SOLIN_CLIPBOARD_EMPTY);
+            return 0;
+        }
+        if (!user_range(a0, sizeof(clipboard->state), true))
+            return SOLIN_DISPLAY_INVALID;
+        memcpy((void *)a0, &clipboard->state, sizeof(clipboard->state));
+        return 0;
+    }
+    if (op == SOLIN_WINDOW_CLIPBOARD_RESULT || (op == SOLIN_WINDOW_CLIPBOARD_PASTE && !id))
+        return pid == clipboard_bridge ? clipboard_text(op, NULL, a0) : SOLIN_DISPLAY_INVALID;
 
     struct surface *surface = find(id);
     if (!surface)
@@ -385,6 +511,8 @@ long window_syscall(unsigned long op, unsigned long id, unsigned long a0, unsign
     if (surface->owner != pid)
         return SOLIN_DISPLAY_INVALID;
     switch (op) {
+    case SOLIN_WINDOW_CLIPBOARD_COPY: case SOLIN_WINDOW_CLIPBOARD_PASTE:
+        return clipboard_text(op, surface, a0);
     case SOLIN_WINDOW_PRESENT:
         return transfer_pixels(surface, a0, false, a1 != 0);
     case SOLIN_WINDOW_EVENT:

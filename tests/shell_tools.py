@@ -43,7 +43,7 @@ class Console:
 
 
 @contextmanager
-def boot(volume, *, peer=None, link=None, lan=None, capture=False, hard_poweroff=False):
+def boot(volume, *, peer=None, link=None, lan=None, capture=False, hard_poweroff=False, startup_timeout=15):
     name = "solin-test-" + uuid.uuid4().hex
     command = ["docker", "run", "--rm", "-i", "--name", name, "--network",
                "container:" + lan if lan else "none", "-v", volume + ":/data"]
@@ -64,7 +64,7 @@ def boot(volume, *, peer=None, link=None, lan=None, capture=False, hard_poweroff
     )
     console = Console(vm)
     try:
-        console.startup = console.until()
+        console.startup = console.until(timeout=startup_timeout)
         assert "Storage unavailable" not in console.startup, console.startup
         yield console
         if hard_poweroff:

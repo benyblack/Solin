@@ -153,7 +153,7 @@ def wait_frame(viewer, predicate, output, label, timeout=15):
 def build_guest(disk):
     # The desktop is an optional application, like svcd; the boot record tracks
     # the core tools. Activate its guest-built executable on the same disk.
-    with boot(disk) as sh:
+    with boot(disk, startup_timeout=90) as sh:
         assert "desktop" not in sh("ps").split()
         report = sh("build-kernel", timeout=300)
         assert report.splitlines()[-1] == "ld /kbuild/solin.elf", report
@@ -167,7 +167,7 @@ def build_guest(disk):
         install(sh, "/kbuild/solin.elf")
         for app in hashes:
             assert sh(f"mv /ubuild/bin/{app} /bin/{app}") == ""
-    with boot(disk) as sh:
+    with boot(disk, startup_timeout=90) as sh:
         assert "Booting trial release." in sh.startup, sh.startup
         for app, digest in hashes.items():
             assert sh(f"pkg digest /bin/{app}") == digest, app

@@ -3,6 +3,23 @@ set -eu
 disk=$1
 mode=${2:-fresh}
 files=/usr/share/solin
+# User-edited registrations survive upgrades and repeated installs.
+register_app() {
+    for directory in /etc /etc/solin /etc/solin/apps; do
+        if disktool extract "$disk" "$directory" >/dev/null; then
+            echo "Preserved existing $directory file; skipping application registration." >&2
+            return 0
+        else
+            [ "$?" = 3 ] || return 1
+        fi
+        disktool mkdir "$disk" "$directory"
+    done
+    disktool source "$disk" "/etc/solin/apps/$1.app" "$files/app-entries/$1.app"
+}
+if [ "$mode" = register-app ]; then
+    register_app "${3:?missing app id}"
+    exit
+fi
 # Refresh stock inputs by content, leaving edited files and deletions alone.
 upgrade_stock() (
     old=$(mktemp)
@@ -79,9 +96,18 @@ if disktool extract "$disk" /etc >/dev/null; then
 else
     [ "$?" = 3 ] || exit 1
     disktool mkdir "$disk" /etc
+    register_app files
+    register_app terminal
+    for app in xeyes xmessage xterm xedit; do
+        if disktool extract "$disk" "/bin/$app" >/dev/null; then
+            register_app "$app"
+        else
+            [ "$?" = 3 ] || exit 1
+        fi
+    done
 fi
 case "$mode" in
-stock-v[3-9]|stock-v1[0-9])
+stock-v[3-9]|stock-v1[0-9]|stock-v20)
     upgrade_stock
     # Release 3 had core.elf but did not yet expose its release-install alias.
     if [ "$mode" = stock-v3 ]; then

@@ -1,11 +1,12 @@
 #include "window.h"
+#include "desktop_apps.h"
 #include "desktop_font.h"
 #include <stddef.h>
 
 enum {
     WIDTH = SOLIN_DISPLAY_WIDTH, HEIGHT = SOLIN_DISPLAY_HEIGHT,
     BAND = 128, BAR = 68, TITLE_HEIGHT = 22, CURSOR_SIZE = 16, MIN_FRAME_WIDTH = 52,
-    RESIZE_MARGIN = 4,
+    RESIZE_MARGIN = 4, MENU_ROWS = 12, MENU_ROW_HEIGHT = 24, MENU_WIDTH = 208,
 };
 
 enum resize_edge { WEST = 1, EAST = 2, NORTH = 4, SOUTH = 8 };
@@ -19,6 +20,8 @@ enum color {
 enum application { EDITOR, TERMINAL, XSERVER, XEYES, APP_COUNT };
 
 struct rect { int x, y, w, h; };
+
+static const struct rect applications_button = {231, 51, 114, 16};
 
 static const struct {
     const char *path, *title, *label;
@@ -46,6 +49,15 @@ static struct desktop {
     unsigned resize_edges;
     bool xeyes_available;
     long children[APP_COUNT];
+    bool menu_open, menu_more, menu_error;
+    unsigned menu_start, menu_count;
+    int menu_selection;
+    struct {
+        char entry[SOLIN_COMPONENT_MAX];
+        char label[DESKTOP_APP_NAME_MAX];
+    } menu[MENU_ROWS];
+    unsigned alt_keys, switch_count, switch_index, switch_order[SOLIN_WINDOW_MAX];
+    bool switch_tab;
     int mouse_x, mouse_y, drag_dx, drag_dy;
     struct rect drag_frame;
     int drag_width;
@@ -96,15 +108,6 @@ static struct window *lookup(struct desktop *d, unsigned id)
         if (d->windows[i].id == id)
             return &d->windows[i];
     return NULL;
-}
-
-static bool equals(const char *a, const char *b)
-{
-    while (*a && *a == *b) {
-        ++a;
-        ++b;
-    }
-    return *a == *b;
 }
 
 static void fill(struct desktop *d, struct rect region, unsigned color)
@@ -173,12 +176,57 @@ static void draw_window(struct desktop *d, const struct window *w)
     window_call(SOLIN_WINDOW_MANAGER_PIXELS, w->id, (unsigned long)&request, 0);
 }
 
+static struct rect menu_row(unsigned index)
+{
+    return (struct rect){applications_button.x + 1, BAR + 1 + index * MENU_ROW_HEIGHT,
+                         MENU_WIDTH - 2, MENU_ROW_HEIGHT};
+}
+
+static struct rect menu_panel(const struct desktop *d)
+{
+    unsigned rows = max(1, d->menu_count);
+    if (d->menu_start || d->menu_more)
+        ++rows;
+    if (d->menu_error)
+        ++rows;
+    return (struct rect){applications_button.x, BAR, MENU_WIDTH, 2 + rows * MENU_ROW_HEIGHT};
+}
+
+static void draw_menu(struct desktop *d)
+{
+    if (!d->menu_open)
+        return;
+    struct rect panel = menu_panel(d);
+    fill(d, panel, EDGE);
+    fill(d, (struct rect){panel.x + 1, panel.y + 1, panel.w - 2, panel.h - 2}, LAUNCHER);
+    for (unsigned i = 0; i < d->menu_count; ++i) {
+        struct rect row = menu_row(i);
+        if ((int)i == d->menu_selection)
+            fill(d, row, ACCENT);
+        label(d, row.x + 10, row.y + 8, d->menu[i].label, 1, PAPER, DESKTOP_APP_NAME_MAX - 1);
+    }
+    if (!d->menu_count)
+        label(d, panel.x + 11, BAR + 9, "No applications installed", 1, HINT, 31);
+    struct rect footer = menu_row(max(1, d->menu_count));
+    if (d->menu_start || d->menu_more) {
+        if (d->menu_start)
+            label(d, footer.x + 10, footer.y + 8, "< Previous", 1, PAPER, 15);
+        if (d->menu_more)
+            label(d, footer.x + 149, footer.y + 8, "Next >", 1, PAPER, 10);
+        footer.y += MENU_ROW_HEIGHT;
+    }
+    if (d->menu_error)
+        label(d, footer.x + 10, footer.y + 8, "Application could not start", 1, PAPER, 31);
+}
+
 static void draw(struct desktop *d)
 {
     fill(d, (struct rect){0, 0, WIDTH, HEIGHT}, BACKGROUND);
     fill(d, (struct rect){0, 0, WIDTH, BAR}, HEADER);
     fill(d, (struct rect){16, 22, 4, 33}, HINT);
     label(d, 31, 28, "Hello from Solin", 3, PAPER, 30);
+    fill(d, applications_button, d->menu_open ? ACCENT : LAUNCHER);
+    label(d, applications_button.x + 9, applications_button.y + 5, "Applications", 1, PAPER, 12);
     for (unsigned i = 0; i < APP_COUNT; ++i) {
         struct rect r = apps[i].button;
         if (r.w && (i != XEYES || d->xeyes_available)) {
@@ -188,6 +236,7 @@ static void draw(struct desktop *d)
     }
     for (unsigned i = 0; i < d->count; ++i)
         draw_window(d, &d->windows[i]);
+    draw_menu(d);
     draw_pointer(d);
 }
 
@@ -310,10 +359,10 @@ static bool add(struct desktop *d, const struct solin_window_manager_event *even
 
     struct rect frame = {341, 219, max(MIN_FRAME_WIDTH, w->width + 2),
                          window->height + TITLE_HEIGHT + 1};
-    if (equals(w->title, apps[EDITOR].title)) {
+    if (!strcmp(w->title, apps[EDITOR].title)) {
         frame.x = -1;
         frame.y = BAR;
-    } else if (equals(w->title, apps[TERMINAL].title)) {
+    } else if (!strcmp(w->title, apps[TERMINAL].title)) {
         frame.x = 85;
         frame.y = 130;
     } else {
@@ -360,13 +409,11 @@ static bool repaint_surface(struct desktop *d, unsigned id, struct solin_window_
 
 static void reap(struct desktop *d)
 {
-    for (unsigned i = 0; i < APP_COUNT; ++i) {
-        if (d->children[i] > 0) {
-            int status;
-            if (process_wait(d->children[i], &status, SOLIN_WAIT_NOHANG) != 0)
+    long child;
+    while ((child = process_wait(0, NULL, SOLIN_WAIT_NOHANG)) > 0)
+        for (unsigned i = 0; i < APP_COUNT; ++i)
+            if (d->children[i] == child)
                 d->children[i] = 0;
-        }
-    }
 }
 
 static bool launch(struct desktop *d, enum application app)
@@ -374,21 +421,119 @@ static bool launch(struct desktop *d, enum application app)
     const char *path = apps[app].path;
     if (app != XSERVER) {
         for (unsigned i = 0; i < d->count; ++i)
-            if (equals(d->windows[i].title, apps[app].title))
+            if (!strcmp(d->windows[i].title, apps[app].title))
                 return focus(d, d->windows[i].id);
     }
     if (d->children[app] > 0)
         return true;
-    if (app == XEYES && !launch(d, XSERVER))
-        return false;
+    if (app == XEYES) {
+        launch(d, XSERVER);
+        if (!d->children[XSERVER] || !desktop_xserver_ready()) {
+            print("desktop: X server unavailable.\n");
+            return true;
+        }
+    }
     const char *const args[] = {path, "-display", "127.0.0.1:0", "+shape"};
     const struct solin_spawn_options options = {-1, 1, 2, 0, 0};
     long pid = process_spawn(path, app == XEYES ? 4 : 1, args, &options);
-    if (pid > 0)
+    if (pid > 0) {
         d->children[app] = pid;
-    else if (app != XSERVER)
+        if (app == XSERVER)
+            window_call(SOLIN_WINDOW_CLIPBOARD_BRIDGE, 0, pid, 0);
+    } else if (app != XSERVER) {
         print("desktop: application could not start.\n");
+    }
     return true;
+}
+
+static bool next_application(unsigned *index, char entry[SOLIN_COMPONENT_MAX],
+                             struct desktop_app *app)
+{
+    while (dir_entry(DESKTOP_APPS_DIR, (*index)++, entry, SOLIN_COMPONENT_MAX) > 0)
+        if (desktop_app_read(entry, app))
+            return true;
+    return false;
+}
+
+static bool registered_x11(void)
+{
+    unsigned index = 0;
+    char entry[SOLIN_COMPONENT_MAX];
+    struct desktop_app app;
+    while (next_application(&index, entry, &app))
+        if (app.x11)
+            return true;
+    return false;
+}
+
+static bool menu_page(struct desktop *d, unsigned start)
+{
+    struct rect old = d->menu_open ? menu_panel(d) : (struct rect){0};
+    d->menu_open = true;
+    d->menu_start = start;
+    d->menu_count = 0;
+    d->menu_more = false;
+    d->menu_error = false;
+    d->menu_selection = -1;
+    unsigned index = 0, skip = start;
+    char entry[SOLIN_COMPONENT_MAX];
+    struct desktop_app app;
+    while (next_application(&index, entry, &app)) {
+        if (skip) {
+            --skip;
+            continue;
+        }
+        if (d->menu_count == MENU_ROWS) {
+            d->menu_more = true;
+            break;
+        }
+        memcpy(d->menu[d->menu_count].entry, entry, strlen(entry) + 1);
+        memcpy(d->menu[d->menu_count].label, app.name, strlen(app.name) + 1);
+        ++d->menu_count;
+    }
+    return repaint(d, cover(applications_button, menu_panel(d))) && repaint(d, old);
+}
+
+static bool close_menu(struct desktop *d)
+{
+    struct rect panel = menu_panel(d);
+    d->menu_open = false;
+    return repaint(d, cover(applications_button, panel));
+}
+
+static bool launch_registered(struct desktop *d, unsigned index)
+{
+    struct desktop_app app;
+    if (desktop_app_read(d->menu[index].entry, &app)) {
+        if (app.argc == 1)
+            for (unsigned shortcut = EDITOR; shortcut <= TERMINAL; ++shortcut)
+                if (!strcmp(app.argv[0], apps[shortcut].path))
+                    return close_menu(d) && launch(d, shortcut);
+        if (app.x11)
+            launch(d, XSERVER);
+        if ((!app.x11 || d->children[XSERVER]) && desktop_app_spawn(&app, NULL) > 0)
+            return close_menu(d);
+    }
+    d->menu_error = true;
+    return repaint(d, menu_panel(d));
+}
+
+static int menu_hit(const struct desktop *d, int x, int y)
+{
+    for (unsigned i = 0; i < d->menu_count; ++i)
+        if (contains(menu_row(i), x, y))
+            return i;
+    return -1;
+}
+
+static bool menu_select(struct desktop *d, int selection)
+{
+    if (selection == d->menu_selection)
+        return true;
+    int previous = d->menu_selection;
+    d->menu_selection = selection;
+    return (previous < 0 || repaint(d, menu_row(previous))) &&
+           (selection < 0 || repaint(d, menu_row(selection)));
 }
 
 static unsigned hit(struct desktop *d, int x, int y)
@@ -455,6 +600,23 @@ static bool pointer_button(struct desktop *d, solin_gui_event_t event)
         send_pointer(d, d->capture, event);
         return true;
     }
+    if (primary && contains(applications_button, event.x, event.y))
+        return d->menu_open ? close_menu(d) : menu_page(d, 0);
+    if (d->menu_open) {
+        if (!primary)
+            return true;
+        int selection = menu_hit(d, event.x, event.y);
+        if (selection >= 0)
+            return launch_registered(d, selection);
+        struct rect pages = menu_row(max(1, d->menu_count));
+        if (contains(pages, event.x, event.y)) {
+            if (event.x < pages.x + pages.w / 2 && d->menu_start)
+                return menu_page(d, d->menu_start - MENU_ROWS);
+            if (event.x >= pages.x + pages.w / 2 && d->menu_more)
+                return menu_page(d, d->menu_start + MENU_ROWS);
+        }
+        return contains(menu_panel(d), event.x, event.y) || close_menu(d);
+    }
     unsigned id = hit(d, event.x, event.y);
     if (!id && primary) {
         for (unsigned i = 0; i < APP_COUNT; ++i)
@@ -489,22 +651,101 @@ static bool pointer_button(struct desktop *d, solin_gui_event_t event)
     return true;
 }
 
-static bool executable(const char *path)
+static bool menu_key(struct desktop *d, solin_gui_event_t event)
 {
-    struct solin_file_info info;
-    return file_stat(path, &info, SOLIN_FILE_SELF) >= 0 && info.kind == SOLIN_FILE_EXECUTABLE;
+    if (event.value == SOLIN_GUI_RELEASE)
+        return true;
+    switch (event.key) {
+    case SOLIN_GUI_ESCAPE:
+        return close_menu(d);
+    case SOLIN_GUI_UP:
+        return menu_select(d, d->menu_selection > 0 ? d->menu_selection - 1 : (int)d->menu_count - 1);
+    case SOLIN_GUI_DOWN:
+        return menu_select(d, d->menu_selection + 1 < (int)d->menu_count ? d->menu_selection + 1 :
+                           (d->menu_count ? 0 : -1));
+    case SOLIN_GUI_LEFT:
+        return !d->menu_start || menu_page(d, d->menu_start - MENU_ROWS);
+    case SOLIN_GUI_RIGHT:
+        return !d->menu_more || menu_page(d, d->menu_start + MENU_ROWS);
+    case '\n':
+        return event.value != SOLIN_GUI_PRESS || d->menu_selection < 0 ||
+               launch_registered(d, d->menu_selection);
+    }
+    return true;
+}
+
+static bool switch_window(struct desktop *d, bool reverse)
+{
+    if (!d->switch_count) {
+        if (d->count < 2 && (d->focused || !d->count))
+            return true;
+        d->switch_count = d->count;
+        d->switch_index = reverse ? 0 : d->count - 1;
+        /* Raising each selection changes the stack. Keep the original order
+           until Alt is released so repeated Tab reaches every window. */
+        for (unsigned i = 0; i < d->count; ++i) {
+            unsigned id = d->windows[d->count - 1 - i].id;
+            d->switch_order[i] = id;
+            if (id == d->focused)
+                d->switch_index = i;
+        }
+    }
+    for (unsigned i = 0; i < d->switch_count; ++i) {
+        unsigned step = reverse ? d->switch_count - 1 : 1;
+        d->switch_index = (d->switch_index + step) % d->switch_count;
+        unsigned id = d->switch_order[d->switch_index];
+        if (lookup(d, id))
+            return focus(d, id);
+    }
+    return true;
+}
+
+static bool desktop_key(struct desktop *d, solin_gui_event_t event)
+{
+    enum { KEY_LEFT_ALT = 56, KEY_RIGHT_ALT = 100 };
+    if (event.x == KEY_LEFT_ALT || event.x == KEY_RIGHT_ALT) {
+        unsigned bit = event.x == KEY_LEFT_ALT ? 1 : 2;
+        if (event.value == SOLIN_GUI_RELEASE) {
+            bool switching = d->switch_count != 0;
+            d->alt_keys &= ~bit;
+            if (!d->alt_keys)
+                d->switch_count = 0;
+            if (switching)
+                return true;
+        } else {
+            d->alt_keys |= bit;
+        }
+    }
+    if (event.key == '\t') {
+        if (event.value == SOLIN_GUI_RELEASE && d->switch_tab) {
+            d->switch_tab = false;
+            return true;
+        }
+        if (event.value != SOLIN_GUI_RELEASE && (event.y & SOLIN_GUI_MOD_ALT)) {
+            d->switch_tab = true;
+            return (!d->menu_open || close_menu(d)) &&
+                   switch_window(d, event.y & SOLIN_GUI_MOD_SHIFT);
+        }
+        /* Alt may be released while Tab is still repeating. */
+        if (d->switch_tab)
+            return true;
+    }
+    if (d->menu_open)
+        return menu_key(d, event);
+    send(d->focused, event);
+    return true;
 }
 
 static bool hardware(struct desktop *d, solin_gui_event_t event)
 {
-    if (event.type == SOLIN_GUI_KEY) {
-        send(d->focused, event);
-        return true;
-    }
+    if (event.type == SOLIN_GUI_KEY)
+        return desktop_key(d, event);
     if (!move_pointer(d, event.x, event.y))
         return false;
     if (event.type == SOLIN_GUI_BUTTON)
         return pointer_button(d, event);
+    if (d->menu_open)
+        return menu_select(d, menu_hit(d, event.x, event.y));
     if (!d->dragged) {
         unsigned id = d->capture ? d->capture : hit(d, event.x, event.y);
         const struct window *w = lookup(d, id);
@@ -526,8 +767,9 @@ int main(void)
         print("desktop: out of memory.\n");
         return 1;
     }
-    d->xeyes_available = executable(apps[XEYES].path);
-    bool xserver_available = d->xeyes_available || executable("/bin/xmessage") || executable("/bin/xterm");
+    d->xeyes_available = desktop_app_executable(apps[XEYES].path);
+    bool xserver_available = d->xeyes_available || desktop_app_executable("/bin/xmessage") ||
+                             desktop_app_executable("/bin/xterm") || registered_x11();
     if (!repaint(d, (struct rect){0, 0, WIDTH, HEIGHT}) || !launch(d, EDITOR) ||
         (xserver_available && !launch(d, XSERVER)))
         return 1;

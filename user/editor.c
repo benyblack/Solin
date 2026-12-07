@@ -1,7 +1,9 @@
 #include "window.h"
+#include "desktop_apps.h"
 #include "desktop_font.h"
 #include <stdbool.h>
 #include <stddef.h>
+#include <string.h>
 
 enum {
     WIDTH = SOLIN_DISPLAY_WIDTH, TOP = 90, HEIGHT = SOLIN_DISPLAY_HEIGHT - TOP,
@@ -21,8 +23,8 @@ enum color {
 };
 
 enum focus {
-    FILES, OPEN, UP, PREVIOUS, NEXT, NEW, EDITOR, SAVE, REVERT, MAIN_FOCUS_COUNT,
-    NAME = MAIN_FOCUS_COUNT, CREATE, CANCEL, FOCUS_COUNT,
+    FILES, OPEN, OPEN_WITH, UP, PREVIOUS, NEXT, NEW, EDITOR, SAVE, REVERT, MAIN_FOCUS_COUNT,
+    NAME = MAIN_FOCUS_COUNT, CREATE, CANCEL, CHOOSE_EDITOR, CHOOSE_XEDIT, CHOOSE_CANCEL, FOCUS_COUNT,
 };
 
 struct rect {
@@ -32,11 +34,14 @@ struct rect {
 static const struct rect controls[FOCUS_COUNT] = {
     [FILES] = {23, LIST_Y, 190, LIST_ROWS * LIST_STEP},
     [OPEN] = {24, 396, 80, 28}, [UP] = {162, 102, 48, 28},
+    [OPEN_WITH] = {92, 102, 65, 28},
     [PREVIOUS] = {135, 396, 34, 28}, [NEXT] = {176, 396, 34, 28},
     [NEW] = {487, 102, 52, 28}, [SAVE] = {550, 102, 58, 28},
     [EDITOR] = {243, 173, 370, 249}, [REVERT] = {393, 102, 83, 28},
     [NAME] = {126, 223, 388, 36}, [CREATE] = {417, 280, 97, 30},
     [CANCEL] = {312, 280, 94, 30},
+    [CHOOSE_EDITOR] = {126, 234, 117, 30}, [CHOOSE_XEDIT] = {255, 234, 117, 30},
+    [CHOOSE_CANCEL] = {397, 234, 117, 30},
 };
 
 struct editor {
@@ -51,11 +56,14 @@ struct editor {
     char document[SOLIN_PATH_MAX];
     char *text, *saved, *scratch;
     unsigned *line_starts;
-    unsigned size, saved_size, caret, line_count, first_line, first_column;
-    bool dirty;
+    unsigned size, saved_size, caret, anchor, line_count, first_line, first_column;
+    bool dirty, selecting;
+    unsigned paste_selection;
+    bool paste_pending;
 
     enum focus focus;
     bool naming;
+    bool xedit_available;
     char name[SOLIN_COMPONENT_MAX];
     unsigned name_size;
     const char *status;
@@ -101,7 +109,9 @@ static struct rect control_rect(const struct editor *d, enum focus control)
     case OPEN: case PREVIOUS: case NEXT: r.y += dy; break;
     case NEW: case SAVE: case REVERT: r.x += dx; break;
     case EDITOR: r.w += dx; r.h += dy; break;
-    case NAME: case CREATE: case CANCEL: r.x += dx / 2; r.y += dy / 2; break;
+    case NAME: case CREATE: case CANCEL:
+    case CHOOSE_EDITOR: case CHOOSE_XEDIT: case CHOOSE_CANCEL:
+        r.x += dx / 2; r.y += dy / 2; break;
     default: break;
     }
     return r;
@@ -186,6 +196,9 @@ static bool enabled(const struct editor *d, enum focus control)
     switch (control) {
     case FILES:
     case OPEN: return d->row_count != 0;
+    case OPEN_WITH:
+        return d->selected < d->row_count && d->rows[d->selected].kind == SOLIN_FILE_DATA;
+    case CHOOSE_XEDIT: return d->xedit_available;
     case UP: return d->directory[1] != 0;
     case PREVIOUS: return d->first_entry != 0;
     case NEXT: return d->more;
@@ -205,8 +218,10 @@ static void button(struct editor *d, enum focus control, const char *title, bool
     border(d, r, focus ? 2 : 1, focus || (primary && active) ? ACCENT : EDGE);
     if (focus && primary && active)
         border(d, (struct rect){r.x + 3, r.y + 3, r.w - 6, r.h - 6}, 1, PAPER);
-    label(d, r.x + (r.w - (int)length(title) * CELL) / 2 + 1, r.y + (r.h - 14) / 2,
-          title, SCALE, active && primary ? PAPER : active ? INK : MUTED, 10);
+    int scale = control == OPEN_WITH ? 1 : SCALE;
+    int text_width = (int)length(title) * (GLYPH_WIDTH + 1) * scale;
+    label(d, r.x + (r.w - text_width) / 2 + 1, r.y + (r.h - GLYPH_HEIGHT * scale) / 2,
+          title, scale, active && primary ? PAPER : active ? INK : MUTED, 10);
 }
 
 static void folder_icon(struct editor *d, int x, int y)
@@ -233,6 +248,7 @@ static void draw_files(struct editor *d)
     fill(d, panel, PAPER);
     border(d, panel, 1, EDGE);
     label(d, 27, 109, "Files", SCALE, INK, 5);
+    button(d, OPEN_WITH, "Open With", false);
     button(d, UP, "Up", false);
     fill(d, (struct rect){24, 138, 188, 31}, FIELD);
     label(d, 30, 147, d->directory, SCALE, MUTED, 14);
@@ -328,6 +344,16 @@ static unsigned character_at(const struct editor *d, unsigned line, unsigned col
     return at;
 }
 
+static unsigned selection_start(const struct editor *d)
+{
+    return min(d->caret, d->anchor);
+}
+
+static unsigned selection_end(const struct editor *d)
+{
+    return max(d->caret, d->anchor);
+}
+
 static void follow_caret(struct editor *d)
 {
     unsigned line = line_at(d, d->caret);
@@ -359,6 +385,7 @@ static void draw_document(struct editor *d)
     }
 
     unsigned caret_line = line_at(d, d->caret);
+    unsigned start = selection_start(d), finish = selection_end(d);
     for (unsigned i = 0; i < text_rows(d) && d->first_line + i < d->line_count; ++i) {
         int y = TEXT_Y + (int)i * TEXT_STEP;
         if (y + 16 <= d->clip.y || y >= d->clip.y + d->clip.h)
@@ -368,11 +395,17 @@ static void draw_document(struct editor *d)
         unsigned end = line_end(d, line);
         if (d->focus == EDITOR && caret_line == line)
             fill(d, (struct rect){245, y - 2, d->width - 274, 18}, FIELD);
-        for (unsigned j = 0; at < end && j < text_columns(d); ++j) {
+        unsigned j = 0;
+        for (; at < end && j < text_columns(d); ++j) {
             unsigned char c = d->text[at];
+            if (at >= start && at < finish)
+                fill(d, (struct rect){TEXT_X + (int)j * CELL, y - 2, CELL, 18}, TINT);
             glyph(d, TEXT_X + (int)j * CELL, y, c == '\t' ? ' ' : c, SCALE, INK);
             at = next_character(d, at);
         }
+        if (at == end && j < text_columns(d) && line + 1 < d->line_count &&
+            at >= start && at < finish && column_at(d, line, end) >= d->first_column)
+            fill(d, (struct rect){TEXT_X + (int)j * CELL, y - 2, CELL, 18}, TINT);
         if (d->focus == EDITOR && caret_line == line) {
             unsigned col = column_at(d, line, d->caret) - d->first_column;
             fill(d, (struct rect){TEXT_X + (int)col * CELL - 2, y - 1, 2, 16}, ACCENT);
@@ -419,6 +452,25 @@ static void draw_dialog(struct editor *d)
     button(d, CREATE, "Create", true);
 }
 
+static bool choosing_app(const struct editor *d)
+{
+    return d->focus >= CHOOSE_EDITOR;
+}
+
+static void draw_open_with(struct editor *d)
+{
+    struct rect first = control_rect(d, CHOOSE_EDITOR);
+    struct rect dialog = {first.x - 17, first.y - 72, 422, 122};
+    fill(d, (struct rect){dialog.x + 6, dialog.y + 7, dialog.w, dialog.h}, EDGE);
+    fill(d, dialog, PAPER);
+    border(d, dialog, 2, ACCENT);
+    label(d, first.x, dialog.y + 17, "Open With", SCALE, INK, 22);
+    label(d, first.x, dialog.y + 40, d->rows[d->selected].name, SCALE, MUTED, 32);
+    button(d, CHOOSE_EDITOR, "Editor", false);
+    button(d, CHOOSE_XEDIT, "xedit", false);
+    button(d, CHOOSE_CANCEL, "Cancel", false);
+}
+
 static void draw(struct editor *d)
 {
     fill(d, (struct rect){0, TOP, d->width, d->height}, BACKGROUND);
@@ -429,6 +481,8 @@ static void draw(struct editor *d)
           (d->width - 34) / CELL);
     if (d->naming)
         draw_dialog(d);
+    else if (choosing_app(d) && enabled(d, OPEN_WITH))
+        draw_open_with(d);
 }
 
 static bool repaint(struct editor *d)
@@ -522,6 +576,8 @@ static void resize(struct editor *d, unsigned width, unsigned height)
         d->first_entry = entry - d->selected;
         refresh(d);
     }
+    if (choosing_app(d) && !enabled(d, OPEN_WITH))
+        d->focus = FILES;
     follow_caret(d);
 }
 
@@ -531,7 +587,8 @@ static void set_document(struct editor *d, const char *path, unsigned size)
     copy(d->text, d->scratch, size);
     copy(d->saved, d->scratch, size);
     d->size = d->saved_size = size;
-    d->caret = d->first_line = d->first_column = 0;
+    d->caret = d->anchor = d->first_line = d->first_column = 0;
+    d->paste_pending = d->selecting = false;
     d->dirty = false;
     d->focus = EDITOR;
     index_lines(d);
@@ -580,6 +637,39 @@ static void open_selected(struct editor *d)
             set_document(d, path, (unsigned)size);
             say(d, "Opened file.", false);
         }
+    }
+}
+
+static void choose_app(struct editor *d)
+{
+    struct desktop_app app;
+    d->xedit_available = desktop_app_read("xedit.app", &app);
+    d->focus = CHOOSE_EDITOR;
+}
+
+static void launch_xedit(struct editor *d)
+{
+    char path[SOLIN_PATH_MAX];
+    struct solin_file_info_long info;
+    struct desktop_app app;
+    d->focus = OPEN_WITH;
+    if (!enabled(d, OPEN_WITH))
+        return;
+    if (!join_path(d->directory, d->rows[d->selected].name, path)) {
+        file_error(d, SOLIN_FILE_NAME_TOO_LONG);
+        return;
+    }
+    long result = file_stat_long(path, &info, SOLIN_FILE_SELF);
+    if (result < 0) {
+        refresh(d);
+        file_error(d, result);
+    } else if (info.kind != SOLIN_FILE_DATA) {
+        refresh(d);
+        say(d, "Choose a regular file.", true);
+    } else if (!desktop_app_read("xedit.app", &app) || desktop_app_spawn(&app, path) <= 0) {
+        say(d, "Could not open xedit.", true);
+    } else {
+        say(d, "Opened with xedit.", false);
     }
 }
 
@@ -637,7 +727,8 @@ static void revert(struct editor *d)
 {
     copy(d->text, d->saved, d->saved_size);
     d->size = d->saved_size;
-    d->caret = 0;
+    d->caret = d->anchor = 0;
+    d->paste_pending = d->selecting = false;
     d->dirty = false;
     d->focus = EDITOR;
     index_lines(d);
@@ -694,6 +785,7 @@ static void activate(struct editor *d)
     switch (d->focus) {
     case FILES:
     case OPEN: open_selected(d); break;
+    case OPEN_WITH: choose_app(d); break;
     case UP: go_up(d); break;
     case PREVIOUS: choose_page(d, false); break;
     case NEXT: choose_page(d, true); break;
@@ -703,6 +795,12 @@ static void activate(struct editor *d)
     case NAME:
     case CREATE: create(d); break;
     case CANCEL: cancel_new(d); break;
+    case CHOOSE_EDITOR:
+        d->focus = OPEN_WITH;
+        open_selected(d);
+        break;
+    case CHOOSE_XEDIT: launch_xedit(d); break;
+    case CHOOSE_CANCEL: d->focus = OPEN_WITH; break;
     default: break;
     }
 }
@@ -713,54 +811,146 @@ static void next_focus(struct editor *d)
         d->focus = d->focus == CANCEL ? NAME : d->focus + 1;
         return;
     }
+    if (choosing_app(d)) {
+        do {
+            d->focus = d->focus == CHOOSE_CANCEL ? CHOOSE_EDITOR : d->focus + 1;
+        } while (!enabled(d, d->focus));
+        return;
+    }
     do {
         d->focus = (d->focus + 1) % MAIN_FOCUS_COUNT;
     } while (!enabled(d, d->focus));
 }
 
-static bool edit(struct editor *d, unsigned key)
+static void replace_selection(struct editor *d, unsigned from, unsigned to,
+                               const char *text, unsigned size)
 {
-    unsigned caret = d->caret;
-    unsigned line = line_at(d, caret);
-    if (key == SOLIN_GUI_LEFT)
-        d->caret = previous_character(d, caret);
-    else if (key == SOLIN_GUI_RIGHT)
-        d->caret = next_character(d, caret);
-    else if (key == SOLIN_GUI_HOME)
+    if (size > TEXT_LIMIT - (d->size - (to - from))) {
+        say(d, "This editor supports files up to 48 KiB.", true);
+        return;
+    }
+    if (from != to || size) {
+        memmove(d->text + from + size, d->text + to, d->size - to);
+        if (size)
+            copy(d->text + from, text, size);
+        d->size = d->size - (to - from) + size;
+        d->caret = from + size;
+        if (d->caret && d->caret < d->size &&
+            d->text[d->caret - 1] == '\r' && d->text[d->caret] == '\n')
+            ++d->caret;
+        d->anchor = d->caret;
+        d->dirty = true;
+        index_lines(d);
+        follow_caret(d);
+        say(d, "Unsaved changes   Ctrl+S to save", false);
+    }
+}
+
+static bool copy_selection(struct editor *d, unsigned selection)
+{
+    unsigned from = selection_start(d), size = selection_end(d) - from;
+    if (!size || size > SOLIN_CLIPBOARD_TEXT_MAX)
+        return false;
+    return window_clipboard_copy(d->window, selection, d->text + from, size) >= 0;
+}
+
+static void paste(struct editor *d, unsigned selection, unsigned token)
+{
+    char text[SOLIN_CLIPBOARD_TEXT_MAX];
+    long size = window_clipboard_paste(d->window, selection, text, sizeof(text), token);
+    d->paste_pending = size == SOLIN_CLIPBOARD_PENDING;
+    d->paste_selection = selection;
+    if (d->paste_pending) {
+        say(d, "Reading clipboard...", false);
+        return;
+    }
+    if (size <= 0) {
+        say(d, "No clipboard text available.", true);
+        return;
+    }
+    for (long i = 0; i < size; ++i) {
+        unsigned char c = text[i];
+        if (c < ' ' && c != '\t' && c != '\n' && c != '\r') {
+            say(d, "The clipboard does not contain plain text.", true);
+            return;
+        }
+    }
+    replace_selection(d, selection_start(d), selection_end(d), text, size);
+}
+
+static bool move_caret(struct editor *d, unsigned key, bool extend)
+{
+    unsigned caret = d->caret, line = line_at(d, caret);
+    if (key == SOLIN_GUI_LEFT) {
+        d->caret = !extend && caret != d->anchor ? selection_start(d) :
+                   previous_character(d, caret);
+    } else if (key == SOLIN_GUI_RIGHT) {
+        d->caret = !extend && caret != d->anchor ? selection_end(d) :
+                   next_character(d, caret);
+    } else if (key == SOLIN_GUI_HOME) {
         d->caret = d->line_starts[line];
-    else if (key == SOLIN_GUI_END)
+    } else if (key == SOLIN_GUI_END) {
         d->caret = line_end(d, line);
-    else if (key == SOLIN_GUI_UP || key == SOLIN_GUI_DOWN) {
+    } else if (key == SOLIN_GUI_UP || key == SOLIN_GUI_DOWN) {
         int target = (int)line + (key == SOLIN_GUI_UP ? -1 : 1);
         if (target >= 0 && (unsigned)target < d->line_count)
             d->caret = character_at(d, target, column_at(d, line, caret));
-    } else if (key == '\b' || key == SOLIN_GUI_DELETE) {
-        unsigned from = key == '\b' ? previous_character(d, caret) : caret;
-        unsigned to = key == '\b' ? caret : next_character(d, caret);
-        if (from != to) {
-            copy(d->text + from, d->text + to, d->size - to);
-            d->size -= to - from;
-            d->caret = from;
-            d->dirty = true;
-            index_lines(d);
-        }
-    } else if ((key >= ' ' && key < 127) || key == '\n' || key == '\r') {
-        if (d->size == TEXT_LIMIT) {
-            say(d, "This editor supports files up to 48 KiB.", true);
-            return true;
-        }
-        for (unsigned i = d->size; i > caret; --i)
-            d->text[i] = d->text[i - 1];
-        d->text[d->caret++] = key == '\r' ? '\n' : (char)key;
-        ++d->size;
-        d->dirty = true;
-        index_lines(d);
-    } else
+    } else {
         return false;
-    if (d->dirty)
-        say(d, "Unsaved changes   Ctrl+S to save", false);
+    }
+    if (extend)
+        copy_selection(d, SOLIN_CLIPBOARD_PRIMARY);
+    else
+        d->anchor = d->caret;
     follow_caret(d);
     return true;
+}
+
+static bool edit(struct editor *d, unsigned key, unsigned modifiers)
+{
+    unsigned from = selection_start(d), to = selection_end(d);
+    if (modifiers & SOLIN_GUI_MOD_CONTROL) {
+        switch (key) {
+        case 1: /* Ctrl+A */
+            d->anchor = 0;
+            d->caret = d->size;
+            copy_selection(d, SOLIN_CLIPBOARD_PRIMARY);
+            follow_caret(d);
+            return true;
+        case 3: case 24: /* Ctrl+C and Ctrl+X */
+            if (from == to)
+                return false;
+            if (!copy_selection(d, SOLIN_CLIPBOARD_TEXT)) {
+                say(d, "Clipboard supports up to 3 KiB of text.", true);
+            } else if (key == 24) {
+                replace_selection(d, from, to, NULL, 0);
+            } else {
+                say(d, "Copied selected text.", false);
+            }
+            return true;
+        case 22: /* Ctrl+V */
+            paste(d, SOLIN_CLIPBOARD_TEXT, 0);
+            return true;
+        }
+    }
+    if (move_caret(d, key, modifiers & SOLIN_GUI_MOD_SHIFT))
+        return true;
+    if (key == '\b' || key == SOLIN_GUI_DELETE) {
+        if (from == to) {
+            if (key == '\b')
+                from = previous_character(d, from);
+            else
+                to = next_character(d, to);
+        }
+        replace_selection(d, from, to, NULL, 0);
+        return true;
+    }
+    if ((key >= ' ' && key < 127) || key == '\n' || key == '\r') {
+        char c = key == '\r' ? '\n' : (char)key;
+        replace_selection(d, from, to, &c, 1);
+        return true;
+    }
+    return false;
 }
 
 static bool type_name(struct editor *d, unsigned key)
@@ -780,20 +970,23 @@ static bool type_name(struct editor *d, unsigned key)
     return true;
 }
 
-static bool keypress(struct editor *d, unsigned key, bool repeat)
+static bool keypress(struct editor *d, unsigned key, unsigned modifiers, bool repeat)
 {
+    d->paste_pending = false;
     if (key == '\t') {
         if (repeat)
             return false;
         next_focus(d);
     } else if (d->naming && key == SOLIN_GUI_ESCAPE) {
         cancel_new(d);
-    } else if (!d->naming && key == 19) {
+    } else if (choosing_app(d) && key == SOLIN_GUI_ESCAPE) {
+        d->focus = OPEN_WITH;
+    } else if (!d->naming && !choosing_app(d) && key == 19) {
         if (repeat || !enabled(d, SAVE))
             return false;
         save(d);
     } else if (d->focus == EDITOR) {
-        return edit(d, key);
+        return edit(d, key, modifiers);
     } else if (key == '\n' || key == '\r') {
         if (repeat || !enabled(d, d->focus))
             return false;
@@ -819,10 +1012,18 @@ static bool keypress(struct editor *d, unsigned key, bool repeat)
     return true;
 }
 
+static void place_caret(struct editor *d, int x, int y)
+{
+    unsigned line = min(d->line_count - 1, d->first_line + max(0, y - TEXT_Y) / TEXT_STEP);
+    unsigned column = d->first_column + max(0, x - TEXT_X + CELL / 2) / CELL;
+    d->caret = character_at(d, line, column);
+    follow_caret(d);
+}
+
 static bool click(struct editor *d, int x, int y)
 {
-    enum focus start = d->naming ? NAME : FILES;
-    enum focus end = d->naming ? FOCUS_COUNT : MAIN_FOCUS_COUNT;
+    enum focus start = d->naming ? NAME : choosing_app(d) ? CHOOSE_EDITOR : FILES;
+    enum focus end = d->naming ? CHOOSE_EDITOR : choosing_app(d) ? FOCUS_COUNT : MAIN_FOCUS_COUNT;
     for (enum focus i = start; i < end; ++i) {
         if (!enabled(d, i) || !contains(control_rect(d, i), x, y))
             continue;
@@ -833,10 +1034,9 @@ static bool click(struct editor *d, int x, int y)
             d->selected = row;
             say(d, "Enter to open   Tab to move focus", false);
         } else if (i == EDITOR) {
-            unsigned line = min(d->line_count - 1, d->first_line + max(0, y - TEXT_Y) / TEXT_STEP);
-            unsigned column = d->first_column + max(0, x - TEXT_X + CELL / 2) / CELL;
-            d->caret = character_at(d, line, column);
-            follow_caret(d);
+            place_caret(d, x, y);
+            d->anchor = d->caret;
+            d->selecting = true;
         }
         d->focus = i;
         if (i != FILES && i != EDITOR && i != NAME)
@@ -844,6 +1044,57 @@ static bool click(struct editor *d, int x, int y)
         return true;
     }
     return false;
+}
+
+static bool pointer_event(struct editor *d, const solin_gui_event_t *event)
+{
+    int x = event->x, y = event->y + TOP;
+    if (event->type == SOLIN_GUI_MOTION) {
+        if (!d->selecting)
+            return false;
+        unsigned before = d->caret;
+        place_caret(d, x, y);
+        return before != d->caret;
+    }
+    if (event->key == SOLIN_GUI_BUTTON_PRIMARY && event->value == SOLIN_GUI_RELEASE) {
+        if (!d->selecting)
+            return false;
+        d->selecting = false;
+        unsigned before = d->caret;
+        place_caret(d, x, y);
+        copy_selection(d, SOLIN_CLIPBOARD_PRIMARY);
+        return before != d->caret;
+    }
+    if (event->value != SOLIN_GUI_PRESS)
+        return false;
+    d->paste_pending = false;
+    if (event->key == SOLIN_GUI_BUTTON_PRIMARY)
+        return click(d, x, y);
+    if (event->key == SOLIN_GUI_BUTTON_MIDDLE && !d->naming && !choosing_app(d) &&
+        enabled(d, EDITOR) &&
+        contains(control_rect(d, EDITOR), x, y)) {
+        d->focus = EDITOR;
+        place_caret(d, x, y);
+        d->anchor = d->caret;
+        paste(d, SOLIN_CLIPBOARD_PRIMARY, 0);
+        return true;
+    }
+    return false;
+}
+
+static long wait_event(struct editor *d, solin_gui_event_t *event)
+{
+    for (;;) {
+        long child;
+        do {
+            child = process_wait(0, NULL, SOLIN_WAIT_NOHANG);
+        } while (child > 0);
+        bool children_running = child == 0;
+        long result = window_event_read(d->window, event, !children_running);
+        if (result || !children_running)
+            return result;
+        process_delay(20);
+    }
 }
 
 int main(void)
@@ -868,7 +1119,7 @@ int main(void)
     refresh(d);
     if (repaint(d)) {
         solin_gui_event_t event;
-        while (window_event_read(d->window, &event, true) > 0) {
+        while (wait_event(d, &event) > 0) {
             bool redraw = false;
             for (unsigned n = 1; ; ++n) {
                 if (event.type == SOLIN_WINDOW_CLOSE) {
@@ -877,14 +1128,18 @@ int main(void)
                         return 0;
                     }
                     redraw = true;
-                } else if (event.type == SOLIN_GUI_BUTTON && event.key == SOLIN_GUI_BUTTON_PRIMARY &&
-                           event.value == SOLIN_GUI_PRESS) {
-                    redraw |= click(d, event.x, event.y + TOP);
+                } else if (event.type == SOLIN_GUI_BUTTON || event.type == SOLIN_GUI_MOTION) {
+                    redraw |= pointer_event(d, &event);
+                } else if (event.type == SOLIN_WINDOW_CLIPBOARD) {
+                    if (d->paste_pending && event.key == d->paste_selection) {
+                        paste(d, event.key, event.value);
+                        redraw = true;
+                    }
                 } else if (event.type == SOLIN_WINDOW_RESIZE) {
                     resize(d, event.x, event.y);
                     redraw = true;
                 } else if (event.type == SOLIN_GUI_KEY && event.key && event.value != SOLIN_GUI_RELEASE) {
-                    redraw |= keypress(d, event.key, event.value == SOLIN_GUI_REPEAT);
+                    redraw |= keypress(d, event.key, event.y, event.value == SOLIN_GUI_REPEAT);
                 }
                 if (n == EVENT_BATCH || window_event_read(d->window, &event, false) <= 0)
                     break;

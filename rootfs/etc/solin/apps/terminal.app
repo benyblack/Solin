@@ -1,0 +1,3 @@
+Terminal
+native
+/bin/terminal

@@ -71,10 +71,12 @@ install-xeyes: build
 		docker run --rm --platform linux/arm64 --network none -v "$(SOLIN_VOLUME):/data" \
 			--mount "type=bind,source=$$files,target=/linux-xeyes,readonly" solin-vm $@
 
-.PHONY: install-xmessage install-xterm install-xapps
-install-xmessage install-xterm install-xapps: build
+.PHONY: install-xmessage install-xterm install-xedit install-xapps
+install-xmessage install-xterm: XAPPS_STAGE=terminals
+install-xedit install-xapps: XAPPS_STAGE=all-apps
+install-xmessage install-xterm install-xedit install-xapps: build
 	@set -eu; files=$$(mktemp -d); trap 'rm -rf "$$files"' EXIT; \
-		docker build --platform linux/arm64 -f tools/linux-xapps.Dockerfile --output "type=local,dest=$$files" tools; \
+		docker build --platform linux/arm64 -f tools/linux-xapps.Dockerfile --target "$(XAPPS_STAGE)" --output "type=local,dest=$$files" tools; \
 		docker run --rm --platform linux/arm64 --network none -v "$(SOLIN_VOLUME):/data" \
 			--mount "type=bind,source=$$files,target=/linux-xapps,readonly" solin-vm $@
 

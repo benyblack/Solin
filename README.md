@@ -73,6 +73,32 @@ Inside xterm, `cat /notes.txt` reads the same file you saved in Editor. Run `stt
 
 ![Stock xterm running Dash, reading notes.txt and reporting its size before and after a drag](docs/desktop-xterm.png)
 
+### Applications, clipboard and xedit
+
+With the VM powered off, run `make install-xapps SOLIN_VOLUME=solin-gui-data`, then `make gui SOLIN_VOLUME=solin-gui-data`. On the desktop, click **Applications → Xterm**. At the Dash prompt, run `cat /notes.txt` to read the file created above. Hold Alt and press Tab to cycle through open windows. Release Alt to keep the selected window.
+
+![Applications menu on a guest-built Solin desktop](docs/desktop-applications.png)
+
+Applications reads `/etc/solin/apps/*.app` when you open the menu. Each file contains a display name, `native` or `x11`, an absolute executable path, and optionally one literal argument per additional line. Spaces inside a line stay in the same argument. The desktop supplies the local display to X11 clients. Only entries with an installed executable appear. The Xterm registration looks like this.
+
+```text
+Xterm
+x11
+/bin/xterm
+-fn
+fixed
+-e
+/bin/dash
+```
+
+In native Editor, drag across text or hold Shift while moving the caret. Ctrl+C copies the selection, Ctrl+X cuts it, and Ctrl+V pastes from CLIPBOARD. Selecting text also publishes it as PRIMARY. For example, select a line in Editor and middle-click in xterm to paste it at the prompt. Select output in xterm and middle-click in Editor to paste it back. Each selection holds up to 3 KiB of text in the running guest.
+
+![Hello from Solin pasted from native Editor into the Dash prompt in xterm](docs/desktop-clipboard.png)
+
+To edit a file with the stock ARM64 **xedit**, select a text file in **Files**, choose **Open With → Xedit**, edit the text and click **Save** inside xedit. After a cold boot, open the file in native Editor or read it with `cat`. xedit saves the previous contents alongside the file with a `~` suffix. `make install-xedit` installs xedit by itself. The installer verifies the executable from Void Linux’s `xedit-1.2.5_1.aarch64-musl` package and installs its Lisp files, X resources and the musl/X11 libraries it needs.
+
+![Stock ARM64 xedit confirming that it saved the edited SolinFS file](docs/desktop-xedit.png)
+
 The native desktop supports three simultaneous windows on a 640×480 VirtIO GPU display. Use the default 384 MiB VM for graphics. Files and Editor uses a US keyboard layout, an ASCII bitmap font and a 48 KiB limit per text file. Tab moves between controls, Enter activates the selected control, and Ctrl+S saves. Editor checks for changes on disk before overwriting a file.
 
 The VNC acceptance suites create disposable factory and guest-built disks.
@@ -81,6 +107,7 @@ The VNC acceptance suites create disposable factory and guest-built disks.
 python3 tests/gui.py --screenshots /tmp/solin-gui
 python3 tests/gui_apps.py --screenshots /tmp/solin-gui
 python3 tests/gui_xapps.py --screenshots /tmp/solin-gui
+python3 tests/gui_desktop_apps.py --screenshots /tmp/solin-gui
 ```
 
 The suites check rendered text, keyboard and pointer input, saved file contents, window cleanup and the identity of the Linux binaries. The guest-built runs compile the kernel and userland inside Solin, activate the matched release and replace the four optional GUI programs (`desktop`, `editor`, `terminal`, and `xserver`) with their staged executables from `/ubuild/bin`.

@@ -12,5 +12,22 @@ RUN apk add --no-cache xmessage=1.0.7-r0 xterm=399-r0 dash=0.5.12-r3 && \
         install -D -m 644 "$file" "/export/extras/xterm$file" || exit 1; done && \
     cd /export && find extras -type f | sort | xargs sha256sum >>SHA256SUMS && apk info -v >VERSIONS
 
-FROM scratch
+FROM scratch AS terminals
 COPY --from=packages /export/ /
+
+FROM packages AS with-xedit
+# Alpine 3.22 supplies the X libraries. Void ships an upstream xedit build for the same musl ABI.
+ADD --checksum=sha256:823b38049d1b6f09f66cc7249e173c89e3e781a5457f79ba685776574e070c8e https://repo-default.voidlinux.org/current/aarch64/xedit-1.2.5_1.aarch64-musl.xbps /tmp/xedit.xbps
+RUN apk add --no-cache zstd xbitmaps && \
+    mkdir /tmp/xedit && zstd -dc /tmp/xedit.xbps | tar -xf - -C /tmp/xedit && \
+    cp /tmp/xedit/usr/bin/xedit /usr/bin/xedit && \
+    echo '01e753a6594386dd13f0ff0ba94e160a642271efcc1b9ad4e5f7afac42706967  /usr/bin/xedit' | sha256sum -c - && \
+    sh /usr/local/bin/export-linux-apps xedit && \
+    mkdir -p /export/extras/xedit/usr && \
+    for icon in menu12 xlogo11; do install -D -m 644 "/usr/include/X11/bitmaps/$icon" "/export/extras/xedit/usr/include/X11/bitmaps/$icon" || exit 1; done && \
+    cp -R /tmp/xedit/usr/lib /export/extras/xedit/usr/lib64 && \
+    cp -R /tmp/xedit/usr/share /export/extras/xedit/usr/share && rm -r /export/extras/xedit/usr/share/man && \
+    cd /export && find extras -type f | sort | xargs sha256sum >>SHA256SUMS && echo xedit-1.2.5_1.aarch64-musl >>VERSIONS
+
+FROM scratch AS all-apps
+COPY --from=with-xedit /export/ /

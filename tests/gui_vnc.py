@@ -95,11 +95,16 @@ class Screen:
         self.pointer(*end, buttons=1)
         self.pointer(*end)
 
-    def key(self, symbol, shift=False, control=False):
+    def key_edge(self, symbol, pressed):
+        self.socket.sendall(struct.pack(">BBxxI", 4, pressed, symbol))
+
+    def key(self, symbol, shift=False, control=False, alt=False):
         modifiers = ([0xffe1] if shift else []) + ([0xffe3] if control else [])
+        if alt:
+            modifiers.append(0xffe9)
         for key, pressed in ([(m, 1) for m in modifiers] + [(symbol, 1), (symbol, 0)] +
                              [(m, 0) for m in reversed(modifiers)]):
-            self.socket.sendall(struct.pack(">BBxxI", 4, pressed, key))
+            self.key_edge(key, pressed)
         time.sleep(0.035)
 
     def type_text(self, text):
