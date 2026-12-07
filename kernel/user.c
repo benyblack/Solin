@@ -235,6 +235,20 @@ void *user_window_backing(size_t bytes)
     return (void *)(DISPLAY_BASE + display_backing_size);
 }
 
+bool user_window_staging_fits(size_t bytes)
+{
+    return bytes <= LINUX_WINDOW_SIZE - BLOCK_SIZE;
+}
+
+void *user_window_staging(size_t bytes)
+{
+    /* A native manager maps only the first block of its reserved process pool.
+       Keep the two private window staging planes in the kernel-only tail. */
+    if (!current || current->abi == PROGRAM_LINUX || !user_window_staging_fits(bytes))
+        return NULL;
+    return (void *)(current->backing + BLOCK_SIZE);
+}
+
 size_t process_memory_reserved(void)
 {
     return BLOCK_SIZE + SOLIN_PROCESS_MAX * LINUX_WINDOW_SIZE + IMAGE_STAGING_SIZE +
@@ -3399,6 +3413,11 @@ static long linux_dispatch(struct user_context *frame)
     }
 }
 
+uint32_t user_gpu_session(bool compositor)
+{
+    return gpu_stream_session(current - processes, compositor);
+}
+
 static long dispatch(struct user_context *frame)
 {
     if (current->abi == PROGRAM_LINUX)
@@ -3411,7 +3430,8 @@ static long dispatch(struct user_context *frame)
     case SOLIN_SYS_WINDOW:
         return window_syscall(a0, a1, a2, a3);
     case SOLIN_SYS_GPU_STREAM:
-        if (a0 > 3 || ((a0 == 1 || a0 == 2) && (!a2 || !user_range(a1, a2, a0 == 2))))
+        if (a0 > 4 || (a0 == 4 && !window_manager_owns(current->pid)) ||
+            ((a0 == 1 || a0 == 2) && (!a2 || !user_range(a1, a2, a0 == 2))))
             return SOLIN_FILE_INVALID;
         return gpu_stream_io(current - processes, a0, (void *)a1, a2);
     case SOLIN_SYS_AUDIO:
@@ -3431,6 +3451,22 @@ static long dispatch(struct user_context *frame)
         if (!result)
             memcpy((void *)a0, &size, sizeof(size));
         return result;
+    }
+    case SOLIN_SYS_DISPLAY_FRAME: {
+        if (!window_manager_owns(current->pid))
+            return SOLIN_DISPLAY_INVALID;
+        /* AArch64 passes unsigned arguments in the low 32 bits. The compiler
+           can leave packed struct fields above them when forwarding a rect. */
+        unsigned operation = a0;
+        if (operation == SOLIN_DISPLAY_FRAME_ABORT) {
+            display_frame_abort();
+            return 0;
+        }
+        if (operation == SOLIN_DISPLAY_FRAME_COMMIT)
+            return display_frame_commit();
+        if (operation != SOLIN_DISPLAY_FRAME_BEGIN)
+            return SOLIN_DISPLAY_INVALID;
+        return display_frame_begin(a1, a2, a3, frame->x[4]);
     }
     case SOLIN_SYS_DISPLAY_PRESENT: {
         if (!window_display_allowed(current->pid))

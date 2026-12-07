@@ -58,7 +58,8 @@ def upgrade(old_image, occupied_slots=False):
             assert sh("cc /cc.c /cc2", timeout=120) == ""
             assert sh("/cc2 --user /user/ls.c -o /ls") == ""
             assert sh("/ls -l /upgrade-note") == sh("ls -l /upgrade-note")
-            assert {"pkg", "fetch", "svc", "svcd", "health", "greet-web"} <= set(sh("ls /bin").splitlines())
+            assert {"pkg", "fetch", "svc", "svcd", "health", "greet-web", "breakout"} <= set(sh("ls /bin").splitlines())
+            assert sh("cat /etc/solin/apps/breakout.app").splitlines() == ["Breakout", "native", "/bin/breakout"]
             assert sh("svc list") == "No services installed.\n"
             if had_pkg:
                 assert sh("pkg list") == "greet 1.0\n" and sh("greet") == "greet 1.0\n"
@@ -84,7 +85,8 @@ def upgrade(old_image, occupied_slots=False):
         if old_release < 16:
             assert image_digest(volume, "solin-before-v16.img") == original
         if occupied_slots:
-            assert image_digest(volume, "solin-before-v25.img") == original
+            backup = "solin-before-v26.img" if old_release == 25 else "solin-before-v25.img"
+            assert image_digest(volume, backup) == original
     finally:
         shell_tools.IMAGE = IMAGE
         subprocess.run(["docker", "volume", "rm", volume], check=True, stdout=subprocess.DEVNULL)

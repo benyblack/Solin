@@ -3,7 +3,8 @@ as start /user/start.S /include/user_abi.h /include/service_abi.h /include/proce
 cc memory /kernel/memory.c /include/stddef.h /include/stdint.h
 cc movie /user/movie.c /user/desktop_font.h /user/api.h /include/gui_abi.h /include/gui_input_abi.h /include/user_abi.h /include/service_abi.h /include/process_abi.h /include/fd_abi.h /include/net_abi.h /include/netdev_abi.h /include/ipv4_abi.h /include/stdint.h /include/string.h /include/stdbool.h /include/stddef.h /user/window.h /include/window_abi.h /user/movie_pl_mpeg.h /user/audio.h /include/audio_abi.h /user/film_decoder.h /include/film_abi.h /user/graphics.h
 cc triangle /user/triangle.c /user/desktop_font.h /user/api.h /include/gui_abi.h /include/gui_input_abi.h /include/user_abi.h /include/service_abi.h /include/process_abi.h /include/fd_abi.h /include/net_abi.h /include/netdev_abi.h /include/ipv4_abi.h /include/stdint.h /include/stdbool.h /user/window.h /include/window_abi.h
-cc checker /user/checker.c /user/stream.h /user/api.h /include/gui_abi.h /include/gui_input_abi.h /include/user_abi.h /include/service_abi.h /include/process_abi.h /include/fd_abi.h /include/net_abi.h /include/netdev_abi.h /include/ipv4_abi.h /include/stdint.h /include/stdbool.h /user/window.h /include/window_abi.h /user/graphics.h /include/stddef.h /include/string.h
+cc checker /user/checker.c /user/stream.h /user/api.h /include/gui_abi.h /include/gui_input_abi.h /include/user_abi.h /include/service_abi.h /include/process_abi.h /include/fd_abi.h /include/net_abi.h /include/netdev_abi.h /include/ipv4_abi.h /include/stdint.h /include/stdbool.h /user/window.h /include/window_abi.h /user/graphics.h /include/stddef.h /include/string.h /user/desktop_font.h
+cc breakout /user/breakout.c /user/stream.h /user/api.h /include/gui_abi.h /include/gui_input_abi.h /include/user_abi.h /include/service_abi.h /include/process_abi.h /include/fd_abi.h /include/net_abi.h /include/netdev_abi.h /include/ipv4_abi.h /include/stdint.h /include/stdbool.h /user/window.h /include/window_abi.h /user/graphics.h /include/stddef.h /include/string.h /user/desktop_font.h
 cc desktop /user/desktop.c /user/desktop_font.h /user/api.h /include/gui_abi.h /include/gui_input_abi.h /include/user_abi.h /include/service_abi.h /include/process_abi.h /include/fd_abi.h /include/net_abi.h /include/netdev_abi.h /include/ipv4_abi.h /include/stdint.h /include/string.h /include/stdbool.h /include/stddef.h /user/window.h /include/window_abi.h /user/desktop_apps.h /user/graphics.h
 cc editor /user/editor.c /user/desktop_font.h /user/api.h /include/gui_abi.h /include/gui_input_abi.h /include/user_abi.h /include/service_abi.h /include/process_abi.h /include/fd_abi.h /include/net_abi.h /include/netdev_abi.h /include/ipv4_abi.h /include/stdint.h /include/string.h /include/stdbool.h /include/stddef.h /user/window.h /include/window_abi.h /user/desktop_apps.h
 cc terminal /user/terminal.c /user/desktop_font.h /user/api.h /include/gui_abi.h /include/gui_input_abi.h /include/user_abi.h /include/service_abi.h /include/process_abi.h /include/fd_abi.h /include/net_abi.h /include/netdev_abi.h /include/ipv4_abi.h /include/stdint.h /include/string.h /include/stdbool.h /include/stddef.h /user/window.h /include/window_abi.h
@@ -46,6 +47,7 @@ cc pkg /user/pkg.c /user/pkg-trial.h /user/service.h /user/service_runtime.h /us
 ld movie start movie memory
 ld triangle start triangle memory
 ld checker start checker memory
+ld breakout start breakout memory
 ld desktop start desktop memory
 ld editor start editor memory
 ld terminal start terminal memory

@@ -164,7 +164,7 @@ def build_guest(disk):
         report = sh("build-userland", timeout=300)
         assert "Userland staged at /ubuild/bin." in report, report
         hashes = {}
-        for app in ("desktop", "editor", "terminal", "xserver", "movie", "triangle", "checker", "netup"):
+        for app in ("desktop", "editor", "terminal", "xserver", "movie", "triangle", "checker", "breakout", "netup"):
             hashes[app] = sh(f"pkg digest /ubuild/bin/{app}")
             assert re.fullmatch(r"[a-f0-9]{64}\n", hashes[app]), (app, hashes[app])
             assert hashes[app] != sh(f"pkg digest /bin/{app}"), app

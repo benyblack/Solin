@@ -87,15 +87,6 @@ void *realloc(void *ptr, size_t size)
     return next;
 }
 
-int memcmp(const void *left, const void *right, size_t count)
-{
-    const unsigned char *a = left, *b = right;
-    while (count--)
-        if (*a++ != *b++)
-            return a[-1] - b[-1];
-    return 0;
-}
-
 int strncmp(const char *a, const char *b, size_t count)
 {
     while (count && *a && *a == *b) {

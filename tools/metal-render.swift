@@ -1,4 +1,5 @@
 import CryptoKit
+import Darwin
 import Foundation
 import IOKit
 import Metal
@@ -87,6 +88,7 @@ private let textureReplyMagic = Data("SGR1".utf8)
 private let maximumSide = 4096
 private let maximumLayers = 64
 private let maximumTextureBytes = 256 * 1024 * 1024
+private let windowSurfacesEnabled = ProcessInfo.processInfo.environment["SOLIN_GPU_WINDOWS"] != "off"
 
 private func read(_ count: Int, from input: FileHandle, allowEOF: Bool = false) throws -> Data? {
     var data = Data()
@@ -144,6 +146,74 @@ private struct Quad {
     var options: SIMD4<Float>
 }
 
+private struct SurfaceOwner: Hashable {
+    let source: UInt32
+    let window: UInt32
+}
+
+private struct PublishedSurface {
+    let capability: Data
+    let image: ImageTexture
+
+    var traceID: String { capability.map { String(format: "%02x", $0) }.joined() }
+}
+
+private final class WindowSurfaces: @unchecked Sendable {
+    private let lock = NSLock()
+    private var retained: [SurfaceOwner: [PublishedSurface]] = [:]
+    private var sampled: [SurfaceOwner: PublishedSurface] = [:]
+    private var sessions: Set<UInt32> = []
+
+    func open(_ source: UInt32) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return source == 0 || sessions.insert(source).inserted
+    }
+
+    func close(_ source: UInt32) {
+        lock.lock()
+        defer { lock.unlock() }
+        sessions.remove(source)
+        retained = retained.filter { $0.key.source != source }
+        sampled = sampled.filter { $0.key.source != source }
+    }
+
+    func forget(_ owner: SurfaceOwner) {
+        lock.lock()
+        defer { lock.unlock() }
+        retained.removeValue(forKey: owner)
+        sampled.removeValue(forKey: owner)
+    }
+
+    func publish(_ owner: SurfaceOwner, _ surface: PublishedSurface) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        guard retained[owner] != nil || retained.keys.filter({ $0.source == owner.source }).count < 3 else {
+            return false
+        }
+        let previous = retained[owner] ?? []
+        // A compositor can snapshot an older published frame while the next
+        // one renders. Commands already encoding keep their own texture refs.
+        retained[owner] = [surface] + previous.prefix(2)
+        return true
+    }
+
+    func get(_ owner: SurfaceOwner, _ capability: Data) -> PublishedSurface? {
+        lock.lock()
+        defer { lock.unlock() }
+        if sampled[owner]?.capability == capability {
+            return sampled[owner]
+        }
+        let surface = retained[owner]?.first { $0.capability == capability }
+        if let surface {
+            sampled[owner] = surface
+        }
+        return surface
+    }
+}
+
+private let logLock = NSLock()
+
 private final class Renderer {
     let device: MTLDevice
     let registryClass: String
@@ -153,13 +223,21 @@ private final class Renderer {
     let readback: MTLBuffer
     let rgbPipeline: MTLRenderPipelineState
     let yuvPipeline: MTLRenderPipelineState
+    let source: UInt32
+    let compositor: Bool
+    let surfaces: WindowSurfaces
     let session = UUID().uuidString
     var uploads = 0
+    var uploadedBytes = 0
     var images: [UInt32: ImageTexture] = [:]
     var output: MTLTexture?
     var outputReadback: MTLBuffer?
 
-    init() throws {
+    init(source: UInt32 = 0, compositor: Bool = false,
+         surfaces: WindowSurfaces = WindowSurfaces()) throws {
+        self.source = source
+        self.compositor = compositor
+        self.surfaces = surfaces
         guard let device = MTLCreateSystemDefaultDevice() else {
             throw RendererError("No macOS Metal device")
         }
@@ -218,10 +296,13 @@ private final class Renderer {
         record["event"] = event
         record["device"] = device.name
         record["session"] = session
+        record["service_pid"] = ProcessInfo.processInfo.processIdentifier
         record["registry_id"] = "0x" + String(device.registryID, radix: 16)
         record["registry_class"] = registryClass
         var line = try JSONSerialization.data(withJSONObject: record, options: .sortedKeys)
         line.append(10)
+        logLock.lock()
+        defer { logLock.unlock() }
         try FileHandle.standardError.write(contentsOf: line)
     }
 
@@ -348,14 +429,21 @@ private final class Renderer {
         images[id] = image
     }
 
-    private func drawTextures(_ id: UInt32, _ width: Int, _ height: Int, _ count: Int,
-                              _ needsReadback: Bool, _ layers: Data) throws -> (Data, UInt32) {
-        if output?.width != width || output?.height != height {
-            let descriptor = MTLTextureDescriptor.texture2DDescriptor(
-                pixelFormat: pixelFormat, width: width, height: height, mipmapped: false)
-            descriptor.storageMode = .private
-            descriptor.usage = .renderTarget
-            output = device.makeTexture(descriptor: descriptor)
+    private func target(_ width: Int, _ height: Int, sampled: Bool) -> MTLTexture? {
+        let descriptor = MTLTextureDescriptor.texture2DDescriptor(
+            pixelFormat: pixelFormat, width: width, height: height, mipmapped: false)
+        descriptor.storageMode = .private
+        descriptor.usage = sampled ? [.renderTarget, .shaderRead] : .renderTarget
+        return device.makeTexture(descriptor: descriptor)
+    }
+
+    private func drawTextures(_ id: UInt32, _ width: Int, _ height: Int,
+                              needsReadback: Bool, layers: Data, stride: Int,
+                              resolved: [ImageTexture], published: MTLTexture? = nil,
+                              trace: String = "metal-texture-frame",
+                              fields: [String: Any] = [:]) throws -> (Data, UInt32) {
+        if published == nil && (output?.width != width || output?.height != height) {
+            output = target(width, height, sampled: false)
         }
         let rowBytes = width * 4
         let blitRowBytes = (rowBytes + 255) & ~255
@@ -363,7 +451,7 @@ private final class Renderer {
         if needsReadback && (outputReadback?.length ?? 0) < readbackSize {
             outputReadback = device.makeBuffer(length: readbackSize, options: .storageModeShared)
         }
-        guard let output, let commands = queue.makeCommandBuffer(),
+        guard let output = published ?? output, let commands = queue.makeCommandBuffer(),
               !needsReadback || outputReadback != nil else {
             throw RendererError("Could not allocate a Metal frame")
         }
@@ -371,26 +459,14 @@ private final class Renderer {
         let attachment = pass.colorAttachments[0]!
         attachment.texture = output
         attachment.loadAction = .clear
-        attachment.storeAction = needsReadback ? .store : .dontCare
+        attachment.storeAction = needsReadback || published != nil ? .store : .dontCare
         attachment.clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 1)
 
         guard let draw = commands.makeRenderCommandEncoder(descriptor: pass) else {
             throw RendererError("Could not create Metal texture encoder")
         }
-        // Validate the full layer list before drawing. Texture IDs are scoped to this worker.
-        for layer in 0..<count {
-            let offset = layer * 6
-            guard images[layers.word(offset)] != nil,
-                  (1...UInt32(maximumSide)).contains(layers.word(offset + 3)),
-                  (1...UInt32(maximumSide)).contains(layers.word(offset + 4)),
-                  layers.word(offset + 5) <= 255 else {
-                draw.endEncoding()
-                throw RendererError("Invalid Metal layer")
-            }
-        }
-        for layer in 0..<count {
-            let offset = layer * 6
-            let image = images[layers.word(offset)]!
+        for (layer, image) in resolved.enumerated() {
+            let offset = layer * stride
             let x = Float(Int32(bitPattern: layers.word(offset + 1)))
             let y = Float(Int32(bitPattern: layers.word(offset + 2)))
             let w = Float(layers.word(offset + 3))
@@ -452,14 +528,17 @@ private final class Renderer {
         }
         if CommandLine.arguments.contains("--trace-frames") {
             let hash = SHA256.hash(data: pixels).map { String(format: "%02x", $0) }.joined()
-            let textures = (0..<count).map { layers.word($0 * 6) }
-            let formats = Set(textures.map { images[$0]!.format.rawValue })
-            try log("metal-texture-frame", fields: [
-                "frame_id": id, "width": width, "height": height, "layers": count,
+            let textures = resolved.indices.map { layers.word($0 * stride) }
+            let formats = Set(resolved.map { $0.format.rawValue })
+            var record: [String: Any] = [
+                "frame_id": id, "width": width, "height": height, "layers": resolved.count,
                 "formats": formats.sorted(), "textures": textures, "uploads": uploads,
+                "upload_bytes": uploadedBytes, "readback_bytes": pixels.count,
                 "gpu_status": "completed", "gpu_start_seconds": start, "gpu_end_seconds": end,
                 "sha256": hash,
-            ])
+            ]
+            record.merge(fields) { _, value in value }
+            try log(trace, fields: record)
         }
         return (pixels, nanoseconds)
     }
@@ -477,6 +556,7 @@ private final class Renderer {
         let hasValidSize = (1...maximumSide).contains(width) && (1...maximumSide).contains(height)
         var pixels = Data()
         var nanoseconds: UInt32 = 0
+        var status: UInt32 = 0
         switch operation {
         case 1, 4:
             guard hasValidSize, let format = TextureFormat(rawValue: formatOrLayers),
@@ -487,18 +567,86 @@ private final class Renderer {
             try upload(id, format, width, height, try read(bytes, from: input)!)
             if operation == 1 {
                 uploads += 1
+                uploadedBytes += bytes
             } else if CommandLine.arguments.contains("--trace-frames") {
                 try log("metal-texture-created", fields: [
                     "texture": id, "width": width, "height": height, "format": format.rawValue,
                 ])
             }
-        case 2:
+        case 2, 7, 8:
             let count = Int(formatOrLayers)
-            guard hasValidSize, count <= maximumLayers, bytes == count * 24, flags <= 1 else {
+            let stride = operation == 8 ? 14 : 6
+            guard hasValidSize, count <= maximumLayers, bytes == count * stride * 4,
+                  operation == 2 ? flags <= 1 : windowSurfacesEnabled && source != 0,
+                  operation != 7 || (!compositor && x > 0 && width <= 1024 && height <= 768),
+                  operation != 8 || (compositor && x < maximumSide && y < maximumSide) else {
                 throw RendererError("Invalid Metal composition")
             }
             let layers = try read(bytes, from: input)!
-            (pixels, nanoseconds) = try drawTextures(id, width, height, count, flags == 1, layers)
+            var resolved: [ImageTexture] = []
+            var sampled: [[String: Any]] = []
+            for layer in 0..<count {
+                let at = layer * stride
+                guard (1...UInt32(maximumSide)).contains(layers.word(at + 3)),
+                      (1...UInt32(maximumSide)).contains(layers.word(at + 4)),
+                      layers.word(at + 5) <= 255 else {
+                    throw RendererError("Invalid Metal layer geometry")
+                }
+                if operation == 8, layers.word(at + 12) != 0 {
+                    let owner = SurfaceOwner(source: layers.word(at + 12), window: layers.word(at + 13))
+                    let capability = Data(layers[(at + 8) * 4 ..< (at + 12) * 4])
+                    guard let surface = surfaces.get(owner, capability),
+                          surface.image.width == layers.word(at + 6),
+                          surface.image.height == layers.word(at + 7) else {
+                        status = UInt32(layer + 1)
+                        break
+                    }
+                    resolved.append(surface.image)
+                    sampled.append(["surface": surface.traceID, "window": owner.window,
+                                    "width": surface.image.width, "height": surface.image.height,
+                                    "x": Int(Int32(bitPattern: layers.word(at + 1))) + x,
+                                    "y": Int(Int32(bitPattern: layers.word(at + 2))) + y])
+                } else {
+                    guard let image = images[layers.word(at)] else {
+                        throw RendererError("Invalid Metal layer texture")
+                    }
+                    resolved.append(image)
+                }
+            }
+            if status != 0 { break }
+            if operation == 7 {
+                guard let texture = target(width, height, sampled: true) else {
+                    throw RendererError("Could not allocate a Metal window")
+                }
+                let owner = SurfaceOwner(source: source, window: UInt32(x))
+                let image = ImageTexture(format: .bgra, planes: [texture])
+                let uuid = UUID().uuid
+                let capability = Swift.withUnsafeBytes(of: uuid) { Data($0) }
+                let surface = PublishedSurface(capability: capability, image: image)
+                (_, nanoseconds) = try drawTextures(id, width, height, needsReadback: false,
+                                                    layers: layers, stride: stride, resolved: resolved,
+                                                    published: texture, trace: "metal-window-rendered",
+                                                    fields: ["surface": surface.traceID, "window": owner.window])
+                if surfaces.publish(owner, surface) {
+                    if CommandLine.arguments.contains("--trace-frames") {
+                        try log("metal-window-published", fields: [
+                            "surface": surface.traceID, "window": owner.window, "frame_id": id,
+                            "width": width, "height": height, "readback_bytes": 0,
+                        ])
+                    }
+                    pixels = surface.capability
+                } else {
+                    status = 1
+                }
+            } else {
+                let trace = operation == 8 ? "metal-window-composited" : "metal-texture-frame"
+                let fields: [String: Any] = operation == 8
+                    ? ["x": x, "y": y, "sampled_surfaces": sampled] : [:]
+                (pixels, nanoseconds) = try drawTextures(id, width, height,
+                                                        needsReadback: operation == 8 || flags == 1,
+                                                        layers: layers, stride: stride, resolved: resolved,
+                                                        trace: trace, fields: fields)
+            }
         case 3:
             guard bytes == 0 else { throw RendererError("Invalid Metal texture deletion") }
             images.removeValue(forKey: id)
@@ -509,10 +657,19 @@ private final class Renderer {
                 throw RendererError("Invalid Metal texture update")
             }
             let patch = try read(bytes, from: input)!
+            uploadedBytes += bytes
             patch.withUnsafeBytes { source in
                 image.planes[0].replace(region: MTLRegionMake2D(x, y, width, height), mipmapLevel: 0,
                                         withBytes: source.baseAddress!, bytesPerRow: width * 4)
             }
+        case 6:
+            guard bytes == 0 else { throw RendererError("Invalid Metal capability probe") }
+            if !windowSurfacesEnabled || source == 0 || !compositor { status = 1 }
+        case 9:
+            guard bytes == 0, source != 0, !compositor, x > 0 else {
+                throw RendererError("Invalid Metal window release")
+            }
+            surfaces.forget(SurfaceOwner(source: source, window: UInt32(x)))
         default:
             throw RendererError("Unknown Metal texture operation")
         }
@@ -520,7 +677,7 @@ private final class Renderer {
         var reply = textureReplyMagic
         reply.appendWord(id)
         reply.appendWord(UInt32(pixels.count))
-        reply.appendWord(0)
+        reply.appendWord(status)
         reply.appendWord(nanoseconds)
         try output.write(contentsOf: reply)
         if !pixels.isEmpty { try output.write(contentsOf: pixels) }
@@ -528,13 +685,13 @@ private final class Renderer {
 
 }
 
-do {
-    let renderer = try Renderer()
+private func runSession(_ renderer: Renderer, _ input: FileHandle, _ output: FileHandle,
+                        firstMagic: Data? = nil) throws {
     try renderer.log("metal-device")
-    let input = FileHandle.standardInput
-    let output = FileHandle.standardOutput
+    var pending = firstMagic
     while try autoreleasepool(invoking: {
-        guard let magic = try read(4, from: input, allowEOF: true) else { return false }
+        guard let magic = try pending ?? read(4, from: input, allowEOF: true) else { return false }
+        pending = nil
         if magic == requestMagic {
             let request = magic + (try read(requestBytes - 4, from: input)!)
             try output.write(contentsOf: renderer.renderTriangle(request))
@@ -546,7 +703,67 @@ do {
         }
         return true
     }) {}
+}
+
+private func report(_ error: Error) {
+    logLock.lock()
+    defer { logLock.unlock() }
+    try? FileHandle.standardError.write(contentsOf: Data("metal-render: \(error.localizedDescription)\n".utf8))
+}
+
+private func serve(_ listener: Int32, token: Data) throws {
+    let surfaces = WindowSurfaces()
+    let slots = DispatchSemaphore(value: 16)
+    while true {
+        let socket = accept(listener, nil, nil)
+        if socket < 0 {
+            if errno == EINTR { continue }
+            throw RendererError("Metal service could not accept a session")
+        }
+        guard slots.wait(timeout: .now()) == .success else {
+            close(socket)
+            continue
+        }
+        DispatchQueue.global(qos: .userInitiated).async {
+            defer { slots.signal() }
+            let connection = FileHandle(fileDescriptor: socket, closeOnDealloc: true)
+            var timeout = timeval(tv_sec: 3, tv_usec: 0)
+            var enabled: Int32 = 1
+            setsockopt(socket, IPPROTO_TCP, TCP_NODELAY, &enabled, socklen_t(MemoryLayout<Int32>.size))
+            setsockopt(socket, SOL_SOCKET, SO_RCVTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size))
+            do {
+                guard let offered = try read(token.count, from: connection, allowEOF: true),
+                      zip(offered, token).reduce(UInt8(0), { $0 | ($1.0 ^ $1.1) }) == 0,
+                      let magic = try read(4, from: connection, allowEOF: true) else { return }
+                let native = magic == Data("SGM1".utf8)
+                guard native || magic == requestMagic || magic == textureMagic else { return }
+                let identity = native ? try read(8, from: connection)! : Data(count: 8)
+                let source = identity.word(0), role = identity.word(1)
+                guard source < 0x80000000, role <= 1, source != 0 || role == 0,
+                      surfaces.open(source) else { return }
+                defer { surfaces.close(source) }
+                timeout.tv_sec = 0
+                setsockopt(socket, SOL_SOCKET, SO_RCVTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size))
+                try runSession(Renderer(source: source, compositor: role == 1, surfaces: surfaces),
+                               connection, connection, firstMagic: native ? nil : magic)
+            } catch {
+                report(error)
+            }
+        }
+    }
+}
+
+signal(SIGPIPE, SIG_IGN)
+do {
+    if let option = CommandLine.arguments.firstIndex(of: "--listen-fd"),
+       option + 1 < CommandLine.arguments.count,
+       let listener = Int32(CommandLine.arguments[option + 1]),
+       let token = try read(65, from: .standardInput) {
+        try serve(listener, token: token)
+    } else {
+        try runSession(Renderer(), .standardInput, .standardOutput)
+    }
 } catch {
-    FileHandle.standardError.write(Data("metal-render: \(error.localizedDescription)\n".utf8))
+    report(error)
     exit(EXIT_FAILURE)
 }

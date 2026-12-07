@@ -1,5 +1,4 @@
-"""Connect Solin graphics sessions to independent native macOS Metal workers."""
-import hmac
+"""Start the native Metal service and relay legacy Solin TCP graphics traffic."""
 import json
 from pathlib import Path
 import secrets
@@ -14,62 +13,32 @@ TRANSFER_BYTES = 64 * 1024
 TRIANGLE_REPLY_BYTES = 8 + 96 * 96 * 4
 
 
-def start_session(connection, worker, worker_args, token):
-    with connection:
-        connection.settimeout(3)
-        # Consume exactly the token before handing the stream to the worker.
-        try:
-            with connection.makefile("rb", buffering=0) as stream:
-                provided = stream.readline(66)
-            if not hmac.compare_digest(provided, token):
-                return None
-        except OSError:
-            return None
-
-        connection.settimeout(None)
-        connection.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-        return subprocess.Popen([worker, *worker_args], stdin=connection, stdout=connection)
-
-
 def serve(worker, settings, worker_args):
     token = secrets.token_hex(32)
-    expected = (token + "\n").encode()
-    stopping = False
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        listener.listen(16)
+        fd = listener.fileno()
+        child = subprocess.Popen([worker, "--listen-fd", str(fd), *worker_args],
+                                 stdin=subprocess.PIPE, pass_fds=(fd,))
 
-    def stop(*_):
-        nonlocal stopping
-        stopping = True
+        def stop(*_):
+            if child.poll() is None:
+                child.terminate()
 
-    signal.signal(signal.SIGTERM, stop)
-    signal.signal(signal.SIGINT, stop)
-    children = []
-    try:
-        with socket.socket() as listener:
-            listener.bind(("127.0.0.1", 0))
-            listener.listen(16)
-            listener.settimeout(0.25)
+        signal.signal(signal.SIGTERM, stop)
+        signal.signal(signal.SIGINT, stop)
+        try:
+            child.stdin.write((token + "\n").encode())
+            child.stdin.close()
             pending = settings.with_suffix(".tmp")
             pending.write_text(json.dumps({"port": listener.getsockname()[1], "token": token}))
             pending.replace(settings)
-            while not stopping:
-                children = [child for child in children if child.poll() is None]
-                try:
-                    connection, _ = listener.accept()
-                except socket.timeout:
-                    continue
-                if len(children) >= 16:
-                    connection.close()
-                    continue
-                child = start_session(connection, worker, worker_args, expected)
-                if child is not None:
-                    children.append(child)
-    finally:
-        for child in children:
-            child.terminate()
-        for child in children:
-            try:
-                child.wait(timeout=1)
-            except subprocess.TimeoutExpired:
+            status = child.wait()
+            if status != -signal.SIGTERM:
+                return status
+        finally:
+            if child.poll() is None:
                 child.kill()
                 child.wait()
 
@@ -138,6 +107,6 @@ def relay(settings):
 
 if __name__ == "__main__":
     if sys.argv[1] == "serve":
-        serve(sys.argv[2], Path(sys.argv[3]), sys.argv[4:])
+        sys.exit(serve(sys.argv[2], Path(sys.argv[3]), sys.argv[4:]))
     else:
         relay(Path("/run/solin-metal.json"))

@@ -55,6 +55,15 @@ void *memset(void *dst, int byte, size_t count)
     return dst;
 }
 
+int memcmp(const void *left, const void *right, size_t count)
+{
+    const unsigned char *a = left, *b = right;
+    while (count--)
+        if (*a++ != *b++)
+            return a[-1] - b[-1];
+    return 0;
+}
+
 int strcmp(const char *a, const char *b)
 {
     while (*a && *a == *b) {

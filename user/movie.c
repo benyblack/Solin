@@ -26,7 +26,7 @@ enum {
     FILM_PACKET_BATCH = 12,
     FILM_AUDIO_LEAD_MS = 40,
     FULLSCREEN_ROWS = 24,
-    MOVIE_TEXTURE = 1,
+    MOVIE_TEXTURE = 1, MOVIE_CONTROLS_TEXTURE,
 };
 
 static bool decoder_exhausted;
@@ -82,10 +82,12 @@ struct movie {
     int renderer;
     unsigned render_id, display_width, display_height;
     bool fullscreen, resizing, prefetched_frame;
+    bool gpu_window, video_uploaded, video_changed, controls_uploaded, controls_dirty;
     enum playback_state state;
     unsigned long started, position, duration, frame_time, frame_period;
     unsigned x, y, width, height;
     unsigned shown, dropped, pending;
+    unsigned long controls_tenth;
     const char *error;
     plm_frame_t *frame;
     int16_t pcm[PCM_CAPACITY * SOLIN_AUDIO_CHANNELS];
@@ -196,11 +198,18 @@ static void draw_clock(struct movie *movie)
     label(movie, CLOCK_X, CLOCK_Y, movie->duration ? clock : clock + 3, INK);
 }
 
+static long present_video(struct movie *movie, unsigned height, bool commit);
+static bool present_gpu_window(struct movie *movie, struct solin_window_rect damage, bool clock_only);
+
 static long present_clock(struct movie *movie)
 {
     if (movie->fullscreen || movie->resizing)
         return 0;
     draw_clock(movie);
+    if (movie->gpu_window) {
+        struct solin_window_rect damage = {CLOCK_X, CLOCK_Y, CLOCK_WIDTH, GLYPH_HEIGHT};
+        return present_gpu_window(movie, damage, true) ? 0 : present_video(movie, HEIGHT, true);
+    }
     return window_present(movie->window, CLOCK_X, CLOCK_Y, CLOCK_WIDTH, GLYPH_HEIGHT,
                           movie->pixels + CLOCK_Y * WIDTH + CLOCK_X, WIDTH, true);
 }
@@ -233,6 +242,8 @@ static void controls(struct movie *movie)
         fill(movie, SEEK_LEFT, SEEK_TOP, progress, 3, MUTED);
     }
     label(movie, 78, VIDEO_HEIGHT + 22, movie->error ? movie->error : frame_counts, MUTED);
+    movie->controls_dirty = true;
+    movie->controls_tenth = movie->position / 100;
 }
 
 static struct video_rect fit_video(unsigned width, unsigned height,
@@ -267,6 +278,8 @@ static void decode_video(plm_t *decoder, plm_frame_t *frame, void *context)
     (void)decoder;
     struct movie *movie = context;
     movie->prefetched_frame = false;
+    movie->video_uploaded = false;
+    movie->video_changed = true;
     ++movie->pending;
     movie->frame_time = (unsigned long)(frame->time * 1000.0 + 0.5);
     movie->frame = frame;
@@ -493,6 +506,57 @@ static int upload_video(const struct movie *movie)
                                 WIDTH * sizeof(*movie->pixels));
 }
 
+static void close_renderer(struct movie *movie)
+{
+    if (movie->renderer >= 0)
+        graphics_close(movie->renderer);
+    movie->renderer = -1;
+    movie->gpu_window = false;
+    movie->prefetched_frame = false;
+    movie->video_uploaded = false;
+}
+
+static bool present_gpu_window(struct movie *movie, struct solin_window_rect damage, bool clock_only)
+{
+    int result = 0;
+    unsigned count = 0;
+    struct graphics_layer layers[2];
+    if (movie->width && movie->height) {
+        if (!movie->video_uploaded) {
+            result = upload_video(movie);
+            movie->video_uploaded = result == 0;
+        }
+        layers[count++] = (struct graphics_layer){
+            MOVIE_TEXTURE, movie->x, movie->y, movie->width, movie->height, 255,
+        };
+    }
+    if (!result && movie->controls_dirty) {
+        result = graphics_upload(movie->renderer, MOVIE_CONTROLS_TEXTURE, GRAPHICS_XRGB,
+                                 WIDTH, CONTROLS_HEIGHT, movie->pixels + VIDEO_HEIGHT * WIDTH);
+        movie->controls_uploaded = result == 0;
+        movie->controls_dirty = false;
+    } else if (!result && clock_only && movie->controls_uploaded) {
+        result = graphics_update(movie->renderer, MOVIE_CONTROLS_TEXTURE, GRAPHICS_XRGB,
+                                 CLOCK_X, CLOCK_Y - VIDEO_HEIGHT, CLOCK_WIDTH, GLYPH_HEIGHT,
+                                 movie->pixels + CLOCK_Y * WIDTH + CLOCK_X, WIDTH * sizeof(unsigned));
+    }
+    layers[count++] = (struct graphics_layer){
+        MOVIE_CONTROLS_TEXTURE, 0, VIDEO_HEIGHT, WIDTH, CONTROLS_HEIGHT, 255,
+    };
+    if (movie->video_changed) {
+        unsigned bottom = damage.y + damage.height;
+        damage = (struct solin_window_rect){0, 0, WIDTH, bottom < VIDEO_HEIGHT ? VIDEO_HEIGHT : bottom};
+    }
+    if (!result)
+        result = graphics_present_window_rect(movie->renderer, movie->window, ++movie->render_id,
+                                              WIDTH, HEIGHT, layers, count, damage, NULL);
+    if (result < 0)
+        close_renderer(movie);
+    else
+        movie->video_changed = false;
+    return result == 0;
+}
+
 static bool render_metal(struct movie *movie, struct video_rect rect)
 {
     if (movie->renderer < 0 || !rect.width || !rect.height)
@@ -510,8 +574,7 @@ static bool render_metal(struct movie *movie, struct video_rect rect)
             clear_alpha(movie->pixels, WIDTH * VIDEO_HEIGHT);
     }
     if (result < 0) {
-        graphics_close(movie->renderer);
-        movie->renderer = -1;
+        close_renderer(movie);
         if (!movie->fullscreen)
             fill(movie, 0, 0, WIDTH, VIDEO_HEIGHT, 0);
     }
@@ -569,6 +632,13 @@ static long present_video(struct movie *movie, unsigned height, bool commit)
         movie->prefetched_frame = false;
         return present_fullscreen(movie);
     }
+    if (movie->gpu_window) {
+        struct solin_window_rect damage = {0, 0, WIDTH, height};
+        if (present_gpu_window(movie, damage, false))
+            return 0;
+        height = HEIGHT;
+        commit = true;
+    }
     if (movie->frame && !movie->prefetched_frame) {
         struct video_rect rect = {movie->x, movie->y, movie->width, movie->height};
         if (!render_metal(movie, rect))
@@ -584,12 +654,18 @@ static long present(struct movie *movie, unsigned top)
         return present_video(movie, HEIGHT, true);
     if (movie->fullscreen || movie->resizing)
         return 0;
+    if (movie->gpu_window) {
+        struct solin_window_rect damage = {0, top, WIDTH, HEIGHT - top};
+        return present_gpu_window(movie, damage, false) ? 0 : present_video(movie, HEIGHT, true);
+    }
     return window_present(movie->window, 0, top, WIDTH, HEIGHT - top,
                           movie->pixels + top * WIDTH, WIDTH, true);
 }
 
 static void copy_film_frame(struct movie *movie, const struct film_packet *packet)
 {
+    movie->video_uploaded = false;
+    movie->video_changed = true;
     if (movie->width != packet->width || movie->height != packet->height) {
         fit(movie, packet->width, packet->height);
         fill(movie, 0, 0, WIDTH, VIDEO_HEIGHT, 0);
@@ -835,15 +911,21 @@ static void start_mpeg(struct movie *movie, plm_t *decoder)
 {
     unsigned preroll = 0;
     if (movie->renderer >= 0) {
-        /* Warm decoding, uploads and shader readback before setting media time.
-           The PCM buffered during this stage will get the new clock's deadlines. */
+        /* Warm decoding and GPU input before setting media time. The PCM
+           buffered during this stage will get the new clock's deadlines. */
         movie->state = LOADING;
         movie->frame = NULL;
         plm_set_audio_lead_time(decoder, mpeg_audio_lead(movie));
         plm_decode(decoder, 0.001);
         if (movie->frame && !movie->fullscreen) {
             struct video_rect rect = {movie->x, movie->y, movie->width, movie->height};
-            movie->prefetched_frame = render_metal(movie, rect);
+            if (movie->gpu_window) {
+                movie->video_uploaded = upload_video(movie) == 0;
+                if (!movie->video_uploaded)
+                    close_renderer(movie);
+            } else {
+                movie->prefetched_frame = render_metal(movie, rect);
+            }
         }
         if (movie->sample_rate)
             preroll = MPEG_GPU_PREROLL_MS;
@@ -898,8 +980,9 @@ static bool advance(struct movie *movie, plm_t *decoder, struct input *source)
         return true;
     }
     unsigned long position = now - movie->started;
-    unsigned long previous_tenth = movie->position / 100;
-    bool clock_changed = movie->position / CLOCK_REFRESH_MS != position / CLOCK_REFRESH_MS;
+    bool gpu_window = movie->gpu_window && !movie->fullscreen && !movie->resizing;
+    unsigned long previous_tenth = gpu_window ? movie->controls_tenth : movie->position / 100;
+    bool clock_changed = gpu_window || movie->position / CLOCK_REFRESH_MS != position / CLOCK_REFRESH_MS;
     movie->position = position;
     double target = (position + 1) / 1000.0;
     double next_picture = plm_video_get_time(decoder->video_decoder);
@@ -933,9 +1016,18 @@ static bool advance(struct movie *movie, plm_t *decoder, struct input *source)
         movie->state = ENDED;
     }
 
+    /* Publish the playhead with its picture. A clock-only update would render
+       and synchronize another full immutable texture between video frames. */
+    if (gpu_window && !frame && movie->state == PLAYING)
+        return true;
     if (previous_tenth != movie->position / 100 || movie->state != PLAYING) {
         controls(movie);
         return present(movie, frame ? 0 : VIDEO_HEIGHT) >= 0;
+    }
+    if (frame && gpu_window) {
+        draw_clock(movie);
+        struct solin_window_rect damage = {0, 0, WIDTH, CLOCK_Y + GLYPH_HEIGHT};
+        return present_gpu_window(movie, damage, true) || present_video(movie, HEIGHT, true) >= 0;
     }
     if (frame && present_video(movie, VIDEO_HEIGHT, !clock_changed) < 0)
         return false;
@@ -978,6 +1070,7 @@ int main(int argc, char **argv)
     controls(&movie);
     present(&movie, 0);
     movie.renderer = graphics_open();
+    movie.gpu_window = movie.renderer >= 0 && graphics_window_available(movie.window);
 
     struct input source = {.path = argc == 2 ? argv[1] : "/movies/demo.mpg", .fd = -1};
     struct film_playback film = {.path = use_film ? argv[2] : NULL};
@@ -1010,6 +1103,9 @@ int main(int argc, char **argv)
                 set_fullscreen(&movie, !movie.fullscreen);
             } else if (event.type == SOLIN_WINDOW_RESIZE) {
                 running = resized(&movie, &event) >= 0;
+            } else if (event.type == SOLIN_WINDOW_GPU_LOST) {
+                close_renderer(&movie);
+                running = present(&movie, 0) >= 0;
             } else if (use_film && film_seek_action(&movie, &event, &target)) {
                 seek_film(&movie, &film, target, movie.state == PAUSED || film.pause_on_frame);
                 controls(&movie);
@@ -1028,12 +1124,11 @@ int main(int argc, char **argv)
             process_delay(4);
     }
     reset_audio(&movie);
-    if (movie.renderer >= 0)
-        graphics_close(movie.renderer);
+    window_close(movie.window);
+    close_renderer(&movie);
     film_close(&film.decoder);
     if (decoder)
         plm_destroy(decoder);
     close_input(&source);
-    window_close(movie.window);
     return 0;
 }

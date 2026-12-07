@@ -151,7 +151,38 @@ python3 tests/gui_movie_gpu.py --screenshots /tmp/solin-movie-gpu
 python3 tests/gui_compositor.py --screenshots /tmp/solin-compositor
 ```
 
-On the Apple M5 Max, the ten-second windowed MPEG showed all 250 frames on factory. Movie Player used 820 ms of guest CPU with software rendering and 810 ms with Metal. The guest-built player used 2,390 ms for 250 frames in software and 2,010 ms for 248 frames with Metal. These are Movie Player process times. They exclude the desktop, host renderer and browser. The browser test holds PCM delivery for 300 ms during fullscreen playback and checks all ten rendered audio cues. At 1024×768 the compositor test drags Terminal away from a playing movie, checks that the exposed pixels keep changing, then resizes a live `htop` session from 24 to 30 rows.
+In the original Metal readback benchmark on an Apple M5 Max, the ten-second windowed MPEG showed all 250 frames on factory. Movie Player used 820 ms of guest CPU with software rendering and 810 ms with Metal. The guest-built player used 2,390 ms for 250 frames in software and 2,010 ms for 248 frames with Metal. These are Movie Player process times. They exclude the desktop, host renderer and browser. The browser test holds PCM delivery for 300 ms during fullscreen playback and checks all ten rendered audio cues. At 1024×768 the compositor test drags Terminal away from a playing movie, checks that the exposed pixels keep changing, then resizes a live `htop` session from 24 to 30 rows.
+
+### Play Breakout
+
+Run `make gui SOLIN_GPU=metal` on an Apple silicon Mac or `make gui` for software rendering. Open **Applications → Breakout**. Use **Left** and **Right** to move the paddle, **Space** to launch the ball, **P** to pause or resume, **R** to restart, and **Esc** to close. Each brick scores ten points. Switching to Terminal pauses a live game and releases the paddle keys.
+
+![Breakout after a paddle return with one brick cleared and three balls left](docs/desktop-breakout.png)
+
+### Present complete frames
+
+On the 1024×768 desktop, run `checker --animate` from the serial shell and drag Terminal across the checkerboard. Each of the fourteen bands carries the frame number. Solin collects each window's writes until the app commits, then the desktop composes a stable image and publishes the damaged rectangle in one VirtIO transfer and flush.
+
+On release 25, the same drag produced mixed frame numbers in 8 of 128 software captures and 32 of 65 Metal captures. The fixed desktop produced zero mixed frames in 396 VNC captures across factory and guest-built Solin on both backends. All four runs met the 180 guest submission deadlines, spaced 33 ms apart. VNC skipped some intermediate frames.
+
+![Terminal being dragged across a 1024×768 checkerboard with the same frame number in all fourteen bands](docs/desktop-numbered-checker.png)
+
+In Metal mode, Breakout and the windowed Movie Player publish GPU textures to the desktop. The compositor samples the published texture alongside the other windows and reads back the final damaged rectangle for VNC. To measure the older movie path on the same build, use `make gui SOLIN_GPU=metal SOLIN_GPU_WINDOWS=off`. This still uses Metal for the desktop. The [Movie Player capture](docs/desktop-gpu-window.png) shows Terminal covering part of a paused GPU-backed window.
+
+In a factory-build comparison on an Apple M5 Max, both runs displayed all 250 frames of the same ten-second movie. The final readback supplies the updated desktop pixels to VNC. Frame drops and timing depend on host load.
+
+| Window transport | Frames shown | First picture | Movie pixel readback | Desktop uploads | Final desktop readback |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Metal with app readback | 250 / 250 | 337 ms | 76.80 MB | 88.84 MB | 89.78 MB |
+| Shared Metal texture | 250 / 250 | 336 ms | 0 B | 3.44 MB | 88.84 MB |
+
+Run these acceptance tests on an Apple silicon Mac. They create disposable disks, build the kernel and GUI programs inside Solin for the guest-built cases, and save screenshots and traces when given an output directory.
+
+```sh
+python3 tests/gui_present.py --screenshots /tmp/solin-present
+python3 tests/gui_gpu_windows.py --output /tmp/solin-gpu-windows
+python3 tests/gui_breakout.py --screenshots /tmp/solin-breakout
+```
 
 ### Play a movie
 
@@ -186,7 +217,7 @@ python3 tests/gui_xapps.py --screenshots /tmp/solin-gui
 python3 tests/gui_desktop_apps.py --screenshots /tmp/solin-gui
 ```
 
-The suites check rendered text, keyboard and pointer input, saved file contents, window cleanup and the identity of the Linux binaries. The guest-built runs compile the kernel and userland inside Solin, activate the matched release and replace the seven optional GUI programs (`desktop`, `editor`, `terminal`, `xserver`, `movie`, `triangle`, and `checker`) and the network setup tool (`netup`) with their staged executables from `/ubuild/bin`.
+The suites check rendered text, keyboard and pointer input, saved file contents, window cleanup and the identity of the Linux binaries. The guest-built runs compile the kernel and userland inside Solin, activate the matched release and replace the eight optional GUI programs (`desktop`, `editor`, `terminal`, `xserver`, `movie`, `triangle`, `checker`, and `breakout`) and the network setup tool (`netup`) with their staged executables from `/ubuild/bin`.
 
 For movie acceptance, the ten-second clip ships on every new disk. Generate the one-hour fixture once on the host with FFmpeg (including libx264). The browser tests use Python Playwright and Chromium or Google Chrome. They render the guest audio to a silent output and measure its samples without using your speakers. The long-play test watches the complete film and counts the audio cues over about an hour per build.
 
@@ -958,7 +989,7 @@ Updates write changed blocks before publishing a checksummed checkpoint. Two alt
 
 `make run` and `make install` use the Docker volume `solin-data`. Files survive reboot, shutdown, and image rebuilds. To use a separate disk, pass the same `SOLIN_VOLUME=solin-second` to both targets.
 
-The launcher converts earlier disk formats offline, including the previous 64-entry filesystem. It migrates into a temporary image and replaces the original after conversion and installation succeed. Upgrades refresh recognized stock tools and sources, preserve user replacements and deletions, and add the SDK and userland sources. When the confirmed kernel and any previous kernel are recognized factory versions, the launcher can stage the new kernel for a trial boot from either slot. It saves the complete pre-upgrade disk at `/data/solin-before-v25.img` before rotating those slots. Custom kernels, pending trials and guest-managed releases keep their existing boot selection.
+The launcher converts earlier disk formats offline, including the previous 64-entry filesystem. It migrates into a temporary image and replaces the original after conversion and installation succeed. Upgrades refresh recognized stock tools and sources, preserve user replacements and deletions, and add the SDK and userland sources. When the confirmed kernel and any previous kernel are recognized factory versions, the launcher can stage the new kernel for a trial boot from either slot. It saves the complete pre-upgrade disk before rotating those slots. The backup for a release 25 disk is `/data/solin-before-v26.img`. Earlier disks use `/data/solin-before-v25.img`. Custom kernels, pending trials and guest-managed releases keep their existing boot selection.
 
 ## How it boots
 

@@ -1,6 +1,7 @@
 #include "graphics.h"
 #include "stream.h"
 #include "window.h"
+#include "desktop_font.h"
 #include <string.h>
 
 enum {
@@ -58,6 +59,114 @@ static void number(unsigned long value)
 {
     char digits[24];
     print(format_unsigned(digits + sizeof(digits) - 1, value));
+}
+
+enum {
+    ANIMATION_WIDTH = 650, ANIMATION_HEIGHT = 448, ANIMATION_BAND = 32,
+    ANIMATION_PERIOD = 33, ANIMATION_LENGTH = 180, MARKER_WIDTH = 36,
+};
+
+static void numbered_marker(uint32_t *raster, unsigned row, unsigned frame)
+{
+    unsigned left = ANIMATION_WIDTH - MARKER_WIDTH;
+    for (unsigned x = left; x < ANIMATION_WIDTH; ++x)
+        raster[x] = 0xc30000u | (frame & 0xffffu);
+    unsigned glyph_row = row % 32;
+    if (glyph_row < 4 || glyph_row >= 18)
+        return;
+    const unsigned divisors[] = {100, 10, 1};
+    for (unsigned i = 0; i < sizeof(divisors) / sizeof(*divisors); ++i) {
+        unsigned digit = frame / divisors[i] % 10;
+        unsigned bits = desktop_font['0' - ' ' + digit][(glyph_row - 4) / 2];
+        for (unsigned x = 0; x < GLYPH_WIDTH; ++x)
+            if (bits & (1u << (GLYPH_WIDTH - 1 - x))) {
+                unsigned col = left + 4 + i * 10 + x;
+                raster[col] = 0xffffffu;
+            }
+    }
+}
+
+static int animation_frame(unsigned window, uint32_t *pixels, unsigned frame)
+{
+    for (unsigned y = 0; y < ANIMATION_HEIGHT; y += ANIMATION_BAND) {
+        for (unsigned row = 0; row < ANIMATION_BAND; ++row) {
+            uint32_t *raster = pixels + row * ANIMATION_WIDTH;
+            for (unsigned x = 0; x < ANIMATION_WIDTH; ++x)
+                raster[x] = ((x / 32 + (y + row) / 32 + frame) & 1) ?
+                            0xe5b744u : 0x245075u;
+            numbered_marker(raster, y + row, frame);
+        }
+        bool last = y + ANIMATION_BAND == ANIMATION_HEIGHT;
+        if (window_present(window, 0, y, ANIMATION_WIDTH, ANIMATION_BAND,
+                           pixels, ANIMATION_WIDTH, last) < 0)
+            return -1;
+        /* Let input and unrelated damage exercise reads during an open batch. */
+        if (y + ANIMATION_BAND == ANIMATION_HEIGHT / 2)
+            process_delay(3);
+    }
+    return 0;
+}
+
+static int animate(void)
+{
+    uint32_t *pixels = user_alloc(ANIMATION_WIDTH * ANIMATION_BAND * sizeof(*pixels));
+    if (!pixels)
+        return 1;
+    long window = window_open(ANIMATION_WIDTH, ANIMATION_HEIGHT, "Numbered Checkerboard");
+    if (window < 0)
+        return 1;
+    unsigned long deadline = system_uptime_ms();
+    unsigned long total_ms = 0, max_ms = 0;
+    unsigned frames = 0, missed = 0;
+    int result = 0;
+    while (frames + missed < ANIMATION_LENGTH) {
+        solin_gui_event_t event;
+        bool closing = false;
+        while (window_event_read(window, &event, false) > 0) {
+            if (event.type == SOLIN_WINDOW_CLOSE ||
+                (event.type == SOLIN_GUI_KEY && event.key == SOLIN_GUI_ESCAPE)) {
+                closing = true;
+                break;
+            }
+        }
+        if (closing)
+            break;
+        unsigned long now = system_uptime_ms();
+        if (now < deadline) {
+            process_delay(deadline - now);
+            now = system_uptime_ms();
+        }
+        unsigned skipped = (now - deadline) / ANIMATION_PERIOD;
+        if (skipped > ANIMATION_LENGTH - frames - missed)
+            skipped = ANIMATION_LENGTH - frames - missed;
+        missed += skipped;
+        deadline += skipped * ANIMATION_PERIOD;
+        if (frames + missed == ANIMATION_LENGTH)
+            break;
+        if (animation_frame(window, pixels, frames + missed + 1) < 0) {
+            result = 1;
+            break;
+        }
+        unsigned long elapsed = system_uptime_ms() - now;
+        total_ms += elapsed;
+        if (elapsed > max_ms)
+            max_ms = elapsed;
+        ++frames;
+        deadline += ANIMATION_PERIOD;
+    }
+    window_close(window);
+    print("checker animation period_ms=");
+    number(ANIMATION_PERIOD);
+    print(" submitted=");
+    number(frames);
+    print(" missed=");
+    number(missed);
+    print(" submit_total_ms=");
+    number(total_ms);
+    print(" submit_max_ms=");
+    number(max_ms);
+    print("\n");
+    return result;
 }
 
 static int benchmark(int fd, void *pixels)
@@ -159,10 +268,12 @@ static int show(int fd, void *pixels)
 
 int main(int argc, char **argv)
 {
+    if (argc == 2 && !strcmp(argv[1], "--animate"))
+        return animate();
     bool tcp = argc == 2 && !strcmp(argv[1], "--bench-tcp");
     bool measure = tcp || (argc == 2 && !strcmp(argv[1], "--bench"));
     if (argc != 1 && !measure) {
-        print("usage: checker [--bench | --bench-tcp]\n");
+        print("usage: checker [--animate | --bench | --bench-tcp]\n");
         return 2;
     }
     uint32_t *pixels = user_alloc((measure ? 1024 : WIDTH) * CHUNK_ROWS * sizeof(*pixels));

@@ -1,5 +1,5 @@
 SOLIN_VOLUME ?= solin-data
-export SOLIN_VOLUME SOLIN_VNC_PORT SOLIN_WEB_PORT SOLIN_GUI_OPEN SOLIN_FILM SOLIN_GPU SOLIN_GPU_LOG SOLIN_RESOLUTION
+export SOLIN_VOLUME SOLIN_VNC_PORT SOLIN_WEB_PORT SOLIN_GUI_OPEN SOLIN_FILM SOLIN_GPU SOLIN_GPU_LOG SOLIN_GPU_WINDOWS SOLIN_RESOLUTION
 
 NAME ?= hello
 PROGRAM ?=
@@ -18,19 +18,21 @@ build:
 run: build
 	docker run --rm -it --platform linux/arm64 --network none -v "$(SOLIN_VOLUME):/data" solin-vm
 
+# The GUI regression tests can replay a workload against a frozen guest image.
+GUI_BUILD = $(if $(SOLIN_TEST_IMAGE),,build)
 ifneq ($(strip $(SOLIN_FILM)),)
 gui: install-film
 endif
 
 .PHONY: install-film
-install-film: build
+install-film: $(GUI_BUILD)
 	@if [ -n "$$SOLIN_FILM" ] && ! [ -f "$$SOLIN_FILM" ] ; then echo "Supply an existing MP4 file with SOLIN_FILM=path." >&2; exit 1; fi
 	@set -eu; files=$$(mktemp -d); trap 'rm -rf "$$files"' EXIT; \
 		docker build --platform linux/arm64 -f tools/linux-film.Dockerfile --output "type=local,dest=$$files" .; \
 		docker run --rm --platform linux/arm64 --network none -v "$(SOLIN_VOLUME):/data" \
-			--mount "type=bind,source=$$files,target=/film-assets,readonly" solin-vm install-film
+			--mount "type=bind,source=$$files,target=/film-assets,readonly" "$${SOLIN_TEST_IMAGE:-solin-vm}" install-film
 
-gui: build
+gui: $(GUI_BUILD)
 	@sh tools/gui.sh
 
 peer-a peer-b: build

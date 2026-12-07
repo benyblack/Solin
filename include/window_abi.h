@@ -39,6 +39,11 @@ enum solin_window_operation {
     SOLIN_WINDOW_CLIPBOARD_OWNER,  /* Selection, external ownership, unconditional clear. */
     SOLIN_WINDOW_CLIPBOARD_RESULT, /* Bridge supplies a conversion for the pending token. */
     SOLIN_WINDOW_FULLSCREEN,      /* Client requests a fullscreen transition. */
+    SOLIN_WINDOW_GPU_AVAILABLE,
+    SOLIN_WINDOW_GPU_PUBLISH,
+    SOLIN_WINDOW_MANAGER_GPU_ENABLE,
+    SOLIN_WINDOW_MANAGER_GPU_SURFACE,
+    SOLIN_WINDOW_MANAGER_GPU_INVALIDATE,
 };
 
 enum solin_window_resize_mode {
@@ -52,6 +57,7 @@ enum solin_window_event_type {
     SOLIN_WINDOW_FOCUS,
     SOLIN_WINDOW_RESIZE, /* x/y are the new size and value indicates fullscreen. */
     SOLIN_WINDOW_CLIPBOARD, /* key is the selection and value is the transfer token. */
+    SOLIN_WINDOW_GPU_LOST, /* Repaint the full window using CPU pixels. */
 };
 
 enum solin_clipboard_selection {
@@ -84,6 +90,7 @@ enum solin_window_manager_event_type {
     SOLIN_WINDOW_DAMAGE,
     SOLIN_WINDOW_HARDWARE,
     SOLIN_WINDOW_FULLSCREEN_REQUEST, /* input.value indicates requested state. */
+    SOLIN_WINDOW_MANAGER_GPU_LOST,
 };
 
 struct solin_window_open {
@@ -114,6 +121,21 @@ struct solin_window_pixels {
     struct solin_window_rect rect;
     unsigned *pixels;
     unsigned stride;
+};
+
+struct solin_window_gpu_image {
+    unsigned width, height;
+    unsigned capability[4];
+};
+
+struct solin_window_gpu_present {
+    struct solin_window_gpu_image image;
+    struct solin_window_rect damage;
+};
+
+struct solin_window_gpu_surface {
+    struct solin_window_gpu_image image;
+    unsigned source, window;
 };
 
 struct solin_window_manager_event {

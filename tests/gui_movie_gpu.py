@@ -15,7 +15,7 @@ from playwright.sync_api import sync_playwright
 from gui import ROOT, build_guest, gui, text_at, volume, wait_frame
 from gui_apps import wait_process
 from gui_launcher import open_application
-from gui_movie import FRAMES, HEIGHT, WIDTH
+from gui_movie import CONTROLS, FRAMES, HEIGHT, WIDTH
 from gui_movie_audio import AUDIO_PROBE, click_canvas, output_time
 from gui_triangle import metal_records
 
@@ -116,14 +116,18 @@ def cpu_milliseconds(shell, pid):
     return 10 * (int(values[11]) + int(values[12]))
 
 
-def checked_frames(log, width, height, format_id=3):
-    frames = [record for record in metal_records(log) if record.get("event") == "metal-texture-frame"
+def checked_frames(log, width, height, format_id=3, window=False):
+    event = "metal-window-rendered" if window else "metal-texture-frame"
+    formats = [3, 5] if window else [format_id]
+    frames = [record for record in metal_records(log) if record.get("event") == event
               and record.get("width") == width and record.get("height") == height
-              and record.get("formats") == [format_id]]
+              and record.get("formats") == formats]
     for frame in frames:
         assert frame["device"].startswith("Apple ") and frame["registry_class"].startswith("AGXAccelerator"), frame
         assert frame["gpu_status"] == "completed", frame
         assert 0 < frame["gpu_start_seconds"] < frame["gpu_end_seconds"] < math.inf, frame
+        if window:
+            assert frame["readback_bytes"] == 0, frame
     return frames
 
 
@@ -215,7 +219,9 @@ def exercise(disk, browser, label, directory):
             print(f"{label} {mode}: {cpu} ms guest CPU, {shown} shown, {dropped} dropped, "
                   f"{elapsed:.2f} s wall time.", flush=True)
             if mode == "metal":
-                window_frames = checked_frames(log, WIDTH, HEIGHT)
+                direct = os.environ.get("SOLIN_GPU_WINDOWS", "on") != "off"
+                window_frames = checked_frames(log, WIDTH, HEIGHT + CONTROLS if direct else HEIGHT,
+                                              window=direct)
                 assert len(window_frames) >= shown, (len(window_frames), shown)
                 fullscreen(viewer, shell, browser, directory / f"{label}-movie-fullscreen.png",
                            directory / f"{label}-movie-restored.png")

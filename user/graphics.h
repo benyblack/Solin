@@ -2,6 +2,7 @@
 #define SOLIN_USER_GRAPHICS_H
 
 #include "api.h"
+#include "window.h"
 #include <stdbool.h>
 #include <stdint.h>
 
@@ -16,6 +17,13 @@ struct graphics_layer {
     uint32_t width, height, opacity; /* 0 is transparent, 255 is opaque. */
 };
 
+struct graphics_compositor_layer {
+    struct graphics_layer layer;
+    struct solin_window_gpu_surface surface; /* Zero source selects a local texture. */
+};
+
+_Static_assert(sizeof(struct graphics_compositor_layer) == 56, "SGX1 compositor layer");
+
 /* SGX1 requests and SGR1 replies are little endian. Requests carry a payload
  * length followed by six arguments, and replies echo the request ID.
  * Packed RGB readback is BGRA, top to bottom. YUV planes are Y, Cb, Cr.
@@ -23,6 +31,7 @@ struct graphics_layer {
  */
 enum {
     GRAPHICS_UPLOAD = 1, GRAPHICS_DRAW, GRAPHICS_DELETE, GRAPHICS_CREATE, GRAPHICS_UPDATE,
+    GRAPHICS_WINDOW_PROBE, GRAPHICS_WINDOW_DRAW, GRAPHICS_WINDOW_COMPOSE, GRAPHICS_WINDOW_FORGET,
     GRAPHICS_REQUEST = 0x31584753, GRAPHICS_REPLY = 0x31524753,
 };
 
@@ -57,6 +66,11 @@ static inline int graphics_open_tcp(void)
 static inline int graphics_open(void)
 {
     return gpu_stream(0, 0, 0) == 0 ? GRAPHICS_NATIVE : -1;
+}
+
+static inline int graphics_open_compositor(void)
+{
+    return gpu_stream(4, 0, 0) == 0 ? GRAPHICS_NATIVE : -1;
 }
 
 static inline void graphics_close(int fd)
@@ -238,6 +252,62 @@ static inline int graphics_delete(int fd, uint32_t texture)
     return graphics_receive(fd, texture, 0, 0);
 }
 
+static inline bool graphics_window_available(unsigned window)
+{
+    return window_call(SOLIN_WINDOW_GPU_AVAILABLE, window, 0, 0) == 1;
+}
+
+static inline bool graphics_window_probe(int fd)
+{
+    const struct graphics_request request = {.magic = GRAPHICS_REQUEST,
+                                              .operation = GRAPHICS_WINDOW_PROBE};
+    return graphics_write(fd, &request, sizeof(request)) == 0 && graphics_receive(fd, 0, 0, 0) == 0;
+}
+
+/* Render and atomically publish one full, opaque window frame. Source textures
+ * remain local, and the published output is immutable until retired by Metal.
+ */
+static inline int graphics_present_window_rect(int fd, unsigned window, uint32_t frame_id,
+                                               uint32_t width, uint32_t height,
+                                               const struct graphics_layer *layers, uint32_t count,
+                                               struct solin_window_rect damage, uint32_t *gpu_ns)
+{
+    if (fd != GRAPHICS_NATIVE || !graphics_window_available(window) ||
+        !graphics_size(width, height) || count > GRAPHICS_MAX_LAYERS || (count && !layers))
+        return -1;
+    unsigned bytes = count * sizeof(*layers);
+    struct graphics_request request = {
+        GRAPHICS_REQUEST, GRAPHICS_WINDOW_DRAW, frame_id, bytes, width, height, count, 0, window, 0
+    };
+    struct solin_window_gpu_present present = {{.width = width, .height = height}, damage};
+    unsigned *capability = present.image.capability;
+    if (graphics_write(fd, &request, sizeof(request)) < 0 ||
+        graphics_write(fd, layers, bytes) < 0 ||
+        graphics_receive(fd, frame_id, sizeof(present.image.capability), gpu_ns) < 0 ||
+        graphics_read(fd, capability, sizeof(present.image.capability)) < 0)
+        return -1;
+    return window_call(SOLIN_WINDOW_GPU_PUBLISH, window, (unsigned long)&present, 0);
+}
+
+static inline int graphics_present_window(int fd, unsigned window, uint32_t frame_id,
+                                          uint32_t width, uint32_t height,
+                                          const struct graphics_layer *layers, uint32_t count,
+                                          uint32_t *gpu_ns)
+{
+    struct solin_window_rect damage = {0, 0, width, height};
+    return graphics_present_window_rect(fd, window, frame_id, width, height, layers, count,
+                                        damage, gpu_ns);
+}
+
+/* Called after closing a GPU window when its stream is shared with other windows. */
+static inline void graphics_forget_window(int fd, unsigned window)
+{
+    const struct graphics_request request = {.magic = GRAPHICS_REQUEST,
+                                             .operation = GRAPHICS_WINDOW_FORGET, .x = window};
+    if (fd == GRAPHICS_NATIVE && graphics_write(fd, &request, sizeof(request)) == 0)
+        graphics_receive(fd, 0, 0, 0);
+}
+
 static inline int graphics_draw(int fd, uint32_t frame_id, uint32_t width, uint32_t height,
                                 const struct graphics_layer *layers, uint32_t count,
                                 bool readback, uint32_t *gpu_ns)
@@ -282,16 +352,12 @@ static inline int graphics_render(int fd, uint32_t frame_id, uint32_t width, uin
     return graphics_render_rows(fd, frame_id, width, height, layers, count, bgra, width * 4, gpu_ns);
 }
 
-static inline int graphics_render_chunks(int fd, uint32_t frame_id, uint32_t width, uint32_t height,
-                                        const struct graphics_layer *layers, uint32_t count,
-                                        void *buffer, unsigned rows_per_chunk,
-                                        int (*consume)(void *context, unsigned y, unsigned rows,
-                                                       const void *bgra),
-                                        void *context, uint32_t *gpu_ns)
+static inline int graphics_read_chunks(int fd, uint32_t width, uint32_t height,
+                                      void *buffer, unsigned rows_per_chunk,
+                                      int (*consume)(void *context, unsigned y, unsigned rows,
+                                                     const void *bgra),
+                                      void *context)
 {
-    if (!buffer || !rows_per_chunk || !consume ||
-        graphics_draw(fd, frame_id, width, height, layers, count, true, gpu_ns) < 0)
-        return -1;
     int result = 0;
     for (unsigned y = 0; y < height;) {
         unsigned rows = height - y < rows_per_chunk ? height - y : rows_per_chunk;
@@ -302,6 +368,52 @@ static inline int graphics_render_chunks(int fd, uint32_t frame_id, uint32_t wid
         y += rows;
     }
     return result;
+}
+
+static inline int graphics_render_chunks(int fd, uint32_t frame_id, uint32_t width, uint32_t height,
+                                        const struct graphics_layer *layers, uint32_t count,
+                                        void *buffer, unsigned rows_per_chunk,
+                                        int (*consume)(void *context, unsigned y, unsigned rows,
+                                                       const void *bgra),
+                                        void *context, uint32_t *gpu_ns)
+{
+    if (!buffer || !rows_per_chunk || !consume ||
+        graphics_draw(fd, frame_id, width, height, layers, count, true, gpu_ns) < 0)
+        return -1;
+    return graphics_read_chunks(fd, width, height, buffer, rows_per_chunk, consume, context);
+}
+
+/* A positive result identifies the one-based index of an expired surface.
+ * The stream stays synchronized, so the compositor can refresh and retry.
+ */
+static inline int graphics_composite_chunks(int fd, uint32_t frame_id, unsigned x, unsigned y,
+                                           uint32_t width, uint32_t height,
+                                           const struct graphics_compositor_layer *layers,
+                                           uint32_t count, void *buffer, unsigned rows_per_chunk,
+                                           int (*consume)(void *context, unsigned y, unsigned rows,
+                                                          const void *bgra),
+                                           void *context)
+{
+    if (!graphics_size(width, height) || count > GRAPHICS_MAX_LAYERS || (count && !layers) ||
+        !buffer || !rows_per_chunk || !consume)
+        return -1;
+    unsigned bytes = count * sizeof(*layers);
+    struct graphics_request request = {
+        GRAPHICS_REQUEST, GRAPHICS_WINDOW_COMPOSE, frame_id, bytes, width, height, count, 0, x, y,
+    };
+    struct graphics_reply reply;
+    if (graphics_write(fd, &request, sizeof(request)) < 0 ||
+        graphics_write(fd, layers, bytes) < 0 ||
+        graphics_read(fd, &reply, sizeof(reply)) < 0 ||
+        reply.magic != GRAPHICS_REPLY || reply.id != frame_id)
+        return -1;
+    if (reply.status)
+        return !reply.bytes && reply.status <= count && layers[reply.status - 1].surface.source
+            ? (int)reply.status : -1;
+    if (reply.bytes != width * height * 4)
+        return -1;
+    int result = graphics_read_chunks(fd, width, height, buffer, rows_per_chunk, consume, context);
+    return result ? -1 : 0;
 }
 
 #endif

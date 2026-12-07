@@ -23,7 +23,7 @@ static inline long window_open(unsigned width, unsigned height, const char *titl
     return window_open_resizable(width, height, 0, 0, title);
 }
 
-/* Present part of a surface. Commit batches of writes into one damage notification.
+/* Stage part of a surface. A commit publishes the entire batch to the compositor.
  * The rectangle may become invalid if a resize occurs before presentation.
  */
 static inline long window_present(unsigned id, unsigned x, unsigned y, unsigned width,

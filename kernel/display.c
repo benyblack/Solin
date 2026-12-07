@@ -63,6 +63,8 @@ static volatile struct {
 } response;
 static uint32_t *backing;
 static struct solin_display_size dimensions = {SOLIN_DISPLAY_WIDTH, SOLIN_DISPLAY_HEIGHT};
+static struct gpu_rect frame;
+static unsigned frame_rows;
 
 static void set_address(unsigned reg, uintptr_t address)
 {
@@ -174,7 +176,8 @@ static size_t choose_scanout(void)
         response.modes[SCANOUT].enabled &&
         response.modes[SCANOUT].rect.width == SOLIN_DISPLAY_MAX_WIDTH &&
         response.modes[SCANOUT].rect.height == SOLIN_DISPLAY_MAX_HEIGHT &&
-        user_graphics_fits(high_bytes, SOLIN_WINDOW_MAX * high_bytes))
+        user_graphics_fits(high_bytes, SOLIN_WINDOW_MAX * high_bytes) &&
+        user_window_staging_fits(2 * SOLIN_WINDOW_MAX * high_bytes))
         dimensions = (struct solin_display_size){SOLIN_DISPLAY_MAX_WIDTH, SOLIN_DISPLAY_MAX_HEIGHT};
     return dimensions.width * dimensions.height * sizeof(uint32_t);
 }
@@ -213,12 +216,53 @@ int display_draw(unsigned x, unsigned y, unsigned width, unsigned height,
 {
     if (!ready)
         return SOLIN_DISPLAY_UNAVAILABLE;
+    if (frame.width && (x != frame.x || width != frame.width ||
+                        y != frame.y + frame_rows || height > frame.height - frame_rows))
+        return SOLIN_DISPLAY_INVALID;
     for (unsigned row = 0; row < height; ++row)
         memcpy(backing + (y + row) * dimensions.width + x, pixels + (size_t)row * stride,
                width * sizeof(*pixels));
+    if (frame.width) {
+        frame_rows += height;
+        return 0;
+    }
     if (!flush((struct gpu_rect){x, y, width, height})) {
         fail();
         return SOLIN_DISPLAY_IO;
     }
     return 0;
+}
+
+int display_frame_begin(unsigned x, unsigned y, unsigned width, unsigned height)
+{
+    if (!ready)
+        return SOLIN_DISPLAY_UNAVAILABLE;
+    if (frame.width || !width || !height || x >= dimensions.width || y >= dimensions.height ||
+        width > dimensions.width - x || height > dimensions.height - y)
+        return SOLIN_DISPLAY_INVALID;
+    frame = (struct gpu_rect){x, y, width, height};
+    frame_rows = 0;
+    return 0;
+}
+
+int display_frame_commit(void)
+{
+    if (!ready)
+        return SOLIN_DISPLAY_UNAVAILABLE;
+    if (!frame.width || frame_rows != frame.height)
+        return SOLIN_DISPLAY_INVALID;
+    struct gpu_rect complete = frame;
+    display_frame_abort();
+    /* QEMU handles one rectangle transfer before it can serve another display
+       update. The complete damage is then announced with one resource flush. */
+    if (!flush(complete)) {
+        fail();
+        return SOLIN_DISPLAY_IO;
+    }
+    return 0;
+}
+
+void display_frame_abort(void)
+{
+    frame.width = 0;
 }

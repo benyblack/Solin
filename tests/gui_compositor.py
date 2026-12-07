@@ -148,7 +148,7 @@ def live_overlap(viewer, shell, mode, log, wait, label):
     if mode == "metal":
         records = metal_records(log)
         command = next((frame for frame in records[len(previous):]
-                        if frame.get("event") == "metal-texture-frame"
+                        if frame.get("event") in ("metal-texture-frame", "metal-window-composited")
                         and frame["frame_id"] & (1 << 31)
                         and (frame["width"], frame["height"]) == damage), None)
         assert command and command["gpu_status"] == "completed", records[-4:]

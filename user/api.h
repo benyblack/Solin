@@ -13,6 +13,9 @@ long display_size(struct solin_display_size *out);
 /* Present a rectangle of XRGB8888 pixels. The source stride is in pixels. */
 long display_present(unsigned x, unsigned y, unsigned width, unsigned height,
                      const unsigned *pixels, unsigned stride);
+/* Stage contiguous full-width bands inside a repaint and publish them together.
+   The rectangle is used only with SOLIN_DISPLAY_FRAME_BEGIN. */
+long display_frame(unsigned operation, unsigned x, unsigned y, unsigned width, unsigned height);
 /* Wait for a keyboard or pointer event. Returns 1 on success. */
 long gui_event_read(solin_gui_event_t *event);
 

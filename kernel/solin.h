@@ -26,6 +26,7 @@ uint64_t process_current_pid(void);
 size_t process_memory_reserved(void);
 void *user_display_backing(size_t bytes);
 bool user_graphics_fits(size_t display_bytes, size_t window_bytes);
+bool user_window_staging_fits(size_t bytes);
 void *user_window_backing(size_t bytes);
 void reboot(void);
 void console_putc(char c);

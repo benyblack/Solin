@@ -95,6 +95,7 @@ syscall solin_service_control, SOLIN_SYS_SERVICE_CONTROL
 syscall gpu_stream, SOLIN_SYS_GPU_STREAM
 syscall display_size, SOLIN_SYS_DISPLAY_SIZE
 syscall display_present, SOLIN_SYS_DISPLAY_PRESENT
+syscall display_frame, SOLIN_SYS_DISPLAY_FRAME
 syscall gui_event_read, SOLIN_SYS_GUI_INPUT
 syscall window_call, SOLIN_SYS_WINDOW
 syscall pty_open, SOLIN_SYS_PTY_OPEN

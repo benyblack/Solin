@@ -9,6 +9,7 @@
  * Each process owns two single-producer/single-consumer byte rings. The
  * unprivileged ABI exposes byte copies, never the mapping or other slots. */
 enum { RING = 131072, HEADER = 64, FIRST = 4096, MAGIC = 0x31555047 };
+enum { COMPOSITOR = 1u << 30, SERIAL_MASK = COMPOSITOR - 1 };
 struct channel {
     volatile uint32_t generation, ack, tx_write, tx_read, rx_write, rx_read;
     uint8_t padding[HEADER - 6 * sizeof(uint32_t)];
@@ -27,11 +28,12 @@ void gpu_stream_init(uintptr_t base)
     /* QEMU may preserve RAM across a warm reboot. Invalidate previous
        sessions before assigning slots to processes in the new kernel. */
     for (unsigned i = 0; i < SOLIN_PROCESS_MAX; ++i) {
-        uint32_t previous = channels[i].ack & 0x7fffffffu;
+        uint32_t previous = channels[i].ack & SERIAL_MASK;
+        uint32_t generation = channels[i].generation & SERIAL_MASK;
         if (previous > serial)
             serial = previous;
-        if (channels[i].generation > serial)
-            serial = channels[i].generation;
+        if (generation > serial)
+            serial = generation;
         channels[i].generation = 0;
     }
     arch_barrier();
@@ -50,18 +52,37 @@ void gpu_stream_release(unsigned slot)
     }
 }
 
+uint32_t gpu_stream_session(unsigned slot, bool compositor)
+{
+    if (!channels)
+        return 0;
+    struct channel *c = &channels[slot];
+    uint32_t generation = c->generation;
+    return !!(generation & COMPOSITOR) == compositor && c->ack == generation ? generation : 0;
+}
+
+bool gpu_stream_alive(uint32_t session)
+{
+    if (!channels || !session)
+        return false;
+    for (unsigned i = 0; i < SOLIN_PROCESS_MAX; ++i)
+        if (channels[i].generation == session)
+            return channels[i].ack == session;
+    return false;
+}
+
 long gpu_stream_io(unsigned slot, unsigned op, void *data, size_t count)
 {
     if (!channels)
         return -1;
     struct channel *c = &channels[slot];
-    if (op == 0) {
+    if (op == 0 || op == 4) {
         if (c->generation)
             return -1;
-        serial = serial % 0x7fffffffu + 1;
+        serial = serial % SERIAL_MASK + 1;
         c->tx_write = c->rx_read = 0;
         arch_barrier();
-        c->generation = serial;
+        c->generation = serial | (op == 4 ? COMPOSITOR : 0);
         return 0;
     }
     if (op == 3) {

@@ -54,7 +54,7 @@ static struct desktop {
     unsigned *pixels;
     int width, height, gpu;
     unsigned fullscreen, gpu_frame;
-    bool toolbar_open, toolbar_uploaded, menu_uploaded;
+    bool toolbar_open, toolbar_uploaded, menu_uploaded, atomic_scanout;
     struct rect clip;
     struct window windows[SOLIN_WINDOW_MAX];
     unsigned count, focused, dragged, capture, capture_buttons;
@@ -341,7 +341,8 @@ static int gpu_menu(struct desktop *d, struct rect panel)
 struct gpu_scene {
     struct rect region;
     unsigned count;
-    struct graphics_layer layers[GRAPHICS_MAX_LAYERS];
+    bool shared;
+    struct graphics_compositor_layer layers[GRAPHICS_MAX_LAYERS];
 };
 
 static bool visible(struct rect area, struct rect region)
@@ -353,9 +354,14 @@ static bool visible(struct rect area, struct rect region)
 static void gpu_layer(struct gpu_scene *scene, unsigned texture, struct rect area)
 {
     if (visible(area, scene->region))
-        scene->layers[scene->count++] = (struct graphics_layer){
+        scene->layers[scene->count++].layer = (struct graphics_layer){
             texture, area.x - scene->region.x, area.y - scene->region.y, area.w, area.h, 255,
         };
+}
+
+static bool gpu_window_surface(const struct window *w, struct solin_window_gpu_surface *surface)
+{
+    return window_call(SOLIN_WINDOW_MANAGER_GPU_SURFACE, w->id, (unsigned long)surface, 0) == 1;
 }
 
 static int gpu_window(struct desktop *d, struct gpu_scene *scene, struct window *w)
@@ -382,6 +388,14 @@ static int gpu_window(struct desktop *d, struct gpu_scene *scene, struct window 
     }
     if (!visible(area, scene->region))
         return 0;
+    struct solin_window_gpu_surface surface;
+    if (gpu_window_surface(w, &surface)) {
+        gpu_layer(scene, 0, area);
+        scene->layers[scene->count - 1].surface = surface;
+        scene->shared = true;
+        w->texture_width = 0;
+        return 0;
+    }
     unsigned texture = GPU_SURFACE_BASE + w->texture_slot;
     if (w->texture_width != area.w || w->texture_height != area.h) {
         if (graphics_create(d->gpu, texture, GRAPHICS_BGRA, area.w, area.h) < 0)
@@ -404,7 +418,8 @@ static int gpu_present(void *context, unsigned y, unsigned rows, const void *pix
     return display_present(r->x, r->y + y, r->w, rows, pixels, r->w);
 }
 
-static int gpu_repaint(struct desktop *d, struct rect region)
+static int gpu_draw_scene(struct desktop *d, struct rect region,
+                          struct solin_window_gpu_surface *unavailable)
 {
     struct gpu_scene scene = {.region = region};
     gpu_layer(&scene, GPU_BACKGROUND, region);
@@ -429,21 +444,34 @@ static int gpu_repaint(struct desktop *d, struct rect region)
     }
     gpu_layer(&scene, GPU_POINTER, (struct rect){d->mouse_x, d->mouse_y, CURSOR_SIZE, CURSOR_SIZE});
     uint32_t frame = UINT32_C(0x80000000) | ++d->gpu_frame;
+    if (scene.shared) {
+        int result = graphics_composite_chunks(d->gpu, frame, region.x, region.y, region.w, region.h,
+                                               scene.layers, scene.count, d->pixels, BAND,
+                                               gpu_present, &region);
+        if (result > 0)
+            *unavailable = scene.layers[result - 1].surface;
+        return result;
+    }
+    struct graphics_layer local[GRAPHICS_MAX_LAYERS];
+    for (unsigned i = 0; i < scene.count; ++i)
+        local[i] = scene.layers[i].layer;
     return graphics_render_chunks(d->gpu, frame, region.w, region.h,
-                                  scene.layers, scene.count, d->pixels, BAND,
+                                  local, scene.count, d->pixels, BAND,
                                   gpu_present, &region, NULL);
 }
 
 static void cpu_compositor(struct desktop *d)
 {
-    if (d->gpu >= 0)
+    if (d->gpu >= 0) {
+        window_call(SOLIN_WINDOW_MANAGER_GPU_ENABLE, 0, 0, 0);
         graphics_close(d->gpu);
+    }
     d->gpu = -1;
 }
 
 static void init_compositor(struct desktop *d)
 {
-    d->gpu = graphics_open();
+    d->gpu = graphics_open_compositor();
     if (d->gpu >= 0) {
         unsigned background = BACKGROUND | 0xff000000u, edge = EDGE | 0xff000000u;
         d->clip = (struct rect){d->mouse_x, d->mouse_y, CURSOR_SIZE, CURSOR_SIZE};
@@ -451,31 +479,73 @@ static void init_compositor(struct desktop *d)
         draw_pointer(d);
         if (graphics_upload(d->gpu, GPU_BACKGROUND, GRAPHICS_BGRA, 1, 1, &background) == 0 &&
             graphics_upload(d->gpu, GPU_EDGE, GRAPHICS_BGRA, 1, 1, &edge) == 0 &&
-            gpu_upload_chrome(d, GPU_POINTER) == 0)
+            gpu_upload_chrome(d, GPU_POINTER) == 0) {
+            if (graphics_window_probe(d->gpu))
+                window_call(SOLIN_WINDOW_MANAGER_GPU_ENABLE, 0, 1, 0);
             return;
+        }
     }
     cpu_compositor(d);
 }
 
+static bool begin_repaint(const struct desktop *d, struct rect r)
+{
+    return !d->atomic_scanout || display_frame(SOLIN_DISPLAY_FRAME_BEGIN, r.x, r.y, r.w, r.h) == 0;
+}
+
+static bool end_repaint(const struct desktop *d, bool complete)
+{
+    if (!d->atomic_scanout)
+        return complete;
+    if (complete && display_frame(SOLIN_DISPLAY_FRAME_COMMIT, 0, 0, 0, 0) == 0)
+        return true;
+    display_frame(SOLIN_DISPLAY_FRAME_ABORT, 0, 0, 0, 0);
+    return false;
+}
+
+static int gpu_repaint(struct desktop *d, struct rect region, struct rect screen)
+{
+    struct solin_window_gpu_surface unavailable;
+    int result = gpu_draw_scene(d, region, &unavailable);
+    for (unsigned i = 0; result > 0 && i < 2 * SOLIN_WINDOW_MAX; ++i) {
+        /* Refreshing a retired texture can advance a window's scene version.
+           Repaint the full desktop to publish all of that version together. */
+        end_repaint(d, false);
+        window_call(SOLIN_WINDOW_MANAGER_GPU_INVALIDATE, unavailable.window,
+                    (unsigned long)&unavailable, 0);
+        if (!begin_repaint(d, screen))
+            return -1;
+        result = gpu_draw_scene(d, screen, &unavailable);
+    }
+    return result;
+}
+
 static bool repaint(struct desktop *d, struct rect region)
 {
-    struct rect r = intersect(region, (struct rect){0, 0, d->width, d->height});
+    struct rect screen = {0, 0, d->width, d->height};
+    struct rect r = intersect(region, screen);
     if (!r.w || !r.h)
         return true;
+    if (!begin_repaint(d, r))
+        return false;
     /* A fullscreen surface covers scanout by itself. Copy it in bounded bands
        without a second trip through the host renderer. */
     if (d->gpu >= 0 && !d->fullscreen) {
-        if (gpu_repaint(d, r) == 0)
-            return true;
+        if (gpu_repaint(d, r, screen) == 0)
+            return end_repaint(d, true);
+        end_repaint(d, false);
         cpu_compositor(d);
+        r = screen;
+        if (!begin_repaint(d, r))
+            return false;
     }
     for (int y = r.y; y < r.y + r.h; y += BAND) {
         d->clip = (struct rect){r.x, y, r.w, min(BAND, r.y + r.h - y)};
         draw(d);
         if (display_present(r.x, y, r.w, d->clip.h, d->pixels, r.w) < 0)
-            return false;
+            return end_repaint(d, false);
     }
-    return true;
+    return end_repaint(d, true);
 }
 
 static void send(unsigned id, solin_gui_event_t event)
@@ -679,7 +749,9 @@ static bool repaint_surface(struct desktop *d, unsigned id, struct solin_window_
         return true;
     }
     struct rect area = content(w);
-    if (d->gpu >= 0 && !d->fullscreen && w->texture_width == area.w && w->texture_height == area.h) {
+    struct solin_window_gpu_surface surface;
+    if (d->gpu >= 0 && !d->fullscreen && w->texture_width == area.w && w->texture_height == area.h &&
+        !gpu_window_surface(w, &surface)) {
         int result = gpu_surface_upload(d, w, (struct rect){damage.x, damage.y, damage.width, damage.height});
         if (result < 0)
             cpu_compositor(d);
@@ -1061,6 +1133,7 @@ int main(void)
     }
     d->width = size.width;
     d->height = size.height;
+    d->atomic_scanout = display_frame(SOLIN_DISPLAY_FRAME_ABORT, 0, 0, 0, 0) == 0;
     d->mouse_x = d->width / 2;
     d->mouse_y = d->height / 2;
     d->pixels = user_alloc(d->width * BAND * sizeof(*d->pixels));
@@ -1085,6 +1158,10 @@ int main(void)
         case SOLIN_WINDOW_REMOVED: running = remove_window(d, event.id); break;
         case SOLIN_WINDOW_DAMAGE: running = repaint_surface(d, event.id, event.damage); break;
         case SOLIN_WINDOW_HARDWARE: running = hardware(d, event.input); break;
+        case SOLIN_WINDOW_MANAGER_GPU_LOST:
+            cpu_compositor(d);
+            running = repaint(d, (struct rect){0, 0, d->width, d->height});
+            break;
         case SOLIN_WINDOW_FULLSCREEN_REQUEST:
             running = fullscreen_request(d, event.id, event.input.value != 0);
             break;

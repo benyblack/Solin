@@ -10,6 +10,7 @@ from pathlib import Path
 
 AREA, FIRST, RING, HEADER, SLOTS = 4 << 20, 4096, 1 << 17, 64, 11
 MASK = 0xffffffff
+COMPOSITOR = 1 << 30  # High bit 31 is reserved for stream failure.
 # Pair release/acquire publication with the guest's barriers. These counters
 # are naturally aligned 32-bit integers in RAM shared with another process.
 atomic = ctypes.CDLL("libatomic.so.1")
@@ -38,7 +39,9 @@ class Channel:
         if generation:
             self.sock = socket.create_connection(("host.docker.internal", self.endpoint["port"]), timeout=3)
             self.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-            self.sock.sendall((self.endpoint["token"] + "\n").encode())
+            compositor = int(bool(generation & COMPOSITOR))
+            self.sock.sendall((self.endpoint["token"] + "\n").encode() +
+                              struct.pack("<4sII", b"SGM1", generation, compositor))
             self.sock.setblocking(False)
             store(self.header + 12, 0, 3)  # tx_read
             store(self.header + 16, 0, 3)  # rx_write
