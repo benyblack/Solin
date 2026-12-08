@@ -42,12 +42,15 @@ uint32_t store_modified(unsigned slot);
 struct store_metadata store_metadata(unsigned slot);
 unsigned store_permissions(unsigned slot, struct store_metadata metadata);
 bool store_symlink(unsigned slot);
+bool store_socket(unsigned slot);
 bool store_explicit_mode(unsigned slot);
 int store_readlink(unsigned slot, char *target, unsigned capacity);
 bool store_create_symlink(const struct path *path, const char *target, uint32_t now,
                           uint32_t uid, uint32_t gid);
 bool store_create_directory(const struct path *path, unsigned mode, uint32_t now,
                             uint32_t uid, uint32_t gid);
+unsigned store_create_socket(const struct path *path, unsigned mode, uint32_t now,
+                             uint32_t uid, uint32_t gid);
 bool store_set_metadata(unsigned slot, const struct store_metadata *metadata);
 bool store_full(void);
 bool store_out_of_space(void);

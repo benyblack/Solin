@@ -189,7 +189,8 @@ static int file_permissions(const char *name, const char *attributes)
         return 3;
     struct store_metadata metadata = store_metadata(path.slot);
     if (!attributes) {
-        printf("%s %u:%u:%03o\n", metadata.symlink ? "link" : store_directory(path.slot) ? "dir" : "file",
+        printf("%s %u:%u:%03o\n", metadata.symlink ? "link" : store_directory(path.slot) ? "dir" :
+               store_socket(path.slot) ? "socket" : "file",
                metadata.uid, metadata.gid, store_permissions(path.slot, metadata));
         return 0;
     }
@@ -201,7 +202,8 @@ static int file_permissions(const char *name, const char *attributes)
         char *end;
         errno = 0;
         fields[i] = strtoul(attributes, &end, i == 2 ? 8 : 10);
-        if (errno || end == attributes || fields[i] > (i == 2 ? 0777u : UINT32_MAX - 1) ||
+        if (errno || end == attributes ||
+            fields[i] > (i == 2 ? (store_directory(path.slot) ? 01777u : 0777u) : UINT32_MAX - 1) ||
             *end != (i == 2 ? '\0' : ':'))
             return error("Supply numeric UID:GID:MODE with mode in octal.");
         if (i < 2)
@@ -261,7 +263,7 @@ int main(int argc, char **argv)
         return 0;
     }
     if (argc == 3 && strcmp(argv[1], "mark-release") == 0)
-        return store_set_system_release(34) && fclose(disk) == 0 ? 0 : error("Cannot mark system release.");
+        return store_set_system_release(35) && fclose(disk) == 0 ? 0 : error("Cannot mark system release.");
     if (argc == 5 && strcmp(argv[1], "rename") == 0)
         return rename_file(argv[3], argv[4]);
     bool symlink = strcmp(argv[1], "symlink") == 0;

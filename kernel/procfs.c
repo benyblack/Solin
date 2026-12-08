@@ -103,6 +103,16 @@ bool procfs_is_character(procfs_node node)
            node == DEVFS_PTMX || procfs_pts_terminal(node);
 }
 
+void procfs_owner(procfs_node node, uint32_t *uid, uint32_t *gid)
+{
+    enum node_kind kind = node_kind(node);
+    uint64_t pid = node_pid(node);
+    if (kind == PID_FD_LINK)
+        procfs_process_owner(pid / SOLIN_FD_MAX, uid, gid);
+    else if (kind >= PID_DIR && kind <= PID_FD)
+        procfs_process_owner(pid, uid, gid);
+}
+
 long procfs_type(procfs_node node, enum procfs_type *type)
 {
     enum node_kind kind = node_kind(node);

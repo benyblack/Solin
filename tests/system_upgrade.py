@@ -51,7 +51,7 @@ def upgrade(old_image, occupied_slots=False):
         original = image_digest(volume, "solin.img")
         shell_tools.IMAGE = IMAGE
         with boot(volume) as sh:
-            if old_release < 34:
+            if old_release < 35:
                 assert "Booting trial kernel." in sh.startup, sh.startup
             if old_release in (26, 27, 28, 29, 30, 31):
                 assets = (("desktop.elf", "/bin/desktop"), ("terminal.elf", "/bin/terminal"),
@@ -63,10 +63,18 @@ def upgrade(old_image, occupied_slots=False):
                         IMAGE, "/usr/share/solin/" + source,
                     ], text=True).split()[0]
                     assert sh("pkg digest " + installed).strip() == expected, installed
-            if old_release in (32, 33):
+            if old_release in (32, 33, 34):
                 expected = subprocess.check_output(["docker", "run", "--rm", "--entrypoint", "sha256sum",
                                                     IMAGE, "/usr/share/solin/kernel/user.c"], text=True).split()[0]
                 assert sh("pkg digest /kernel/user.c").strip() == expected
+            if old_release == 34:
+                for source, installed in (("editor.elf", "/bin/editor"),
+                                          ("user/editor_sftp.h", "/user/editor_sftp.h"),
+                                          ("kernel/local_rights.h", "/kernel/local_rights.h")):
+                    expected = subprocess.check_output(
+                        ["docker", "run", "--rm", "--entrypoint", "sha256sum", IMAGE,
+                         "/usr/share/solin/" + source], text=True).split()[0]
+                    assert sh("pkg digest " + installed).strip() == expected, installed
             assert sh("cat /upgrade-note") == "original\n"
             assert sh("cat /kernel/banner.h").strip() == '#define SOLIN_BANNER "Saved banner"'
             assert "File not found" in sh("cat /bin/ed")
@@ -99,12 +107,12 @@ def upgrade(old_image, occupied_slots=False):
             assert sh("cat /upgrade-note") == "original\n" and "consistent" in sh("fsck")
         if old_release < 16:
             assert image_digest(volume, "solin-before-v16.img") == original
-        if occupied_slots and old_release < 34:
+        if occupied_slots and old_release < 35:
             backup = {25: "solin-before-v26.img", 26: "solin-before-v28.img",
                       27: "solin-before-v28.img", 28: "solin-before-v29.img",
                       29: "solin-before-v30.img", 30: "solin-before-v32.img",
                       31: "solin-before-v32.img", 32: "solin-before-v33.img",
-                      33: "solin-before-v34.img"}.get(old_release, "solin-before-v25.img")
+                      33: "solin-before-v34.img", 34: "solin-before-v35.img"}.get(old_release, "solin-before-v25.img")
             assert image_digest(volume, backup) == original
     finally:
         shell_tools.IMAGE = IMAGE

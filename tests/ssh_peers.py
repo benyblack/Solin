@@ -34,11 +34,11 @@ def host_key(shell):
     raise AssertionError(result)
 
 
-def prepare(disk, address, root, bootstrap, ssh_only):
+def prepare(disk, address, root, bootstrap, ssh_only, extra=()):
     targets = ["install-dropbear", "install-ssh-client"]
     if not ssh_only:
         targets += ["install-rsync", "install-git"]
-    subprocess.run(["make", *targets, "SOLIN_VOLUME=" + disk, f"SSH_PUBLIC_KEY={root}.pub",
+    subprocess.run(["make", *targets, *extra, "SOLIN_VOLUME=" + disk, f"SSH_PUBLIC_KEY={root}.pub",
                     f"DEV_SSH_PUBLIC_KEY={bootstrap}.pub"], cwd=ROOT, check=True)
     with boot(disk, startup_timeout=90) as shell:
         assert shell(f"write /etc/network.conf static {address} 255.255.255.0") == ""

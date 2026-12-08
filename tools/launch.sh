@@ -28,15 +28,15 @@ edit_disk() (
         *:0) solin-seed "$pending" existing-userland || exit 1 ;;
         *:1) solin-seed "$pending" existing-shell || exit 1 ;;
         *:2) solin-seed "$pending" existing-native || exit 1 ;;
-        *:3|*:4|*:5|*:6|*:7|*:8|*:9|*:10|*:11|*:12|*:13|*:14|*:15|*:16|*:17|*:18|*:19|*:20|*:21|*:22|*:23|*:24|*:25|*:26|*:27|*:28|*:29|*:30|*:31|*:32|*:33)
+        *:3|*:4|*:5|*:6|*:7|*:8|*:9|*:10|*:11|*:12|*:13|*:14|*:15|*:16|*:17|*:18|*:19|*:20|*:21|*:22|*:23|*:24|*:25|*:26|*:27|*:28|*:29|*:30|*:31|*:32|*:33|*:34)
             solin-seed "$pending" "stock-v$release" || exit 1 ;;
-        *:34) ;;
+        *:35) ;;
         *) echo "Unsupported system release $release." >&2; exit 1 ;;
     esac
     if [ "$(stat -c %s "$pending")" = 134217728 ]; then
         disktool boot-seed "$pending" /solin.elf || exit 1
     fi
-    if [ "$release" -ge 3 ] && [ "$release" -lt 34 ] && [ "$bytes" != 134217728 ]; then
+    if [ "$release" -ge 3 ] && [ "$release" -lt 35 ] && [ "$bytes" != 134217728 ]; then
         # A previous upgrade may already have moved the confirmed kernel to B.
         # Only rotate factory slots, preserving custom kernels and managed releases.
         slot=$(disktool factory-upgrade-slot "$pending") || exit 1
@@ -65,6 +65,7 @@ edit_disk() (
                         30|31) backup=/data/solin-before-v32.img ;;
                         32) backup=/data/solin-before-v33.img ;;
                         33) backup=/data/solin-before-v34.img ;;
+                        34) backup=/data/solin-before-v35.img ;;
                     esac
                     if [ ! -e "$backup" ]; then
                         ln "$disk" "$backup" || exit 1
@@ -158,6 +159,7 @@ edit_disk() (
         install-dropbear) assets=/linux-ssh-apps; apps="busybox dash dropbear dropbearkey sftp-server" ;;
         install-ssh-client) assets=/linux-ssh-client-apps; apps="ssh ssh-keygen" ;;
         install-rsync) assets=/linux-rsync; apps="rsync" ;;
+        install-tmux) assets=/linux-tmux; apps="tmux" ;;
         *) apps="" ;;
     esac
     if [ -n "$apps" ]; then
@@ -213,6 +215,18 @@ edit_disk() (
     if [ "$1" = install-dropbear ]; then
         solin-configure-ssh "$pending" /input/authorized_key || exit 1
     fi
+    if [ "$1" = install-tmux ]; then
+        if temporary=$(disktool stat "$pending" /tmp); then
+            case "$temporary" in
+                "dir "*) ;;
+                *) echo "/tmp is occupied by a non-directory entry." >&2; exit 1 ;;
+            esac
+        else
+            [ "$?" = 3 ] || exit 1
+            disktool mkdir "$pending" /tmp || exit 1
+            disktool set-permissions "$pending" /tmp 0:0:1777 || exit 1
+        fi
+    fi
     if [ "$1" = install-ssh-client ]; then
         if disktool stat "$pending" /etc/passwd >/dev/null; then
             :
@@ -262,7 +276,7 @@ edit_disk() (
 )
 
 case ${1:-} in
-    install-film|install-xmessage|install-xterm|install-xedit|install-xapps|install-xeyes|install-linux-apps|install-tar|install-sqlite3|install-curl|install-linux-dev-apps|install-dash|install-make|install-git|install-nginx|install-runtime-curl|install-git-https|install-python3|install-runtime-apps|install-dropbear|install-ssh-client|install-rsync) edit_disk "$1"; exit ;;
+    install-film|install-xmessage|install-xterm|install-xedit|install-xapps|install-xeyes|install-linux-apps|install-tar|install-sqlite3|install-curl|install-linux-dev-apps|install-dash|install-make|install-git|install-nginx|install-runtime-curl|install-git-https|install-python3|install-runtime-apps|install-dropbear|install-ssh-client|install-rsync|install-tmux) edit_disk "$1"; exit ;;
 esac
 if [ "${1:-}" = install-htop ]; then
     edit_disk install-htop
@@ -280,7 +294,7 @@ case $(stat -c %s "$disk") in
     8192|532480|67141632) edit_disk upgrade ;;
     *)
         release=$(disktool release "$disk")
-        if [ "$release" != 34 ]; then edit_disk upgrade; fi
+        if [ "$release" != 35 ]; then edit_disk upgrade; fi
         ;;
 esac
 qemu=qemu-system-aarch64

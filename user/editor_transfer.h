@@ -3,7 +3,7 @@
 
 static bool transfer_selected(const struct editor *d)
 {
-    return !d->trash_view && d->selected < d->row_count;
+    return !d->remote.connected && !d->trash_view && d->selected < d->row_count;
 }
 
 static bool transfer_source(const struct editor *d, struct solin_file_transfer *transfer)
@@ -183,7 +183,7 @@ static void transfer_resolve(struct editor *d, bool keep_both)
 
 static bool transfer_key(struct editor *d, unsigned key, unsigned modifiers, bool repeat)
 {
-    if (repeat || !(modifiers & SOLIN_GUI_MOD_CONTROL))
+    if (d->remote.connected || repeat || !(modifiers & SOLIN_GUI_MOD_CONTROL))
         return false;
     if (key == 14) {
         transfer_new_window(d);
@@ -216,7 +216,7 @@ static void transfer_drop(struct editor *d, const solin_gui_event_t *event)
     struct solin_file_transfer transfer;
     if (transfer_call(d, SOLIN_FILES_READ_DROP, (unsigned long)&transfer) <= 0 ||
         d->naming || choosing_app(d) || actions_menu(d) || trash_confirming(d) ||
-        d->transfer_conflict.path[0] || d->trash_view)
+        d->transfer_conflict.path[0] || d->trash_view || d->remote.connected || d->remote.pid)
         return;
     int x = event->x, y = event->y + TOP;
     const struct rect files = {DESKTOP_FILES_PANEL_X, TOP,

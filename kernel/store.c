@@ -43,6 +43,8 @@ struct entry_extension {
 enum {
     ENTRY_EXTENSION_MAGIC = 0x314d4c53,
     ENTRY_EXTENSION_OFFSET = LINE_SIZE - 1 - sizeof(struct entry_extension),
+    SOCKET_MARKER = 0x31534c53,
+    SOCKET_MARKER_OFFSET = ENTRY_EXTENSION_OFFSET - sizeof(uint32_t),
 };
 struct page_reference { uint32_t checksum; uint16_t block, reserved; };
 struct snapshot {
@@ -515,6 +517,21 @@ unsigned store_permissions(unsigned slot, struct store_metadata metadata)
 bool store_symlink(unsigned slot)
 {
     return slot < FILE_COUNT && entry_extension(&store_files()[slot]).symlink;
+}
+
+bool store_socket(unsigned slot)
+{
+    /* A socket uses an empty inline entry. Older readers see an empty file
+       and can still load checkpoints containing the socket. */
+    if (slot >= FILE_COUNT || store_directory(slot) ||
+        namespaces[active].attrs[slot].regular_payload || namespaces[active].extents[slot].size)
+        return false;
+    const struct file *file = &store_files()[slot];
+    if (!file->name[0] || file->text[0] || !entry_extension(file).magic)
+        return false;
+    uint32_t marker;
+    memcpy(&marker, file->text + SOCKET_MARKER_OFFSET, sizeof(marker));
+    return marker == SOCKET_MARKER;
 }
 
 bool store_explicit_mode(unsigned slot)
@@ -1203,7 +1220,7 @@ int store_read_file(unsigned slot, void *buffer, unsigned capacity)
    This header check supplies the directory mode. Exec validates every segment. */
 bool store_executable(unsigned slot)
 {
-    if (store_symlink(slot))
+    if (store_symlink(slot) || store_socket(slot))
         return false;
     struct store_metadata metadata = store_metadata(slot);
     if (metadata.mode != STORE_DEFAULT_MODE)
@@ -1295,6 +1312,24 @@ bool store_create_directory(const struct path *path, unsigned mode, uint32_t now
     const struct store_metadata metadata = {.mode = mode, .modified = now, .uid = uid, .gid = gid};
     set_metadata(ns, slot, &metadata);
     return publish(ns, slot, NO_SLOT);
+}
+
+unsigned store_create_socket(const struct path *path, unsigned mode, uint32_t now,
+                             uint32_t uid, uint32_t gid)
+{
+    out_of_space = false;
+    if (!valid_target(path) || path->slot != NO_SLOT)
+        return NO_SLOT;
+    unsigned slot = target_slot(path);
+    struct namespace_state *ns = slot < FILE_COUNT ? edit() : NULL;
+    if (!ns || !set_entry(ns, path->parent, path->name, slot, "", false,
+                         (struct extent){0}, false, now))
+        return NO_SLOT;
+    const struct store_metadata metadata = {.mode = mode, .modified = now, .uid = uid, .gid = gid};
+    set_metadata(ns, slot, &metadata);
+    uint32_t marker = SOCKET_MARKER;
+    memcpy(ns->files[slot].text + SOCKET_MARKER_OFFSET, &marker, sizeof(marker));
+    return publish(ns, slot, NO_SLOT) ? slot : NO_SLOT;
 }
 
 static bool write_metadata(struct namespace_state *ns, unsigned slot,

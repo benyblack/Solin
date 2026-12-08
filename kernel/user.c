@@ -1343,6 +1343,16 @@ bool procfs_process_get(uint64_t pid, struct procfs_process_info *info)
     return true;
 }
 
+void procfs_process_owner(uint64_t pid, uint32_t *uid, uint32_t *gid)
+{
+    struct process *process = find_process(pid);
+    if (process) {
+        const struct process *leader = linux_process(process);
+        *uid = leader->uid.effective;
+        *gid = leader->gid.effective;
+    }
+}
+
 bool procfs_process_can_inspect(uint64_t pid)
 {
     struct process *target = find_process(pid);
@@ -3244,11 +3254,16 @@ static long linux_setpgid(int32_t pid, int32_t group)
         return -LINUX_EACCES;
 
     uint64_t new_group = group ? (uint64_t)group : target->pid;
+    if (new_group == target->group)
+        return 0;
+    /* A new foreground job returns the terminal to its parent group's shell. */
+    uint64_t owner = target->parent;
     if (new_group != target->pid) {
         bool found = false;
         for (unsigned i = 0; i < SOLIN_PROCESS_MAX; ++i) {
             const struct process *member = &processes[i];
             if (member->pid && member->group == new_group && member->session == leader->session) {
+                owner = member->group_owner;
                 found = true;
                 break;
             }
@@ -3259,8 +3274,10 @@ static long linux_setpgid(int32_t pid, int32_t group)
 
     for (unsigned i = 0; i < SOLIN_PROCESS_MAX; ++i) {
         struct process *task = &processes[i];
-        if (task->pid && linux_process(task) == target)
+        if (task->pid && linux_process(task) == target) {
             task->group = new_group;
+            task->group_owner = owner;
+        }
     }
     return 0;
 }
@@ -3558,7 +3575,7 @@ static long linux_runtime_call(struct user_context *frame)
     case LINUX_SYS_RECVFROM:
     case LINUX_SYS_SETSOCKOPT:
     case LINUX_SYS_GETSOCKOPT:
-        return fd_linux_socket_syscall(&leader->descriptors, a[8], a);
+        return fd_linux_socket_syscall(&leader->descriptors, leader->cwd, leader->umask, a[8], a);
     case LINUX_SYS_EPOLL_CREATE1:
         return fd_linux_epoll_create(&leader->descriptors, a[0]);
     case LINUX_SYS_EVENTFD2:
@@ -3682,7 +3699,8 @@ static long dispatch(struct user_context *frame)
         long result = linux_dispatch(frame);
         if (result == -LINUX_EPIPE &&
             (call == LINUX_SYS_WRITE || call == LINUX_SYS_WRITEV ||
-             (call == LINUX_SYS_SENDTO && !(flags & LINUX_MSG_NOSIGNAL))))
+             (call == LINUX_SYS_SENDTO && !(flags & LINUX_MSG_NOSIGNAL)) ||
+             (call == LINUX_SYS_SENDMSG && !(frame->x[2] & LINUX_MSG_NOSIGNAL))))
             linux_queue_signal(linux_process(current), current, LINUX_SIGPIPE);
         return result;
     }
@@ -4067,6 +4085,8 @@ static bool blocked_ready(struct process *p)
             return linux_wait_expired(p) || fd_linux_epoll_ready(descriptors, p->context.x[0]);
         if (p->context.x[8] == LINUX_SYS_PSELECT6)
             return linux_wait_expired(p) || linux_select_events(p, NULL);
+        if (p->context.x[8] == LINUX_SYS_FLOCK)
+            return fd_linux_flock_ready(descriptors, (int)p->context.x[0], p->context.x[1]);
         if (p->context.x[8] == LINUX_SYS_NANOSLEEP)
             return linux_wait_expired(p);
         if (p->context.x[8] == LINUX_SYS_IOCTL) {

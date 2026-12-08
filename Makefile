@@ -105,6 +105,13 @@ install-rsync: $(GUI_BUILD)
 		docker run --rm --platform linux/arm64 --network none -v "$(SOLIN_VOLUME):/data" \
 			--mount "type=bind,source=$$files,target=/linux-rsync,readonly" "$${SOLIN_TEST_IMAGE:-solin-vm}" $@
 
+.PHONY: install-tmux
+install-tmux: $(GUI_BUILD)
+	@set -eu; files=$$(mktemp -d); trap 'rm -rf "$$files"' EXIT; \
+		docker build --platform linux/arm64 -f tools/linux-tmux.Dockerfile --output "type=local,dest=$$files" tools; \
+		docker run --rm --platform linux/arm64 --network none -v "$(SOLIN_VOLUME):/data" \
+			--mount "type=bind,source=$$files,target=/linux-tmux,readonly" "$${SOLIN_TEST_IMAGE:-solin-vm}" $@
+
 .PHONY: install-xeyes
 install-xeyes: $(GUI_BUILD)
 	@set -eu; files=$$(mktemp -d); trap 'rm -rf "$$files"' EXIT; \

@@ -18,6 +18,7 @@ long procfs_lookup(procfs_node dir, const char *name, bool follow, procfs_node *
 long procfs_read(procfs_node node, void *buffer, size_t count, uint64_t offset);
 long procfs_readdir(procfs_node dir, uint64_t index, char name[NAME_SIZE], procfs_node *node);
 long procfs_readlink(procfs_node node, char *buffer, size_t count);
+void procfs_owner(procfs_node node, uint32_t *uid, uint32_t *gid);
 struct pty;
 struct pty *procfs_pts_terminal(procfs_node node);
 procfs_node procfs_pts_node(const struct pty *terminal);
@@ -39,6 +40,7 @@ struct procfs_system_info {
 };
 
 bool procfs_process_get(uint64_t pid, struct procfs_process_info *info);
+void procfs_process_owner(uint64_t pid, uint32_t *uid, uint32_t *gid);
 bool procfs_process_can_inspect(uint64_t pid);
 uint64_t procfs_process_pid(unsigned slot);
 size_t procfs_process_cmdline(uint64_t pid, void *buffer, size_t count, uint64_t offset);

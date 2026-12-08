@@ -16,6 +16,12 @@ enum {
     TRASH_ID_SIZE = 17, KEY_F2 = 60,
 };
 
+static unsigned length(const char *text);
+static void copy(char *out, const char *in, unsigned bytes);
+static const char *base_name(const char *path);
+
+#include "editor_sftp.h"
+
 enum color {
     BACKGROUND = 0xe9eeec, PAPER = 0xffffff,
     INK = 0x172b32, MUTED = 0x506267, EDGE = 0xb5c4c4,
@@ -27,11 +33,11 @@ enum focus {
     FILES, OPEN, OPEN_WITH, UP, PREVIOUS, NEXT, NEW, EDITOR, SAVE, REVERT, FILE_ACTIONS,
     MAIN_FOCUS_COUNT, NAME = MAIN_FOCUS_COUNT, CREATE, CANCEL,
     CHOOSE_EDITOR, CHOOSE_XEDIT, CHOOSE_CANCEL,
-    ACTION_RENAME, ACTION_FOLDER, ACTION_COPY, ACTION_CUT, ACTION_PASTE, ACTION_NEW_WINDOW,
+    ACTION_SERVER, ACTION_RENAME, ACTION_FOLDER, ACTION_COPY, ACTION_CUT, ACTION_PASTE, ACTION_NEW_WINDOW,
     ACTION_MOVE_TO_TRASH, ACTION_TRASH, TRASH_CANCEL, TRASH_CONFIRM, FOCUS_COUNT,
 };
 
-enum name_operation { NAME_NONE, NAME_FILE, NAME_FOLDER, NAME_RENAME };
+enum name_operation { NAME_NONE, NAME_FILE, NAME_FOLDER, NAME_RENAME, NAME_SERVER };
 
 struct rect {
     int x, y, w, h;
@@ -53,14 +59,14 @@ static const struct rect controls[FOCUS_COUNT] = {
 };
 
 static const char *const action_labels[] = {
-    [ACTION_RENAME - ACTION_RENAME] = "Rename",
-    [ACTION_FOLDER - ACTION_RENAME] = "New Folder",
-    [ACTION_COPY - ACTION_RENAME] = "Copy",
-    [ACTION_CUT - ACTION_RENAME] = "Cut",
-    [ACTION_PASTE - ACTION_RENAME] = "Paste",
-    [ACTION_NEW_WINDOW - ACTION_RENAME] = "New Window",
-    [ACTION_MOVE_TO_TRASH - ACTION_RENAME] = "Move to Trash",
-    [ACTION_TRASH - ACTION_RENAME] = "Trash",
+    [ACTION_RENAME - ACTION_SERVER] = "Rename",
+    [ACTION_FOLDER - ACTION_SERVER] = "New Folder",
+    [ACTION_COPY - ACTION_SERVER] = "Copy",
+    [ACTION_CUT - ACTION_SERVER] = "Cut",
+    [ACTION_PASTE - ACTION_SERVER] = "Paste",
+    [ACTION_NEW_WINDOW - ACTION_SERVER] = "New Window",
+    [ACTION_MOVE_TO_TRASH - ACTION_SERVER] = "Move to Trash",
+    [ACTION_TRASH - ACTION_SERVER] = "Trash",
 };
 
 struct editor {
@@ -89,7 +95,7 @@ struct editor {
     enum name_operation naming;
     bool name_selected;
     bool xedit_available;
-    char name[SOLIN_COMPONENT_MAX];
+    char name[sizeof("sftp://dev@") + SFTP_NAME_MAX + SOLIN_PATH_MAX];
     char name_parent[SOLIN_PATH_MAX];
     char rename_source[SOLIN_PATH_MAX];
     unsigned name_size;
@@ -100,6 +106,17 @@ struct editor {
     struct solin_file_transfer transfer_drag, transfer_conflict;
     char transfer_destination[SOLIN_PATH_MAX];
     bool transfer_keep_both;
+
+    struct {
+        char host[SFTP_NAME_MAX], pending_host[SFTP_NAME_MAX];
+        char local_directory[SOLIN_PATH_MAX], path[SOLIN_PATH_MAX];
+        struct sftp_request request;
+        struct sftp_response response;
+        long pid;
+        int input, output;
+        unsigned written, received;
+        bool connected, connecting, cancelled;
+    } remote;
 };
 
 static struct editor editor = {
@@ -148,9 +165,15 @@ static unsigned text_columns(const struct editor *d)
 static struct rect control_rect(const struct editor *d, enum focus control)
 {
     int dx = d->width - WIDTH, dy = d->height - HEIGHT;
-    if (control >= ACTION_RENAME && control <= ACTION_TRASH) {
+    if (control >= ACTION_SERVER && control <= ACTION_TRASH) {
         int height = max(24, (int)editor_font(d)->height + 4);
-        return (struct rect){24, 394 + dy - (ACTION_TRASH - control + 1) * height, 188, height};
+        int bottom = 394 + dy;
+        int row = 1;
+        if (!d->remote.connected) {
+            height = min(height, (bottom - TOP - 4) / (ACTION_TRASH - ACTION_SERVER + 1));
+            row = ACTION_TRASH - control + 1;
+        }
+        return (struct rect){24, bottom - row * height, 188, height};
     }
     struct rect r = controls[control];
     switch (control) {
@@ -289,6 +312,9 @@ static bool transfer_selected(const struct editor *d);
 
 static bool enabled(const struct editor *d, enum focus control)
 {
+    if (d->remote.connected &&
+        (control == OPEN_WITH || control == NEW || (control >= ACTION_RENAME && control <= ACTION_TRASH)))
+        return false;
     switch (control) {
     case FILES:
     case OPEN:
@@ -321,7 +347,8 @@ static void button(struct editor *d, enum focus control, const char *title, bool
     fill(d, r, !active ? DISABLED : primary ? ACCENT : PAPER);
     border(d, r, focus ? 2 : 1, focus || (primary && active) ? ACCENT : EDGE);
     const struct native_font *font = editor_font(d);
-    if (control == OPEN_WITH || control == FILE_ACTIONS || label_width(font, title) > r.w - 6)
+    if (control == OPEN_WITH || control == FILE_ACTIONS || label_width(font, title) > r.w - 6 ||
+        ((control >= ACTION_SERVER && control <= ACTION_TRASH) && (int)font->height + 4 > r.h))
         font = small_font(d);
     if (label_width(font, title) > r.w - 4)
         font = &native_font_term_compact;
@@ -360,12 +387,15 @@ static void draw_files(struct editor *d)
         DESKTOP_FILES_PANEL_RIGHT - DESKTOP_FILES_PANEL_X, d->height - DESKTOP_FILES_PANEL_BOTTOM};
     fill(d, panel, PAPER);
     border(d, panel, 1, EDGE);
-    label(d, d->text_size == DESKTOP_TEXT_LARGE ? 20 : 27, 109, "Files", font, INK, 70);
+    label(d, d->text_size == DESKTOP_TEXT_LARGE ? 20 : 27, 109, d->remote.connected ? "SFTP" : "Files", font, INK, 70);
     button(d, UP, d->trash_view ? "Back" : "Up", false);
     fill(d, (struct rect){24, 138, 188, 31}, FIELD);
     label(d, 30, 138 + (31 - (int)font->height) / 2 + 3, d->trash_view ? "Trash" : d->directory,
           font, MUTED, 168);
-    button(d, OPEN_WITH, d->trash_view ? "Empty Trash" : "Open With", false);
+    if (d->remote.connected)
+        label(d, 88, 110, d->remote.host, small_font(d), MUTED, 70);
+    else
+        button(d, OPEN_WITH, d->trash_view ? "Empty Trash" : "Open With", false);
     for (unsigned i = 0; i < d->row_count; ++i) {
         int y = LIST_Y + (int)i * LIST_STEP;
         if (i == d->selected) {
@@ -564,11 +594,13 @@ static void draw_dialog(struct editor *d)
     fill(d, (struct rect){dialog.x + 6, dialog.y + 7, dialog.w, dialog.h}, EDGE);
     fill(d, dialog, PAPER);
     border(d, dialog, 2, ACCENT);
-    const char *title = d->naming == NAME_RENAME ? "Rename" :
+    const char *title = d->naming == NAME_SERVER ? "Connect to Server" :
+                        d->naming == NAME_RENAME ? "Rename" :
                         d->naming == NAME_FOLDER ? "New Folder" : "New text file";
     int title_y = dialog.y + (d->text_size == DESKTOP_TEXT_LARGE ? 7 : 17);
     label(d, field.x, title_y, title, font, INK, field.w);
-    label(d, field.x, title_y + (int)font->height + 5, d->name_parent, font, MUTED, field.w);
+    label(d, field.x, title_y + (int)font->height + 5,
+          d->naming == NAME_SERVER ? "sftp://dev@host[/path]" : d->name_parent, font, MUTED, field.w);
     fill(d, field, FIELD);
     border(d, field, d->focus == NAME ? 2 : 1, d->focus == NAME ? ACCENT : EDGE);
     unsigned columns = (field.w - 24) / font->advance;
@@ -581,7 +613,8 @@ static void draw_dialog(struct editor *d)
     if (d->focus == NAME && !d->name_selected)
         fill(d, (struct rect){field.x + 9 + name_width, y - 1, 1, (int)font->height}, ACCENT);
     button(d, CANCEL, "Cancel", false);
-    button(d, CREATE, d->naming == NAME_RENAME ? "Rename" : "Create", true);
+    button(d, CREATE, d->naming == NAME_SERVER ? "Connect" :
+           d->naming == NAME_RENAME ? "Rename" : "Create", true);
 }
 
 static bool choosing_app(const struct editor *d)
@@ -591,7 +624,7 @@ static bool choosing_app(const struct editor *d)
 
 static bool actions_menu(const struct editor *d)
 {
-    return d->focus >= ACTION_RENAME && d->focus <= ACTION_TRASH;
+    return d->focus >= ACTION_SERVER && d->focus <= ACTION_TRASH;
 }
 
 static bool trash_confirming(const struct editor *d)
@@ -603,14 +636,17 @@ static void draw_trash_confirmation(struct editor *d);
 
 static void draw_actions(struct editor *d)
 {
-    struct rect first = control_rect(d, ACTION_RENAME);
-    struct rect menu = {first.x - 3, first.y - 3, first.w + 6,
-                        (ACTION_TRASH - ACTION_RENAME + 1) * first.h + 6};
+    struct rect first = control_rect(d, ACTION_SERVER);
+    int rows = d->remote.connected ? 1 : ACTION_TRASH - ACTION_SERVER + 1;
+    struct rect menu = {first.x - 3, first.y - 3, first.w + 6, rows * first.h + 6};
     fill(d, (struct rect){menu.x + 4, menu.y + 4, menu.w, menu.h}, EDGE);
     fill(d, menu, PAPER);
     border(d, menu, 2, ACCENT);
-    for (enum focus i = ACTION_RENAME; i <= ACTION_TRASH; ++i)
-        button(d, i, action_labels[i - ACTION_RENAME], d->focus == i);
+    button(d, ACTION_SERVER, d->remote.connected ? "Disconnect" : "Connect to Server",
+           d->focus == ACTION_SERVER);
+    if (!d->remote.connected)
+        for (enum focus i = ACTION_RENAME; i <= ACTION_TRASH; ++i)
+            button(d, i, action_labels[i - ACTION_SERVER], d->focus == i);
 }
 
 static void draw_open_with(struct editor *d)
@@ -690,8 +726,13 @@ static void parent_path(const char *path, char parent[SOLIN_PATH_MAX])
     parent[keep] = 0;
 }
 
+static bool remote_start(struct editor *d, unsigned operation, const char *path, unsigned first);
+static void remote_connect(struct editor *d);
+
 static void refresh(struct editor *d)
 {
+    if (d->remote.connected)
+        return;
     if (d->trash_view) {
         trash_refresh(d);
         return;
@@ -750,6 +791,8 @@ static void files_state_path(const struct editor *d, char path[sizeof(DESKTOP_FI
 
 static void remember_location(const struct editor *d)
 {
+    if (d->remote.connected)
+        return;
     char path[sizeof(DESKTOP_FILES_STATE_PATH)];
     struct files_window_state state = {0};
     files_state_path(d, path);
@@ -773,12 +816,20 @@ static void go_up(struct editor *d)
 {
     char parent[SOLIN_PATH_MAX];
     parent_path(d->directory, parent);
-    navigate(d, parent);
+    if (d->remote.connected)
+        remote_start(d, SFTP_LIST, parent, 0);
+    else
+        navigate(d, parent);
 }
 
 static void choose_page(struct editor *d, bool next)
 {
     unsigned rows = list_rows(d);
+    if (d->remote.connected) {
+        remote_start(d, SFTP_LIST, d->directory,
+                     next ? d->first_entry + rows : d->first_entry >= rows ? d->first_entry - rows : 0);
+        return;
+    }
     if (next)
         d->first_entry += rows;
     else
@@ -794,7 +845,14 @@ static void resize(struct editor *d, unsigned width, unsigned height)
     d->width = width;
     d->height = height;
     unsigned rows = list_rows(d);
-    if (rows != old_rows) {
+    if (d->remote.connected && rows != old_rows) {
+        if (d->row_count > rows)
+            d->row_count = rows;
+        if (d->row_count <= d->selected)
+            d->selected = d->row_count ? d->row_count - 1 : 0;
+        if (!d->remote.pid)
+            remote_start(d, SFTP_LIST, d->directory, d->first_entry);
+    } else if (rows != old_rows) {
         unsigned entry = d->first_entry + d->selected;
         d->selected = entry % rows;
         d->first_entry = entry - d->selected;
@@ -826,6 +884,20 @@ static bool can_leave(struct editor *d)
     return false;
 }
 
+static bool open_text(struct editor *d, const char *path, unsigned size)
+{
+    for (unsigned i = 0; i < size; ++i) {
+        unsigned char c = d->scratch[i];
+        if (c < ' ' && c != '\t' && c != '\n' && c != '\r') {
+            say(d, "This file contains binary data.", true);
+            return false;
+        }
+    }
+    set_document(d, path, size);
+    say(d, d->remote.connected ? "Opened remote file." : "Opened file.", false);
+    return true;
+}
+
 static bool load_document(struct editor *d, const char *path)
 {
     long size = file_read(path, d->scratch, TEXT_LIMIT);
@@ -833,23 +905,15 @@ static bool load_document(struct editor *d, const char *path)
         say(d, "This editor supports files up to 48 KiB.", true);
     else if (size < 0)
         file_error(d, size);
-    else {
-        for (long i = 0; i < size; ++i) {
-            unsigned char c = d->scratch[i];
-            if (c < ' ' && c != '\t' && c != '\n' && c != '\r') {
-                say(d, "This file contains binary data.", true);
-                return false;
-            }
-        }
-        set_document(d, path, (unsigned)size);
-        say(d, "Opened file.", false);
-        return true;
-    }
+    else
+        return open_text(d, path, (unsigned)size);
     return false;
 }
 
 static void remember_document(const struct editor *d)
 {
+    if (d->remote.connected)
+        return;
     if (!d->files_slot)
         file_write(DESKTOP_DOCUMENT_PATH, d->document, length(d->document), 0);
     remember_location(d);
@@ -926,6 +990,13 @@ static void open_selected(struct editor *d, bool associated)
     char path[SOLIN_PATH_MAX];
     if (!join_path(d->directory, d->rows[d->selected].name, path)) {
         file_error(d, SOLIN_FILE_NAME_TOO_LONG);
+        return;
+    }
+    if (d->remote.connected) {
+        if (d->rows[d->selected].kind == SOLIN_FILE_DIRECTORY)
+            remote_start(d, SFTP_LIST, path, 0);
+        else if (can_leave(d))
+            remote_start(d, SFTP_LOAD, path, 0);
         return;
     }
     struct solin_file_info_long info;
@@ -1022,6 +1093,10 @@ static void save(struct editor *d)
         say(d, "No unsaved changes.", false);
         return;
     }
+    if (d->remote.connected) {
+        remote_start(d, SFTP_SAVE, d->document, 0);
+        return;
+    }
     long result = publish(d->document, d->text, d->size, d->saved, d->saved_size);
     if (result == SOLIN_FILE_CHANGED)
         say(d, "The file changed on disk. Edits are still open.", true);
@@ -1089,6 +1164,10 @@ static bool rename_entry(struct editor *d, const char *path)
 static void submit_name(struct editor *d)
 {
     d->focus = NAME;
+    if (d->naming == NAME_SERVER) {
+        remote_connect(d);
+        return;
+    }
     if (!d->name_size || (d->name[0] == '.' &&
         (d->name_size == 1 || (d->name_size == 2 && d->name[1] == '.')))) {
         say(d, "Enter a name other than . or ..", true);
@@ -1133,6 +1212,8 @@ static void submit_name(struct editor *d)
 
 static const char *name_prompt(const struct editor *d)
 {
+    if (d->naming == NAME_SERVER)
+        return "Use a server already pinned for dev.";
     if (d->naming == NAME_RENAME)
         return "Enter the new name.";
     if (d->naming == NAME_FOLDER)
@@ -1142,7 +1223,7 @@ static const char *name_prompt(const struct editor *d)
 
 static void begin_name(struct editor *d, enum name_operation operation, enum focus return_focus)
 {
-    if (operation == NAME_FILE && !can_leave(d))
+    if ((operation == NAME_FILE || operation == NAME_SERVER) && !can_leave(d))
         return;
     d->name_size = 0;
     d->name[0] = 0;
@@ -1179,14 +1260,15 @@ static void step_action(struct editor *d, bool forward)
 {
     do {
         if (forward)
-            d->focus = d->focus == ACTION_TRASH ? ACTION_RENAME : d->focus + 1;
+            d->focus = d->focus == ACTION_TRASH ? ACTION_SERVER : d->focus + 1;
         else
-            d->focus = d->focus == ACTION_RENAME ? ACTION_TRASH : d->focus - 1;
+            d->focus = d->focus == ACTION_SERVER ? ACTION_TRASH : d->focus - 1;
     } while (!enabled(d, d->focus));
 }
 
 #include "editor_transfer.h"
 #include "editor_trash.h"
+#include "editor_remote.h"
 
 static void activate(struct editor *d)
 {
@@ -1214,8 +1296,9 @@ static void activate(struct editor *d)
     case NEXT: choose_page(d, true); break;
     case NEW: begin_name(d, NAME_FILE, NEW); break;
     case FILE_ACTIONS:
-        d->focus = ACTION_TRASH;
-        step_action(d, true);
+        d->focus = ACTION_SERVER;
+        if (!d->remote.connected)
+            step_action(d, true);
         break;
     case SAVE: save(d); break;
     case REVERT: revert(d); break;
@@ -1228,6 +1311,12 @@ static void activate(struct editor *d)
         break;
     case CHOOSE_XEDIT: launch_xedit(d); break;
     case CHOOSE_CANCEL: d->focus = OPEN_WITH; break;
+    case ACTION_SERVER:
+        if (d->remote.connected)
+            remote_disconnect(d);
+        else
+            begin_name(d, NAME_SERVER, FILE_ACTIONS);
+        break;
     case ACTION_RENAME: begin_name(d, NAME_RENAME, FILE_ACTIONS); break;
     case ACTION_FOLDER: begin_name(d, NAME_FOLDER, FILE_ACTIONS); break;
     case ACTION_COPY:
@@ -1298,7 +1387,8 @@ static void replace_selection(struct editor *d, unsigned from, unsigned to,
         d->dirty = true;
         index_lines(d);
         follow_caret(d);
-        say(d, "Unsaved changes   Ctrl+S Save   F2 Rename", false);
+        say(d, d->remote.connected ? "Unsaved changes   Ctrl+S Save" :
+               "Unsaved changes   Ctrl+S Save   F2 Rename", false);
     }
 }
 
@@ -1428,7 +1518,9 @@ static bool type_name(struct editor *d, unsigned key, unsigned modifiers)
             } while (d->name_size && ((unsigned char)d->name[d->name_size] & 0xc0) == 0x80);
         }
     } else if (key >= ' ' && key < 127) {
-        if (key == '/' || (!d->name_selected && d->name_size + 1 >= sizeof(d->name))) {
+        bool server = d->naming == NAME_SERVER;
+        unsigned limit = server ? sizeof(d->name) : SOLIN_COMPONENT_MAX;
+        if ((!server && key == '/') || (!d->name_selected && d->name_size + 1 >= limit)) {
             say(d, key == '/' ? "Use a name without slashes." : "The name is too long.", true);
             return true;
         }
@@ -1447,7 +1539,7 @@ static bool rename_shortcut(struct editor *d, const solin_gui_event_t *event)
 {
     unsigned modifiers = SOLIN_GUI_MOD_CONTROL | SOLIN_GUI_MOD_ALT | SOLIN_GUI_MOD_SUPER;
     if (event->value != SOLIN_GUI_PRESS || (event->y & modifiers) ||
-        d->naming || d->transfer_conflict.path[0])
+        d->naming || d->remote.connected || d->remote.pid || d->transfer_conflict.path[0])
         return false;
     if (d->focus != EDITOR && (d->focus != FILES || d->trash_view))
         return false;
@@ -1461,6 +1553,8 @@ static bool rename_shortcut(struct editor *d, const solin_gui_event_t *event)
 static bool keypress(struct editor *d, unsigned key, unsigned modifiers, bool repeat)
 {
     d->paste_pending = false;
+    if (d->remote.pid)
+        return key == SOLIN_GUI_ESCAPE && !repeat && remote_cancel(d);
     if (d->transfer_conflict.path[0])
         return transfer_conflict_key(d, key, repeat);
     if (!d->naming && !choosing_app(d) && !actions_menu(d) && !trash_confirming(d) &&
@@ -1533,7 +1627,7 @@ static bool click(struct editor *d, int x, int y)
         end = TRASH_CONFIRM + 1;
     }
     if (actions_menu(d)) {
-        for (enum focus i = ACTION_RENAME; i <= ACTION_TRASH; ++i) {
+        for (enum focus i = ACTION_SERVER; i <= ACTION_TRASH; ++i) {
             if (!contains(control_rect(d, i), x, y))
                 continue;
             if (!enabled(d, i))
@@ -1554,6 +1648,7 @@ static bool click(struct editor *d, int x, int y)
                 return false;
             d->selected = row;
             say(d, d->trash_view ? d->trash_origins[row] :
+                   d->remote.connected ? "Enter to open from the server" :
                    "Enter to open   F2 Rename   Tab Move Focus", false);
         } else if (i == EDITOR) {
             place_caret(d, x, y);
@@ -1571,6 +1666,8 @@ static bool click(struct editor *d, int x, int y)
 static bool pointer_event(struct editor *d, const solin_gui_event_t *event)
 {
     int x = event->x, y = event->y + TOP;
+    if (d->remote.pid)
+        return false;
     if (d->transfer_conflict.path[0])
         return event->type == SOLIN_GUI_BUTTON && event->key == SOLIN_GUI_BUTTON_PRIMARY &&
                event->value == SOLIN_GUI_PRESS && transfer_conflict_click(d, x, y);
@@ -1615,6 +1712,16 @@ static bool pointer_event(struct editor *d, const solin_gui_event_t *event)
 static long wait_event(struct editor *d, solin_gui_event_t *event)
 {
     for (;;) {
+        if (d->remote.pid) {
+            if (remote_poll(d) && !repaint(d))
+                return 0;
+            long result = window_event_read(d->window, event, false);
+            if (result)
+                return result;
+            if (d->remote.pid)
+                process_delay(15);
+            continue;
+        }
         long child;
         do {
             child = process_wait(0, NULL, SOLIN_WAIT_NOHANG);
@@ -1629,6 +1736,8 @@ static long wait_event(struct editor *d, solin_gui_event_t *event)
 
 int main(int argc, char **argv)
 {
+    if (argc == 4 && !strcmp(argv[1], "--sftp-worker"))
+        return sftp_worker(argv[2], argv[3]);
     struct editor *d = &editor;
     d->text_size = desktop_text_size_read();
     bool new_window = argc == 3 && !strcmp(argv[1], "--new-window");
@@ -1663,7 +1772,9 @@ int main(int argc, char **argv)
             bool redraw = false;
             for (unsigned n = 1; ; ++n) {
                 if (event.type == SOLIN_WINDOW_CLOSE) {
-                    if (can_leave(d)) {
+                    if (d->remote.pid) {
+                        remote_cancel(d);
+                    } else if (can_leave(d)) {
                         window_close(d->window);
                         return 0;
                     }

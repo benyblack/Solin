@@ -9,6 +9,7 @@ enum { SOLIN_FD_MAX = 16, SOLIN_FD_BLOCKED = -1000 };
 enum { FD_NOT_SEEKABLE = -1002, FD_NONBLOCK = 32, FD_PATH_ONLY = 64 };
 enum { FD_LOCK_CONFLICT = -1003, FD_LOCK_FULL = -1004, FD_LOCK_OVERFLOW = -1005 };
 enum { FD_PTY_IO_ERROR = -1006, FD_PTY_FULL = -1007 };
+enum { FD_NOT_CONNECTED = -1008 };
 enum fd_lock_type { FD_LOCK_READ, FD_LOCK_WRITE, FD_LOCK_UNLOCK };
 struct fd_lock_range {
     enum fd_lock_type type;
@@ -56,6 +57,8 @@ long fd_pwrite(struct fd_table *table, int fd, const void *buffer, size_t count,
 long fd_truncate(struct fd_table *table, int fd, uint64_t size);
 long fd_sync(const struct fd_table *table, int fd);
 long fd_record_lock(const struct fd_table *table, int fd, struct fd_lock_range *range, bool query);
+long fd_linux_flock(const struct fd_table *table, int fd, unsigned operation);
+bool fd_linux_flock_ready(const struct fd_table *table, int fd, unsigned operation);
 /* Operations that require a store-backed file (for example mmap). */
 long fd_file_pread(struct fd_table *table, int fd, void *buffer, size_t count, uint64_t offset);
 bool fd_is_tcp_stream(const struct fd_table *table, int fd);
@@ -87,7 +90,18 @@ long fd_linux_epoll_ctl(struct fd_table *table, int epfd, int operation, int fd,
 bool fd_linux_epoll_ready(const struct fd_table *table, int epfd);
 long fd_linux_epoll_collect(struct fd_table *table, int epfd, uintptr_t output, int maximum);
 long fd_linux_socket_result(long result, bool nonblocking);
-long fd_linux_socket_syscall(struct fd_table *table, unsigned long call, const uint64_t args[6]);
+/* Ancillary descriptors accompany bytes on a local stream. */
+enum { FD_RIGHTS_MAX = 16, FD_LOCAL_TRANSFER_MAX = 4096 };
+struct fd_rights {
+    int fd[FD_RIGHTS_MAX];
+    unsigned count, capacity;
+    bool cloexec, truncated;
+};
+bool fd_is_local_stream(const struct fd_table *table, int fd);
+long fd_linux_local_message(struct fd_table *table, int fd, bool send, void *bytes, size_t count,
+                            unsigned flags, struct fd_rights *rights);
+long fd_linux_socket_syscall(struct fd_table *table, unsigned cwd, unsigned umask,
+                           unsigned long call, const uint64_t args[6]);
 bool fd_linux_socket_ready(const struct fd_table *table, unsigned long call, int fd);
 long fd_syscall(struct fd_table *table, unsigned long call, uintptr_t a0, uintptr_t a1,
                 uintptr_t a2, bool console_input);

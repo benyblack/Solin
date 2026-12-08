@@ -60,6 +60,7 @@ enum {
     DT_DIR = 4,
     DT_REG = 8,
     DT_SYMLINK = 10,
+    DT_SOCK = 12,
 };
 
 /* AArch64's kernel stat and linux_dirent64 wire layouts. */
@@ -131,6 +132,7 @@ long linux_file_result(long result)
     case SOLIN_FD_TABLE_FULL: return -LINUX_EMFILE;
     case SOLIN_FD_BROKEN_PIPE: return -LINUX_EPIPE;
     case FD_NOT_SEEKABLE: return -LINUX_ESPIPE;
+    case FD_NOT_CONNECTED: return -LINUX_ENOTCONN;
     case FD_PTY_IO_ERROR: return -LINUX_EIO;
     case FD_PTY_FULL: return -LINUX_ENOSPC;
     case FD_LOCK_CONFLICT: return -LINUX_EAGAIN;
@@ -489,6 +491,8 @@ static long linux_openat(struct fd_table *table, unsigned cwd, int dirfd, uintpt
         if (!(flags & O_PATH) && !linux_store_access(path.disk.slot, 4, true))
             return -LINUX_EACCES;
         result = fd_open_directory(table, path.disk.slot, solin_status_flags(flags));
+    } else if (store_socket(path.disk.slot)) {
+        return -LINUX_ENXIO;
     } else {
         if (flags & O_PATH)
             return path.disk.slot == NO_SLOT ? -LINUX_ENOENT : -LINUX_EOPNOTSUPP;
@@ -634,6 +638,8 @@ static long linux_stat_proc(procfs_node node, enum procfs_type type, uintptr_t a
         pty_get_permissions(terminal, &mode, &stat.uid, &stat.gid);
         stat.mode = MODE_CHAR | mode;
         stat.rdev = 0x8800 | pty_number(terminal);
+    } else {
+        procfs_owner(node, &stat.uid, &stat.gid);
     }
     memcpy((void *)address, &stat, sizeof(stat));
     return 0;
@@ -674,6 +680,8 @@ static long linux_stat_info(const struct fd_info *info, uintptr_t address)
         stat.mode = (stat.mode & 0170000u) | info->mode;
     if (disk_file && store_symlink(info->slot))
         stat.mode = MODE_SYMLINK | 0777;
+    if (disk_file && store_socket(info->slot))
+        stat.mode = MODE_SOCKET | info->mode;
     if (disk_file && info->slot < FILE_COUNT && !store_files()[info->slot].name[0])
         stat.nlink = 0;
     memcpy((void *)address, &stat, sizeof(stat));
@@ -806,7 +814,8 @@ static long linux_disk_getdents(struct fd_table *table, int fd, unsigned directo
                 continue;
             }
             inode = slot + 1;
-            type = store_directory(slot) ? DT_DIR : store_symlink(slot) ? DT_SYMLINK : DT_REG;
+            type = store_directory(slot) ? DT_DIR : store_symlink(slot) ? DT_SYMLINK :
+                   store_socket(slot) ? DT_SOCK : DT_REG;
         }
         size_t bytes = linux_copy_dirent(buffer + used, count - used, name, inode, type, pos + 1);
         if (!bytes)
@@ -950,6 +959,33 @@ static long linux_readlinkat(struct fd_table *table, unsigned cwd, int dirfd, ui
 static bool protected_path(const struct path *path)
 {
     return kernel_boot_protected(path) || store_package_protected(path);
+}
+
+long linux_socket_path(unsigned cwd, const char *name, bool bind, unsigned umask)
+{
+    struct linux_path path;
+    long result = linux_lookup_path(cwd, 0, name, !bind, false, true, &path);
+    if (result < 0)
+        return result;
+    if (!bind) {
+        if (path.proc || path.disk.slot == NO_SLOT)
+            return -LINUX_ENOENT;
+        if (!linux_store_access(path.disk.slot, 2, true))
+            return -LINUX_EACCES;
+        return store_socket(path.disk.slot) ? (long)path.disk.slot : -LINUX_ECONNREFUSED;
+    }
+    if (path.proc)
+        return -LINUX_EROFS;
+    if (path.disk.slot != NO_SLOT)
+        return -LINUX_EADDRINUSE;
+    if (protected_path(&path.disk))
+        return -LINUX_EBUSY;
+    result = linux_mutation_access(&path.disk);
+    if (result < 0)
+        return result;
+    unsigned slot = store_create_socket(&path.disk, 0777 & ~umask, wall_seconds(),
+                                         process_user_id(true), creation_group(path.disk.parent));
+    return slot != NO_SLOT ? (long)slot : linux_file_result(file_mutation_error());
 }
 
 static long linux_mkdirat(struct fd_table *table, unsigned cwd, int dirfd, uintptr_t name,
@@ -1213,8 +1249,7 @@ static long linux_io(struct fd_table *table, int fd, uintptr_t buffer, size_t co
     return linux_io_result(table, fd, result);
 }
 
-static long linux_iov(struct fd_table *table, int fd, uintptr_t address, size_t count,
-                      bool write, bool console_input)
+static long import_iov(uintptr_t address, size_t count, bool write)
 {
     if (count > sizeof(vectors) / sizeof(*vectors))
         return -LINUX_EINVAL;
@@ -1232,6 +1267,15 @@ static long linux_iov(struct fd_table *table, int fd, uintptr_t address, size_t 
             return -LINUX_EFAULT;
         total += vec.size;
     }
+    return total;
+}
+
+static long linux_iov(struct fd_table *table, int fd, uintptr_t address, size_t count,
+                      bool write, bool console_input)
+{
+    long total = import_iov(address, count, write);
+    if (total < 0)
+        return total;
     if (!total)
         return linux_io(table, fd, 0, 0, write, console_input);
     size_t completed = 0;
@@ -1258,24 +1302,27 @@ struct linux_msghdr {
 };
 _Static_assert(sizeof(struct linux_msghdr) == 56, "Linux msghdr layout");
 
+#include "linux_messages.h"
+
 static long linux_recvmsg(struct fd_table *table, int fd, uintptr_t address, unsigned flags)
 {
-    enum { MSG_DONTWAIT = 0x40, MSG_CMSG_CLOEXEC = 0x40000000 };
     struct linux_msghdr message;
     if (fd_get_flags(table, fd) < 0)
         return -LINUX_EBADF;
+    if (fd_is_local_stream(table, fd))
+        return linux_local_msg(table, fd, address, flags, false);
     if (!fd_is_tcp_stream(table, fd)) {
         struct fd_info info;
         return fd_get_info(table, fd, &info) == 0 && info.type == FD_SOCKET ?
                -LINUX_EOPNOTSUPP : -LINUX_ENOTSOCK;
     }
-    if (flags & ~(MSG_DONTWAIT | MSG_CMSG_CLOEXEC))
+    if (flags & ~(LINUX_MSG_DONTWAIT | LINUX_MSG_CMSG_CLOEXEC))
         return -LINUX_EOPNOTSUPP;
     if (!user_range(address, sizeof(message), true))
         return -LINUX_EFAULT;
     memcpy(&message, (const void *)address, sizeof(message));
     long result = linux_iov(table, fd, message.iov, message.iov_count, false, false);
-    if (result == SOLIN_FD_BLOCKED && (flags & MSG_DONTWAIT))
+    if (result == SOLIN_FD_BLOCKED && (flags & LINUX_MSG_DONTWAIT))
         return -LINUX_EAGAIN;
     if (result >= 0) {
         /* Connected TCP delivers bytes without ancillary data or a sender address. */
@@ -1333,6 +1380,7 @@ bool linux_files_ready(struct fd_table *table, unsigned long call, int fd, bool 
         return fd_ready(table, fd, false, console_input);
     case LINUX_SYS_WRITE:
     case LINUX_SYS_WRITEV:
+    case LINUX_SYS_SENDMSG:
     case LINUX_SYS_SENDFILE:
         return fd_ready(table, fd, true, console_input);
     default:
@@ -1368,12 +1416,17 @@ long linux_files_syscall(struct fd_table *table, unsigned *cwd, unsigned umask, 
         return linux_file_result(result);
     }
     case LINUX_SYS_FCNTL: return linux_fcntl(table, (int)a0, a1, a2);
+    case LINUX_SYS_FLOCK: return fd_linux_flock(table, (int)a0, a1);
     case LINUX_SYS_PIPE2: return linux_pipe2(table, a0, a1);
     case LINUX_SYS_GETDENTS64: return linux_getdents(table, (int)a0, a1, a2);
     case LINUX_SYS_LSEEK: return linux_file_result(fd_seek(table, (int)a0, (int64_t)a1, a2));
     case LINUX_SYS_READ:
     case LINUX_SYS_WRITE:
         return linux_io(table, (int)a0, a1, a2, call == LINUX_SYS_WRITE, console_input);
+    case LINUX_SYS_SENDMSG:
+        if (fd_get_flags(table, (int)a0) < 0) return -LINUX_EBADF;
+        if (!fd_is_local_stream(table, (int)a0)) return -LINUX_EOPNOTSUPP;
+        return linux_local_msg(table, (int)a0, a1, a2, true);
     case LINUX_SYS_RECVMSG: return linux_recvmsg(table, (int)a0, a1, a2);
     case LINUX_SYS_READV:
     case LINUX_SYS_WRITEV:
