@@ -30,19 +30,28 @@ case "$video_width" in
     480|640) ;;
     *) echo "SOLIN_HVF_VIDEO_WIDTH accepts 480 or 640." >&2; exit 1 ;;
 esac
+display=${SOLIN_HVF_DISPLAY:-vnc}
+case "$display" in
+    vnc|cocoa) ;;
+    *) echo "SOLIN_HVF_DISPLAY accepts vnc or cocoa." >&2; exit 1 ;;
+esac
 
 qemu=${SOLIN_QEMU:-}
 qemu_data=
 solin_qemu=${SOLIN_HVF_INSTALL_DIR:-"$HOME/Library/Application Support/Solin"}
+supports_display() {
+    "$1" -accel help 2>/dev/null | grep -Fxq hvf &&
+        { [ "$display" = vnc ] || "$1" -display help 2>/dev/null | grep -Fxq cocoa; }
+}
 if [ -z "$qemu" ] && [ -x "$solin_qemu/qemu-system-aarch64" ] &&
    [ -r "$solin_qemu/keymaps/en-us" ] &&
-   "$solin_qemu/qemu-system-aarch64" -accel help 2>/dev/null | grep -Fxq hvf; then
+   supports_display "$solin_qemu/qemu-system-aarch64"; then
     qemu=$solin_qemu/qemu-system-aarch64
     qemu_data=$solin_qemu
 fi
 if [ -z "$qemu" ]; then
     candidate=$(command -v qemu-system-aarch64 || :)
-    if [ -n "$candidate" ] && "$candidate" -accel help 2>/dev/null | grep -Fxq hvf; then
+    if [ -n "$candidate" ] && supports_display "$candidate"; then
         qemu=$candidate
     fi
 fi
@@ -50,7 +59,7 @@ utm=/Applications/UTM.app/Contents
 frameworks=$utm/Frameworks
 qemu_library=$frameworks/qemu-aarch64-softmmu.framework/qemu-aarch64-softmmu
 if [ -z "$qemu" ] && [ ! -f "$qemu_library" ]; then
-    if [ "${1:-}" = auto ]; then
+    if [ "${1:-}" = auto ] && [ "$display" = vnc ]; then
         echo "No HVF-capable QEMU or UTM found. Using the Docker GUI." >&2
         # Pass an empty volume through so Docker uses its named default disk.
         if [ -n "$default_disk" ]; then SOLIN_VOLUME=; fi
@@ -63,10 +72,15 @@ fi
 scratch=$(mktemp -d)
 viewer=
 guest=
+audio_pid=
 cleanup() {
     if [ -n "$guest" ]; then
         kill "$guest" 2>/dev/null || :
         wait "$guest" 2>/dev/null || :
+    fi
+    if [ -n "$audio_pid" ]; then
+        kill "$audio_pid" 2>/dev/null || :
+        wait "$audio_pid" 2>/dev/null || :
     fi
     if [ -n "$viewer" ]; then docker rm -f "$viewer" >/dev/null 2>&1 || :; fi
     rm -rf "$scratch"
@@ -80,6 +94,13 @@ if [ -z "$qemu" ]; then
     xcrun cc -O2 "-Wl,-rpath,$frameworks" tools/qemu-host.c -o "$qemu"
     codesign -s - --entitlements tools/qemu-hvf.entitlements "$qemu"
     qemu_data=$utm/Resources/qemu
+fi
+if [ "$display" = cocoa ]; then
+    if ! "$qemu" -display help 2>/dev/null | grep -Fxq cocoa; then
+        echo "This QEMU lacks a Cocoa display. Run make build-hvf with the updated launcher." >&2
+        exit 1
+    fi
+    xcrun swiftc -O tools/hvf-audio.swift -o "$scratch/solin-audio"
 fi
 case ${SOLIN_HVF_NETWORK:-0} in
     0) ;;
@@ -151,29 +172,38 @@ if [ ! -f "$volume/solin.img" ]; then
     fi
 fi
 
-ports=$(python3 -c 'import socket
+if [ "$display" = cocoa ]; then
+    # The lock container prepares the disk and boot files without a viewer or network.
+    viewer=$(docker create --network none -v "$volume:/data" -v "$scratch:/host" \
+        --env "SOLIN_RESOLUTION=${SOLIN_RESOLUTION:-}" "$image" gui-hvf-prepare)
+    pcm_socket=$scratch/pcm.sock
+    pcm_path=$(printf '%s' "$pcm_socket" | sed 's/,/,,/g')
+    set -- "$@" -name Solin -display cocoa \
+        -chardev "socket,id=pcm,path=$pcm_path,server=on,wait=off"
+else
+    ports=$(python3 -c 'import socket
 with socket.socket() as vnc, socket.socket() as audio:
     vnc.bind(("127.0.0.1", 0))
     audio.bind(("127.0.0.1", 0))
     print(vnc.getsockname()[1], audio.getsockname()[1])')
-vnc=${SOLIN_VNC_PORT:-${ports% *}}
-audio=${ports#* }
-if [ "$audio" = "$vnc" ]; then audio=${ports% *}; fi
-case "$vnc" in
-    ''|*[!0-9]*) echo "SOLIN_VNC_PORT must be between 5900 and 65535." >&2; exit 1 ;;
-esac
-if [ "$vnc" -lt 5900 ] || [ "$vnc" -gt 65535 ]; then
-    echo "SOLIN_VNC_PORT must be between 5900 and 65535." >&2
-    exit 1
+    vnc=${SOLIN_VNC_PORT:-${ports% *}}
+    audio=${ports#* }
+    if [ "$audio" = "$vnc" ]; then audio=${ports% *}; fi
+    case "$vnc" in
+        ''|*[!0-9]*) echo "SOLIN_VNC_PORT must be between 5900 and 65535." >&2; exit 1 ;;
+    esac
+    if [ "$vnc" -lt 5900 ] || [ "$vnc" -gt 65535 ]; then
+        echo "SOLIN_VNC_PORT must be between 5900 and 65535." >&2
+        exit 1
+    fi
+    viewer=$(docker create -v "$volume:/data" -v "$scratch:/host" \
+        --publish "127.0.0.1:${SOLIN_WEB_PORT:-}:6080" \
+        --env SOLIN_VNC_HOST=host.docker.internal --env "SOLIN_VNC_BACKEND_PORT=$vnc" \
+        --env SOLIN_AUDIO_HOST=host.docker.internal --env "SOLIN_AUDIO_BACKEND_PORT=$audio" \
+        --env "SOLIN_RESOLUTION=${SOLIN_RESOLUTION:-}" "$image" gui-hvf-viewer)
+    set -- "$@" -display none -vnc "127.0.0.1:$((vnc - 5900))" \
+        -chardev "socket,id=pcm,host=127.0.0.1,port=$audio,server=on,wait=off"
 fi
-
-# The viewer holds the same Docker volume lock as the software VM until QEMU exits.
-viewer=$(docker create -v "$volume:/data" -v "$scratch:/host" \
-    --publish "127.0.0.1:${SOLIN_WEB_PORT:-}:6080" \
-    --env SOLIN_VNC_HOST=host.docker.internal --env "SOLIN_VNC_BACKEND_PORT=$vnc" \
-    --env SOLIN_AUDIO_HOST=host.docker.internal --env "SOLIN_AUDIO_BACKEND_PORT=$audio" \
-    --env "SOLIN_RESOLUTION=${SOLIN_RESOLUTION:-}" \
-    "$image" gui-hvf-viewer)
 docker start "$viewer" >/dev/null
 for attempt in $(seq 1 200); do
     [ ! -f "$scratch/boot.elf" ] || break
@@ -184,7 +214,7 @@ for attempt in $(seq 1 200); do
     fi
     sleep 0.1
 done
-[ -f "$scratch/boot.elf" ] || { echo "The Solin viewer did not prepare the boot image." >&2; exit 1; }
+[ -f "$scratch/boot.elf" ] || { echo "Could not prepare the Solin boot image." >&2; exit 1; }
 
 resolution=${SOLIN_RESOLUTION:-640x480}
 if [ -f "$scratch/resolution" ]; then resolution=$(cat "$scratch/resolution"); fi
@@ -210,22 +240,26 @@ disk=$(printf '%s' "$volume/solin.img" | sed 's/,/,,/g')
 exec 3<&0
 "$qemu" "$@" -machine virt,gic-version=2,highmem-ecam=off -accel hvf -cpu host \
     -device i6300esb,addr=1 -action watchdog=reset -smp "$cpus" -m "$(cat "$scratch/ram-mib")M" \
-    -nodefaults -display none -serial stdio -monitor none -nic none \
+    -nodefaults -serial stdio -monitor none -nic none \
     -global virtio-mmio.force-legacy=false \
     -drive "if=none,id=storage,file=$disk,format=raw,cache=writethrough" \
     -device virtio-blk-device,drive=storage \
     -object rng-random,id=entropy,filename=/dev/urandom -device virtio-rng-device,rng=entropy \
     -device "virtio-gpu-device,xres=$xres,yres=$yres" \
     -device virtio-keyboard-device -device virtio-tablet-device \
-    -chardev "socket,id=pcm,host=127.0.0.1,port=$audio,server=on,wait=off" \
     -device virtio-serial-device,max_ports=1 -device virtconsole,chardev=pcm \
-    -vnc "127.0.0.1:$((vnc - 5900))" -kernel "$scratch/boot.elf" <&3 3<&- &
+    -kernel "$scratch/boot.elf" <&3 3<&- &
 guest=$!
 exec 3<&-
 
-web=$(docker port "$viewer" 6080/tcp)
-url="http://$web/vnc.html?autoconnect=1&resize=$viewer_resize"
-if python3 -c 'import socket, sys, time
+if [ "$display" = cocoa ]; then
+    "$scratch/solin-audio" "$pcm_socket" </dev/null &
+    audio_pid=$!
+    printf '\nSolin desktop: Cocoa window\nAcceleration: HVF\nDisk: %s\n\n' "$volume"
+else
+    web=$(docker port "$viewer" 6080/tcp)
+    url="http://$web/vnc.html?autoconnect=1&resize=$viewer_resize"
+    if python3 -c 'import socket, sys, time
 for _ in range(100):
     try:
         with socket.create_connection(("127.0.0.1", int(sys.argv[1])), timeout=0.25):
@@ -233,13 +267,14 @@ for _ in range(100):
     except OSError:
         time.sleep(0.05)
 sys.exit(1)' "$vnc"; then
-    printf '\nSolin desktop: %s\nVNC: 127.0.0.1:%s\nAcceleration: HVF\nDisk: %s\n\n' "$url" "$vnc" "$volume"
-    if [ "${SOLIN_GUI_OPEN:-1}" = 1 ]; then
-        open "$url" </dev/null >/dev/null 2>&1 || :
+        printf '\nSolin desktop: %s\nVNC: 127.0.0.1:%s\nAcceleration: HVF\nDisk: %s\n\n' "$url" "$vnc" "$volume"
+        if [ "${SOLIN_GUI_OPEN:-1}" = 1 ]; then
+            open "$url" </dev/null >/dev/null 2>&1 || :
+        fi
+    else
+        echo "QEMU did not start its VNC listener." >&2
+        exit 1
     fi
-else
-    echo "QEMU did not start its VNC listener." >&2
-    exit 1
 fi
 wait "$guest"
 guest=

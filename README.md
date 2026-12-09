@@ -193,10 +193,15 @@ On Apple silicon, `make gui` uses macOS hardware virtualization with Solin's nat
 For the same VNC refresh behavior as the Docker GUI, build Solin's native QEMU once. The launcher then prefers that build automatically on Apple silicon.
 
 ```sh
-brew install python pkgconf ninja glib pixman jpeg-turbo libpng dtc
+brew install python pkgconf ninja glib pixman jpeg-turbo libpng dtc libslirp
 make build-hvf
 make gui
 ```
+
+After `make build-hvf`, run `make gui SOLIN_ACCEL=hvf SOLIN_HVF_DISPLAY=cocoa`
+to open a native QEMU window on Apple silicon. The window shows the Solin
+display directly, and macOS plays audio from the guest's dedicated PCM console.
+The terminal still carries the serial shell.
 
 Use `make gui SOLIN_ACCEL=tcg` to open the Docker GUI on the `solin-data` volume used by `make run`. The launcher also selects the Docker GUI for named volumes, shared films, forwarded SSH, peers, and Metal. Add `SOLIN_VOLUME="$HOME/Solin-HVF"` to a command to use the host-backed disk with the Docker GUI or a package installer.
 
@@ -334,6 +339,7 @@ The Mac decodes the video with VideoToolbox and scales frames to fit within
 480×360 pixels to sustain the playback rate. mpv keeps playback controls,
 audio, subtitles and seeking in the guest.
 Set `SOLIN_HVF_VIDEO_WIDTH=640` for a frame size of up to 640×480.
+Add `SOLIN_HVF_DISPLAY=cocoa` to use the native window for playback.
 SFTP credentials stay in Solin. If host decoding is unavailable, mpv can use
 its software decoder. Use `mpv --vd=hevc` in the guest to select software HEVC
 decoding explicitly.

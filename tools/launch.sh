@@ -374,7 +374,7 @@ case $(stat -c %s "$disk") in
         if [ "$release" != 54 ]; then edit_disk upgrade; fi
         ;;
 esac
-if [ "${1:-}" = gui-hvf-viewer ]; then
+if [ "${1:-}" = gui-hvf-viewer ] || [ "${1:-}" = gui-hvf-prepare ]; then
     resolution=${SOLIN_RESOLUTION:-}
     if [ -z "$resolution" ]; then
         resolution=640x480
@@ -387,6 +387,8 @@ if [ "${1:-}" = gui-hvf-viewer ]; then
     cp /usr/share/solin/ram-mib /host/ram-mib
     cp /boot.elf /host/boot.pending
     mv /host/boot.pending /host/boot.elf
+    # Keep the volume lock while the native window owns the disk on the host.
+    if [ "$1" = gui-hvf-prepare ]; then exec sleep infinity; fi
     exec python3 /usr/local/bin/solin-gui-server
 fi
 qemu=qemu-system-aarch64

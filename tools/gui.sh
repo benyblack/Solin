@@ -15,6 +15,10 @@ case ${SOLIN_ACCEL:-auto} in
     tcg) ;;
     *) echo "Use SOLIN_ACCEL=auto, SOLIN_ACCEL=tcg, or SOLIN_ACCEL=hvf." >&2; exit 1 ;;
 esac
+if [ "${SOLIN_HVF_DISPLAY:-vnc}" != vnc ]; then
+    echo "SOLIN_HVF_DISPLAY=cocoa requires the hardware-accelerated GUI on Apple silicon." >&2
+    exit 1
+fi
 set --
 vm=
 metal_dir=

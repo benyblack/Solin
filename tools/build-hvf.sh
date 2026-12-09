@@ -39,7 +39,7 @@ mkdir build
 cd build
 ../qemu-$version/configure --python="$python" --target-list=aarch64-softmmu \
     --without-default-features --disable-download --disable-install-blobs --disable-docs \
-    --disable-tcg --enable-hvf --enable-vnc --enable-vnc-jpeg --enable-png --enable-pixman \
+    --disable-tcg --enable-hvf --enable-cocoa --enable-vnc --enable-vnc-jpeg --enable-png --enable-pixman \
     --enable-slirp --enable-fdt=system --extra-cflags="-I$prefix/opt/dtc/include" --extra-ldflags="-L$prefix/opt/dtc/lib"
 ninja qemu-system-aarch64
 codesign --verify qemu-system-aarch64
