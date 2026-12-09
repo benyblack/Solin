@@ -299,11 +299,12 @@ Open **Files → movies**, select the clip, then choose **Open With → mpv**.
 **Applications → mpv** opens the player without a file. You can also run
 `mpv /movies/clip.mp4` from the guest Terminal. Move the pointer over the video
 for playback controls, press Space to pause or resume, and use the arrow keys
-to seek. Audio plays through the browser viewer after the first click or keypress.
+to seek. Browser audio starts after the first click or keypress. The native
+Cocoa window uses macOS audio output.
 
-The package uses software decoding and X11 video output. It supports local
-media, including MP4 with H.264 and AAC, and uses the same 8 MiB per-file limit
-as the rest of SolinFS.
+By default, mpv decodes video in the guest and displays it through X11. It
+supports local media, including MP4 with H.264 and AAC, and uses the same
+8 MiB per-file limit as the rest of SolinFS.
 
 #### Play a movie from SFTP
 
@@ -329,17 +330,19 @@ A remote movie can exceed the local 8 MiB file limit.
 
 For smoother HEVC playback above 1080p on Apple silicon, install FFmpeg and
 `pkg-config` on the Mac and re-run `make install-mpv` on the stopped guest disk.
-Start the HVF desktop with host decoding enabled:
+After `make build-hvf`, this command opens the native Cocoa window with host
+decoding and a 640-pixel frame width limit.
 
 ```sh
-make gui SOLIN_ACCEL=hvf SOLIN_HVF_NETWORK=1 SOLIN_HVF_VIDEO=1 SOLIN_VOLUME="$HOME/Solin-MPV"
+make gui SOLIN_ACCEL=hvf SOLIN_HVF_DISPLAY=cocoa \
+  SOLIN_HVF_NETWORK=1 SOLIN_HVF_VIDEO=1 SOLIN_HVF_VIDEO_WIDTH=640 \
+  SOLIN_VOLUME="$HOME/Solin-MPV"
 ```
 
-The Mac decodes the video with VideoToolbox and scales frames to fit within
-480×360 pixels to sustain the playback rate. mpv keeps playback controls,
-audio, subtitles and seeking in the guest.
-Set `SOLIN_HVF_VIDEO_WIDTH=640` for a frame size of up to 640×480.
-Add `SOLIN_HVF_DISPLAY=cocoa` to use the native window for playback.
+VideoToolbox decodes on the Mac and scales frames to fit within 640×480 for
+this command. The default limit is 480×360. mpv keeps playback controls,
+audio, subtitles and seeking in the guest. Add `SOLIN_CPUS=2` to use two
+guest cores, or select `SOLIN_HVF_DISPLAY=vnc` for the browser viewer.
 SFTP credentials stay in Solin. If host decoding is unavailable, mpv can use
 its software decoder. Use `mpv --vd=hevc` in the guest to select software HEVC
 decoding explicitly.
@@ -694,7 +697,7 @@ solin# run /demo
 
 The example program exits with status 7. The HTTP server serves regular files under the selected directory, handles one request at a time, and sends a content length. `fetch` accepts DNS hostnames and numeric IPv4 addresses and defaults to port 80. Use `fetch --max-size BYTES URL OUTPUT` to reject a response whose declared body exceeds a size limit. It replaces the output file with a single rename after receiving a complete successful response. If the client is killed mid-transfer, its hidden `.fetch-XX` staging directory can remain beside the destination. Subsequent downloads skip occupied names.
 
-In C, create a stream descriptor with `socket(SOLIN_AF_INET, SOLIN_SOCK_STREAM, SOLIN_IPPROTO_TCP)`. A server uses `bind`, `listen`, then `accept` to obtain a separate descriptor for each connection. A client uses `connect`. Both sides loop over `fd_read` and `fd_write` to handle partial transfers. After an orderly peer close, a reader drains buffered data and then receives zero. TCP checksums each segment, retransmits unacknowledged bytes, and honors the receiver's advertised window. This implementation keeps one data segment in flight per connection. A connection attempt or an unacknowledged transmission times out after 12 seconds without progress. An idle reader blocks until data, EOF, or a connection error arrives.
+In C, create a stream descriptor with `socket(SOLIN_AF_INET, SOLIN_SOCK_STREAM, SOLIN_IPPROTO_TCP)`. A server uses `bind`, `listen`, then `accept` to obtain a separate descriptor for each connection. A client uses `connect`. Both sides loop over `fd_read` and `fd_write` to handle partial transfers. After an orderly peer close, a reader drains buffered data and then receives zero. TCP checksums each segment, retransmits unacknowledged bytes, and honors the receiver's advertised window. Network connections can keep several segments in flight within a bounded transmit buffer. Loopback connections can transfer bytes directly through kernel buffers. A connection attempt or an unacknowledged transmission times out after 12 seconds without progress. An idle reader blocks until data, EOF, or a connection error arrives.
 
 ### Start a packaged web service at boot
 
