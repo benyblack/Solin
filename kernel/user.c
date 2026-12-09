@@ -237,7 +237,6 @@ static struct process processes[SOLIN_PROCESS_MAX];
 struct cpu_state {
     struct process *task;
     uint64_t started_at, resumed_at, user_ticks, idle_ticks;
-    bool waiting;
 };
 
 static struct cpu_state cpus[SOLIN_CPU_MAX];
@@ -4336,8 +4335,6 @@ static bool handle_user_trap(struct user_context *frame, bool irq)
     return deliver_linux_signal(frame);
 }
 
-static void wake_idle_cpu(void);
-
 bool user_trap(struct user_context *frame, bool irq)
 {
     struct cpu_state *cpu = cpu_local();
@@ -4361,10 +4358,8 @@ bool user_trap(struct user_context *frame, bool irq)
     uint64_t leaving_at = timer_ticks();
     current->system_ticks += leaving_at - entered_at;
     cpu->resumed_at = leaving_at;
-    if (resume) {
-        wake_idle_cpu();
+    if (resume)
         unlock_kernel();
-    }
     return resume;
 }
 
@@ -4502,30 +4497,6 @@ static void arm_scheduler_timer(void)
     arch_timer_arm(timer_frequency() * delay / 1000);
 }
 
-static bool process_runnable(struct process *process)
-{
-    return process->pid && !process->exited && !process->leader_exited &&
-           !running_elsewhere(process) && !linux_process(process)->stop_signal &&
-           (!process->blocked || blocked_ready(process));
-}
-
-static void wake_idle_cpu(void)
-{
-    if (cpu_count < 2)
-        return;
-    unsigned peer = cpu_local() == &cpus[0] ? 1 : 0;
-    if (!cpus[peer].waiting)
-        return;
-    for (unsigned i = 0; i < SOLIN_PROCESS_MAX; ++i) {
-        struct process *p = &processes[i];
-        if (p->tables != current->tables && process_runnable(p)) {
-            cpus[peer].waiting = false;
-            interrupt_cpu(peer);
-            return;
-        }
-    }
-}
-
 static bool process_step(void)
 {
     struct cpu_state *cpu = cpu_local();
@@ -4533,7 +4504,10 @@ static bool process_step(void)
         unsigned index = (scheduler_next + i) % SOLIN_PROCESS_MAX;
         struct process *process = &processes[index];
         expire_process_alarm(process);
-        if (!process_runnable(process))
+        if (!process->pid || process->exited || process->leader_exited ||
+            running_elsewhere(process) ||
+            linux_process(process)->stop_signal ||
+            (process->blocked && !blocked_ready(process)))
             continue;
         current = process;
         arch_switch_tables(process->tables->root);
@@ -4568,7 +4542,6 @@ static bool process_step(void)
             if (cpu == &cpus[0])
                 console_rx_irq(console_buffer_ready());
             arm_scheduler_timer();
-            wake_idle_cpu();
             cpu->resumed_at = timer_ticks();
             unlock_kernel();
             user_resume(&process->context);
@@ -4641,7 +4614,6 @@ static void process_run(bool primary)
         if (secondary_started || !rx || netdev_present() || timed_process_pending())
             arm_scheduler_timer();
         uint64_t idle_started = timer_ticks();
-        cpu->waiting = true;
         unlock_kernel();
         console_wait();
         uint64_t idle_ended = timer_ticks();
@@ -4650,7 +4622,6 @@ static void process_run(bool primary)
         if (secondary_started)
             acknowledge_irq();
         lock_kernel();
-        cpu->waiting = false;
         cpu->idle_ticks += idle_ended - idle_started;
         timer_stop();
     }
