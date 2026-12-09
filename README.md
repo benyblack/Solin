@@ -4,7 +4,12 @@ Solin is a small ARM64 operating system for the QEMU `virt` machine with support
 
 ## Run
 
-Start Docker and run `make run` from this directory. The first build downloads the compiler and emulator. At the serial prompt, try the following commands.
+Start Docker and run `make run` from this directory. The first build downloads
+the compiler and emulator. `make run` and `make gui` default to one guest CPU.
+To start with two guest CPUs, run `make run SOLIN_CPUS=2` or
+`make gui SOLIN_CPUS=2`.
+
+At the serial prompt, try the following commands.
 
 ```text
 solin# write note my first Solin file

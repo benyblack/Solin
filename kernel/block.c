@@ -2,8 +2,8 @@
 #include "block.h"
 #include "solin.h"
 
-/* Modern virtio-mmio split queue. Solin has one CPU and issues one request
-   at a time. The identity map gives DMA buffers matching physical addresses. */
+/* Modern virtio-mmio split queue. The driver submits one request at a time.
+   The identity map gives DMA buffers matching physical addresses. */
 enum { QUEUE_SIZE = 8, NEXT = 1, DEVICE_WRITES = 2 };
 enum { FEATURE_READ_ONLY = 1u << 5, FEATURE_FLUSH = 1u << 9, FEATURE_CACHE_MODE = 1u << 11 };
 enum {
