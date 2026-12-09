@@ -20,6 +20,16 @@ case ${SOLIN_RESOLUTION:-} in
     ''|640x480|1024x768) ;;
     *) echo "SOLIN_RESOLUTION accepts 640x480 or 1024x768." >&2; exit 1 ;;
 esac
+cpus=${SOLIN_CPUS:-1}
+case "$cpus" in
+    1|2) ;;
+    *) echo "SOLIN_CPUS accepts 1 or 2." >&2; exit 1 ;;
+esac
+video_width=${SOLIN_HVF_VIDEO_WIDTH:-480}
+case "$video_width" in
+    480|640) ;;
+    *) echo "SOLIN_HVF_VIDEO_WIDTH accepts 480 or 640." >&2; exit 1 ;;
+esac
 
 qemu=${SOLIN_QEMU:-}
 qemu_data=
@@ -189,7 +199,7 @@ if [ "${SOLIN_HVF_NETWORK:-0}" = 1 ]; then
     if [ "${SOLIN_HVF_VIDEO:-0}" = 1 ]; then
         command=$(python3 -c 'import shlex, sys
 print(shlex.quote(sys.argv[1]).replace(",", ",,"))' "$scratch/solin-video")
-        forward=",guestfwd=tcp:10.0.2.4:8052-cmd:$command"
+        forward=",guestfwd=tcp:10.0.2.4:8052-cmd:$command $video_width"
     fi
     # The guest uses a reserved MAC to select the SLIRP IPv4 profile.
     set -- "$@" -netdev "user,id=network,ipv6=off$forward" \
@@ -199,7 +209,7 @@ fi
 disk=$(printf '%s' "$volume/solin.img" | sed 's/,/,,/g')
 exec 3<&0
 "$qemu" "$@" -machine virt,gic-version=2,highmem-ecam=off -accel hvf -cpu host \
-    -device i6300esb,addr=1 -action watchdog=reset -smp 1 -m "$(cat "$scratch/ram-mib")M" \
+    -device i6300esb,addr=1 -action watchdog=reset -smp "$cpus" -m "$(cat "$scratch/ram-mib")M" \
     -nodefaults -display none -serial stdio -monitor none -nic none \
     -global virtio-mmio.force-legacy=false \
     -drive "if=none,id=storage,file=$disk,format=raw,cache=writethrough" \

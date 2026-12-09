@@ -390,7 +390,8 @@ static void render_system(enum node_kind kind, struct output *out)
 {
     switch (kind) {
     case CPUINFO:
-        append(out, "processor\t: 0\nCPU architecture: 8\n");
+        for (unsigned i = 0; i < process_cpu_count(); ++i)
+            field(out, "processor\t: ", i, "\nCPU architecture: 8\n\n");
         return;
     case MEMINFO: {
         struct solin_memory_info info;
@@ -415,12 +416,20 @@ static void render_system(enum node_kind kind, struct output *out)
 
     struct procfs_system_info info;
     procfs_system_get(&info);
-    uint64_t idle = clock_ticks(info.idle_ticks);
+    uint64_t user = 0, system = 0, idle = 0;
+    for (unsigned i = 0; i < info.cpu_count; ++i) {
+        user += info.cpu[i].user_ticks;
+        system += info.cpu[i].system_ticks;
+        idle += info.cpu[i].idle_ticks;
+    }
     if (kind == STAT) {
-        uint64_t user = clock_ticks(info.user_ticks);
-        uint64_t system = clock_ticks(info.elapsed_ticks - info.user_ticks - info.idle_ticks);
-        render_cpu(out, "cpu  ", user, system, idle);
-        render_cpu(out, "cpu0 ", user, system, idle);
+        render_cpu(out, "cpu  ", clock_ticks(user), clock_ticks(system), clock_ticks(idle));
+        for (unsigned i = 0; i < info.cpu_count; ++i) {
+            char label[] = "cpu0 ";
+            label[3] += i;
+            render_cpu(out, label, clock_ticks(info.cpu[i].user_ticks),
+                       clock_ticks(info.cpu[i].system_ticks), clock_ticks(info.cpu[i].idle_ticks));
+        }
         field(out, "btime ", info.boot_time, "");
         field(out, "processes ", info.last_pid, "");
         field(out, "procs_running ", info.runnable, "");
@@ -439,7 +448,7 @@ static void render_system(enum node_kind kind, struct output *out)
     } else if (kind == UPTIME) {
         hundredths(out, clock_ticks(info.elapsed_ticks));
         append(out, " ");
-        hundredths(out, idle);
+        hundredths(out, clock_ticks(idle));
         append(out, "\n");
     }
 }

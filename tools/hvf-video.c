@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: LGPL-2.1-or-later */
 #include <stdbool.h>
 #include <stdio.h>
+#include <string.h>
 #include <zlib.h>
 
 #include <libavcodec/avcodec.h>
@@ -20,6 +21,7 @@ struct video_decoder {
     void *compressed;
     int pixel_bytes;
     uLong compressed_capacity;
+    int max_width;
 };
 
 static enum AVPixelFormat hardware_format(AVCodecContext *ctx, const enum AVPixelFormat *formats)
@@ -105,10 +107,11 @@ static int scale_frame(struct video_decoder *video, struct solin_video_reply *re
     AVRational aspect = av_mul_q(sar, (AVRational){source->width, source->height});
     if (aspect.num <= 0 || aspect.den <= 0)
         return AVERROR_INVALIDDATA;
-    int width = FFMIN(source->width, SOLIN_VIDEO_MAX_WIDTH);
+    int width = FFMIN(source->width, video->max_width);
     int64_t height = av_rescale(width, aspect.den, aspect.num);
-    if (height > SOLIN_VIDEO_MAX_HEIGHT) {
-        height = SOLIN_VIDEO_MAX_HEIGHT;
+    int max_height = video->max_width * 3 / 4;
+    if (height > max_height) {
+        height = max_height;
         width = (int)av_rescale(height, aspect.num, aspect.den);
     }
     width &= ~1;
@@ -216,9 +219,13 @@ static int handle_request(struct video_decoder *video, const struct solin_video_
     return result;
 }
 
-int main(void)
+int main(int argc, char **argv)
 {
-    struct video_decoder video = {0};
+    struct video_decoder video = {.max_width = 480};
+    if (argc == 2 && !strcmp(argv[1], "640"))
+        video.max_width = 640;
+    else if (argc != 1 && (argc != 2 || strcmp(argv[1], "480")))
+        return 1;
     struct solin_video_open hello;
     if (!read_bytes(&hello, sizeof(hello)))
         return 1;

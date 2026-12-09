@@ -77,6 +77,7 @@ if [ -n "${SOLIN_SSH_PORT:-}" ]; then
 fi
 vm=$(docker create --rm -it --platform linux/arm64 \
     --env "SOLIN_RESOLUTION=${SOLIN_RESOLUTION:-640x480}" \
+    --env "SOLIN_CPUS=${SOLIN_CPUS:-1}" \
     --publish "127.0.0.1:${SOLIN_WEB_PORT:-}:6080" \
     --publish "127.0.0.1:${SOLIN_VNC_PORT:-}:5900" \
     -v "${SOLIN_VOLUME:-solin-data}:/data" "$@" "${SOLIN_TEST_IMAGE:-solin-vm}" gui)

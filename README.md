@@ -1,6 +1,6 @@
 # Solin
 
-Solin is a small, single-core ARM64 operating system for the QEMU `virt` machine. It boots a user-space shell from disk, streams data between isolated programs through pipes, and can assemble, compile, link, install, and boot its own kernel from source inside the guest. Inside the guest you can also rebuild the shell and core utilities, try a matched kernel and userland release, and roll back automatically if the new shell fails to start.
+Solin is a small ARM64 operating system for the QEMU `virt` machine with support for up to two CPU cores. It boots a user-space shell from disk, streams data between isolated programs through pipes, and can assemble, compile, link, install, and boot its own kernel from source inside the guest. Inside the guest you can also rebuild the shell and core utilities, try a matched kernel and userland release, and roll back automatically if the new shell fails to start.
 
 ## Run
 
@@ -333,6 +333,7 @@ make gui SOLIN_ACCEL=hvf SOLIN_HVF_NETWORK=1 SOLIN_HVF_VIDEO=1 SOLIN_VOLUME="$HO
 The Mac decodes the video with VideoToolbox and scales frames to fit within
 480×360 pixels to sustain the playback rate. mpv keeps playback controls,
 audio, subtitles and seeking in the guest.
+Set `SOLIN_HVF_VIDEO_WIDTH=640` for a frame size of up to 640×480.
 SFTP credentials stay in Solin. If host decoding is unavailable, mpv can use
 its software decoder. Use `mpv --vd=hevc` in the guest to select software HEVC
 decoding explicitly.
@@ -1016,7 +1017,9 @@ The suite runs on the factory release and on a matched kernel and userland built
 
 Append `&` to an external command to launch a background job. For example, `spin &` starts a CPU-bound loop and prints its PID. Run `ps`, then `kill PID` using the number it reports. A foreground `spin` can be interrupted with Ctrl-C.
 
-The 100 Hz scheduler shares one CPU among up to fifteen tasks. Init, the service supervisor and the interactive shell normally occupy three slots, leaving up to twelve for jobs and pipeline stages. In the default build, five compact memory regions hold native programs and ten larger regions can hold either Linux or native programs. Linux threads share their process’s memory. Each process has private registers, memory, and a zero-initialized bump-allocated heap that is reclaimed on exit. Only the foreground process group can read the serial console. Ctrl-C interrupts the foreground pipeline. Background output shares that console with the shell.
+The scheduler shares up to two CPUs among fifteen tasks. `make run` and `make gui` start with one CPU by default. Add `SOLIN_CPUS=2` to schedule independent address spaces in parallel. Linux threads that share an address space take turns on one CPU at a time. Kernel code and device access are serialized. Linux-compatible `/proc/cpuinfo` and `/proc/stat` show the online CPUs and their activity.
+
+Init, the service supervisor and the interactive shell normally occupy three slots, leaving up to twelve for jobs and pipeline stages. In the default build, five compact memory regions hold native programs and ten larger regions can hold either Linux or native programs. Each process has private registers, memory, and a zero-initialized bump-allocated heap that is reclaimed on exit. Only the foreground process group can read the serial console. Ctrl-C interrupts the foreground pipeline. Background output shares that console with the shell.
 
 ## Edit, compile, and run inside Solin
 
@@ -1391,6 +1394,11 @@ regions for a 372 MiB address window. This provides room for UHD decoding in
 the default VM. When the regions are busy, mpv can still use the standard
 window. The launcher saves recognized release 51 factory disks at
 `/data/solin-before-v52.img` before trying the new kernel.
+
+Release 53 adds optional two-core scheduling. The launcher backs up recognized
+release 52 factory disks at `/data/solin-before-v53.img` before trying the kernel.
+Re-run `make install-mpv` on a stopped disk to use the 640-pixel VideoToolbox
+mode with an existing mpv installation.
 
 ## How it boots
 

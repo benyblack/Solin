@@ -73,6 +73,8 @@ enum {
 #define RAM_BASE 0x40000000ul
 #define TABLES_BASE 0x40800000ul
 #define POOL_BASE (TABLES_BASE + TABLES_SIZE)
+#define SECONDARY_STACK_BYTES (16 * 1024ul)
+#define SECONDARY_STACK_TOP (POOL_BASE - PROGRAM_MAX)
 #if SOLIN_RAM_MIB >= 384
 #define FULL_BACKINGS 10
 /* Linux threads share their address space with the process that owns it. */
@@ -214,6 +216,7 @@ struct process {
     struct process_ids uid, gid;
     struct supplementary_groups supplementary_groups;
     bool blocked, exited, terminal_raw, boot_shell;
+    bool exit_pending, reap_on_exit;
     bool service_daemon;
     enum service_request_state service_request;
     int status;
@@ -228,10 +231,55 @@ static _Alignas(SOLIN_PAGE_SIZE) struct {
 static struct address_space *const process_tables = (void *)TABLES_BASE;
 /* File and kernel-install scratch occupy the end of the page-table region. */
 static uint8_t *const image = (void *)(POOL_BASE - PROGRAM_MAX);
-_Static_assert(SOLIN_PROCESS_MAX * sizeof(struct address_space) + PROGRAM_MAX <= TABLES_SIZE,
-               "page tables and file scratch fit below process memory");
+_Static_assert(SOLIN_PROCESS_MAX * sizeof(struct address_space) + SECONDARY_STACK_BYTES +
+               PROGRAM_MAX <= TABLES_SIZE, "page tables, CPU stack and file scratch must fit");
 static struct process processes[SOLIN_PROCESS_MAX];
-static struct process *current;
+struct cpu_state {
+    struct process *task;
+    uint64_t started_at, resumed_at, user_ticks, idle_ticks;
+};
+
+static struct cpu_state cpus[SOLIN_CPU_MAX];
+static unsigned cpu_count = 1;
+static unsigned kernel_lock;
+static bool secondary_started;
+
+static void lock_kernel(void)
+{
+    if (secondary_started)
+        arch_lock(&kernel_lock);
+}
+
+static void unlock_kernel(void)
+{
+    if (secondary_started)
+        arch_unlock(&kernel_lock);
+}
+
+static struct cpu_state *cpu_local(void)
+{
+    return arch_cpu_local();
+}
+
+#define current (cpu_local()->task)
+
+unsigned process_cpu_count(void)
+{
+    return cpu_count;
+}
+
+/* Serialize threads in an address space, including vfork borrowers. Different
+   address spaces can execute together. A local TLB flush on every switch keeps
+   mapping changes and backing reuse visible when an address space migrates. */
+static bool running_elsewhere(const struct process *process)
+{
+    struct cpu_state *local = cpu_local();
+    for (unsigned i = 0; i < cpu_count; ++i)
+        if (&cpus[i] != local && cpus[i].task && cpus[i].task->tables == process->tables)
+            return true;
+    return false;
+}
+
 static struct process *arena_owner;
 static size_t arena_bytes;
 #if SOLIN_RAM_MIB >= 384
@@ -239,7 +287,7 @@ static _Alignas(SOLIN_PAGE_SIZE) uint64_t arena_table[512];
 #endif
 static unsigned scheduler_next;
 static uint64_t next_pid = 1, foreground_group, foreground_owner;
-static uint64_t cpu_user_ticks, cpu_idle_ticks, user_resumed_at, boot_time;
+static uint64_t boot_time;
 static uint64_t load_deadline_ms = 5000, load_average[3];
 static uint64_t service_manager, service_lease_owner;
 static bool service_lease_confirmed;
@@ -250,8 +298,19 @@ static unsigned service_process_limit;
 extern char exception_vectors[];
 extern void user_resume(const struct user_context *context);
 
+static void user_enable_translation(void)
+{
+    /* 39-bit TTBR0, 4 KiB granule, TTBR1 walks disabled. The table walks
+       and both RAM aliases are cacheable. MMIO stays Device-nGnRnE. */
+    uint64_t tcr = 25ul | (1ul << 8) | (1ul << 10) | (3ul << 12) | (1ul << 23);
+    uint64_t control = arch_configure_translation(exception_vectors, 0xff00ul, tcr);
+    arch_switch_tables(kernel_tables.root);
+    arch_enable_translation(control | (1ul << 12) | (1ul << 2) | 1ul);
+}
+
 void user_init(void)
 {
+    arch_set_cpu_local(&cpus[0]);
     const uint64_t normal_ram = NORMAL | INNER_SHAREABLE | ACCESSED;
     kernel_tables.root[0] = BLOCK | ACCESSED | PRIV_XN | USER_XN;
     kernel_tables.root[1] = (uintptr_t)kernel_tables.regions | TABLE_OR_PAGE;
@@ -278,12 +337,7 @@ void user_init(void)
     for (unsigned i = 0; i < SOLIN_PROCESS_MAX; ++i)
         processes[i].tables = &process_tables[i];
 
-    /* 39-bit TTBR0, 4 KiB granule, TTBR1 walks disabled. The table walks
-       and both RAM aliases are cacheable. MMIO stays Device-nGnRnE. */
-    uint64_t tcr = 25ul | (1ul << 8) | (1ul << 10) | (3ul << 12) | (1ul << 23);
-    uint64_t control = arch_configure_translation(exception_vectors, 0xff00ul, tcr);
-    arch_switch_tables(kernel_tables.root);
-    arch_enable_translation(control | (1ul << 12) | (1ul << 2) | 1ul);
+    user_enable_translation();
 }
 
 void *user_display_backing(size_t bytes)
@@ -765,8 +819,8 @@ static void release_pty_foreground(uint64_t terminal_id, uint64_t group)
 
 static void stop_service_tree(uint64_t root);
 
-/* One CPU handles syscall entry, value comparison and wait registration
-   without another user task running in between. MAP_SHARED is unsupported. */
+/* Threads in this address space cannot run on another CPU between the futex
+   value comparison and wait registration. MAP_SHARED is unsupported. */
 static unsigned linux_futex_notify(const struct process *owner, uintptr_t address,
                                    unsigned limit, uint32_t mask, uintptr_t destination)
 {
@@ -874,7 +928,7 @@ static void finish_process(struct process *process, int status)
         release_pty_foreground(terminal_id, process->group);
     else
         release_foreground(process->group);
-    if (auto_reap || !process->parent || !find_process(process->parent))
+    if (process->reap_on_exit || auto_reap || !process->parent || !find_process(process->parent))
         process->pid = 0;
 }
 
@@ -893,6 +947,14 @@ static void finish(struct process *task, int status)
     struct process *leader = linux_process(task);
     if (task->termination_signal)
         leader->termination_signal = task->termination_signal;
+    if (running_elsewhere(leader)) {
+        if (!leader->exit_pending) {
+            leader->status = status;
+            leader->exit_pending = true;
+        }
+        return;
+    }
+    leader->exit_pending = false;
     if (leader->worker_count) {
         for (unsigned i = 0; i < SOLIN_PROCESS_MAX; ++i) {
             struct process *worker = &processes[i];
@@ -924,13 +986,14 @@ static void stop_service_tree(uint64_t root)
 {
     for (unsigned i = 0; i < SOLIN_PROCESS_MAX; ++i) {
         struct process *p = &processes[i];
-        if (p->pid && p->service_root && (!root || p->service_root == root) && !p->exited)
-            finish(p, SOLIN_PROCESS_INTERRUPTED);
-    }
-    for (unsigned i = 0; i < SOLIN_PROCESS_MAX; ++i) {
-        struct process *p = &processes[i];
-        if (p->pid && p->service_root && (!root || p->service_root == root))
+        if (!p->pid || !p->service_root || (root && p->service_root != root))
+            continue;
+        if (p->exited) {
             p->pid = 0;
+        } else {
+            linux_process(p)->reap_on_exit = true;
+            finish(p, SOLIN_PROCESS_INTERRUPTED);
+        }
     }
 }
 
@@ -1329,8 +1392,9 @@ static unsigned process_state(const struct process *p)
 {
     if (p->exited)
         return SOLIN_PROCESS_EXITED;
-    if (p == current)
-        return SOLIN_PROCESS_RUNNING;
+    for (unsigned i = 0; i < cpu_count; ++i)
+        if (p == cpus[i].task)
+            return SOLIN_PROCESS_RUNNING;
     return p->blocked ? SOLIN_PROCESS_WAITING : SOLIN_PROCESS_RUNNABLE;
 }
 
@@ -1379,9 +1443,18 @@ void procfs_system_get(struct procfs_system_info *info)
 {
     update_load_average();
     *info = (struct procfs_system_info){
-        .elapsed_ticks = uptime_ticks(), .boot_time = boot_time, .user_ticks = cpu_user_ticks,
-        .idle_ticks = cpu_idle_ticks, .last_pid = next_pid - 1,
+        .elapsed_ticks = uptime_ticks(), .boot_time = boot_time, .last_pid = next_pid - 1,
+        .cpu_count = cpu_count,
     };
+    uint64_t now = timer_ticks();
+    for (unsigned i = 0; i < cpu_count; ++i) {
+        const struct cpu_state *cpu = &cpus[i];
+        uint64_t accounted = cpu->user_ticks + cpu->idle_ticks;
+        uint64_t elapsed = now - cpu->started_at;
+        info->cpu[i] = (struct procfs_cpu_info){
+            cpu->user_ticks, elapsed > accounted ? elapsed - accounted : 0, cpu->idle_ticks,
+        };
+    }
     memcpy(info->load, load_average, sizeof(info->load));
     process_counts(&info->processes, &info->runnable);
 }
@@ -4264,17 +4337,29 @@ static bool handle_user_trap(struct user_context *frame, bool irq)
 
 bool user_trap(struct user_context *frame, bool irq)
 {
+    struct cpu_state *cpu = cpu_local();
     uint64_t entered_at = timer_ticks();
-    uint64_t user_ticks = entered_at - user_resumed_at;
+    lock_kernel();
+    uint64_t user_ticks = entered_at - cpu->resumed_at;
     current->user_ticks += user_ticks;
-    cpu_user_ticks += user_ticks;
+    cpu->user_ticks += user_ticks;
     if (irq)
         ++current->involuntary_switches;
 
-    bool resume = handle_user_trap(frame, irq);
+    struct process *leader = linux_process(current);
+    bool resume = false;
+    if (leader->exit_pending) {
+        if (irq)
+            acknowledge_irq();
+        finish(leader, leader->status);
+    } else {
+        resume = handle_user_trap(frame, irq);
+    }
     uint64_t leaving_at = timer_ticks();
     current->system_ticks += leaving_at - entered_at;
-    user_resumed_at = leaving_at;
+    cpu->resumed_at = leaving_at;
+    if (resume)
+        unlock_kernel();
     return resume;
 }
 
@@ -4414,11 +4499,13 @@ static void arm_scheduler_timer(void)
 
 static bool process_step(void)
 {
+    struct cpu_state *cpu = cpu_local();
     for (unsigned i = 0; i < SOLIN_PROCESS_MAX; ++i) {
         unsigned index = (scheduler_next + i) % SOLIN_PROCESS_MAX;
         struct process *process = &processes[index];
         expire_process_alarm(process);
         if (!process->pid || process->exited || process->leader_exited ||
+            running_elsewhere(process) ||
             linux_process(process)->stop_signal ||
             (process->blocked && !blocked_ready(process)))
             continue;
@@ -4452,10 +4539,13 @@ static bool process_step(void)
         }
         scheduler_next = (index + 1) % SOLIN_PROCESS_MAX;
         if (deliver_linux_signal(&process->context)) {
-            console_rx_irq(console_buffer_ready());
+            if (cpu == &cpus[0])
+                console_rx_irq(console_buffer_ready());
             arm_scheduler_timer();
-            user_resumed_at = timer_ticks();
+            cpu->resumed_at = timer_ticks();
+            unlock_kernel();
             user_resume(&process->context);
+            /* The trap that yielded to this scheduler reacquired the lock. */
             timer_stop();
         }
         arch_switch_tables(kernel_tables.root);
@@ -4497,6 +4587,54 @@ static bool timed_process_pending(void)
     return false;
 }
 
+static void process_run(bool primary)
+{
+    struct cpu_state *cpu = cpu_local();
+    for (;;) {
+        if (primary) {
+            update_load_average();
+            netdev_poll();
+            ipv4_poll_local();
+            udp_poll();
+            tcp_poll();
+            fd_linux_epoll_refresh();
+            service_console();
+            service_pty_hangups();
+        }
+        for (unsigned i = 0; i < SOLIN_PROCESS_MAX; ++i) {
+            struct process *p = &processes[i];
+            if (p->pid && p->exit_pending && !running_elsewhere(p))
+                finish(p, p->status);
+        }
+        if (process_step())
+            continue;
+        bool rx = console_buffer_ready();
+        if (primary)
+            console_rx_irq(rx);
+        if (secondary_started)
+            arch_timer_arm(timer_frequency() / 500);
+        else if (!rx || netdev_present() || timed_process_pending())
+            arm_scheduler_timer();
+        uint64_t idle_started = timer_ticks();
+        unlock_kernel();
+        console_wait();
+        uint64_t idle_ended = timer_ticks();
+        lock_kernel();
+        cpu->idle_ticks += idle_ended - idle_started;
+        timer_stop();
+    }
+}
+
+void process_secondary(void)
+{
+    arch_set_cpu_local(&cpus[1]);
+    user_enable_translation();
+    arch_lock(&kernel_lock);
+    cpus[1].started_at = timer_ticks();
+    cpu_count = 2;
+    process_run(false);
+}
+
 void process_boot(void)
 {
     static const char *const argv[] = {"/bin/init"};
@@ -4513,24 +4651,11 @@ void process_boot(void)
     }
 
     foreground_group = 1;
-    for (;;) {
-        update_load_average();
-        netdev_poll();
-        ipv4_poll_local();
-        udp_poll();
-        tcp_poll();
-        fd_linux_epoll_refresh();
-        service_console();
-        service_pty_hangups();
-        if (!process_step()) {
-            bool rx = console_buffer_ready();
-            console_rx_irq(rx);
-            if (!rx || netdev_present() || timed_process_pending())
-                arm_scheduler_timer();
-            uint64_t idle_started = timer_ticks();
-            console_wait();
-            cpu_idle_ticks += timer_ticks() - idle_started;
-            timer_stop();
-        }
-    }
+    cpus[0].started_at = timer_ticks() - uptime_ticks();
+    arch_lock(&kernel_lock);
+    /* Firmware rejects CPU 1 on a one-vCPU machine. */
+    secondary_started = arch_start_secondary(SECONDARY_STACK_TOP) == 0;
+    if (!secondary_started)
+        arch_unlock(&kernel_lock);
+    process_run(true);
 }

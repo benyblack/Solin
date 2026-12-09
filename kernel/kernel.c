@@ -10,12 +10,19 @@
 #include "store.h"
 #include "user_abi.h"
 
-/* Hardware addresses for the single-core QEMU virt machine with GICv2. */
+/* Hardware addresses for QEMU virt with GICv2. */
 #define REG32(address) (*(volatile unsigned int *)(address))
 #define UART 0x09000000UL
 #define GIC_DIST 0x08000000UL
 #define GIC_CPU 0x08010000UL
 #define VIRTUAL_TIMER_IRQ 27
+
+static void interrupt_cpu_init(void)
+{
+    REG32(GIC_DIST + 0x100) = 1 << VIRTUAL_TIMER_IRQ;
+    REG32(GIC_CPU + 4) = 0xff;
+    REG32(GIC_CPU) = 1;
+}
 
 static void console_init(void)
 {
@@ -30,10 +37,8 @@ static void console_init(void)
     /* Route the PL011 interrupt (SPI 1, ID 33) to CPU 0. */
     *(volatile unsigned char *)(GIC_DIST + 0x800 + 33) = 1;
     REG32(GIC_DIST + 0x104) = 1 << 1;
-    REG32(GIC_DIST + 0x100) = 1 << VIRTUAL_TIMER_IRQ;
     REG32(GIC_DIST) = 1;
-    REG32(GIC_CPU + 4) = 0xff;
-    REG32(GIC_CPU) = 1;
+    interrupt_cpu_init();
 }
 
 static void hardware_putc(char c)
@@ -437,4 +442,10 @@ void kernel_main(uint64_t boot_magic, uint64_t boot_generation)
     }
     kernel_boot_begin(boot_magic, boot_generation);
     process_boot();
+}
+
+void secondary_main(void)
+{
+    interrupt_cpu_init();
+    process_secondary();
 }

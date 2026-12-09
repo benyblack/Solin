@@ -7,6 +7,7 @@
 
 /* Threads consume task slots while sharing these per-process resources. */
 #define SOLIN_ADDRESS_SPACE_MAX 15
+#define SOLIN_CPU_MAX 2
 
 struct solin_memory_info;
 
@@ -45,6 +46,8 @@ void console_rx_irq(bool enabled);
 void poweroff(void);
 void user_init(void);
 void process_boot(void);
+void process_secondary(void);
+unsigned process_cpu_count(void);
 bool user_range(uintptr_t address, size_t bytes, bool writable);
 void timer_stop(void);
 void acknowledge_irq(void);

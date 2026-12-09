@@ -46,15 +46,15 @@ edit_disk() (
         *:0) solin-seed "$pending" existing-userland || exit 1 ;;
         *:1) solin-seed "$pending" existing-shell || exit 1 ;;
         *:2) solin-seed "$pending" existing-native || exit 1 ;;
-        *:[3-9]|*:[1-4][0-9]|*:50|*:51)
+        *:[3-9]|*:[1-4][0-9]|*:50|*:51|*:52)
             solin-seed "$pending" "stock-v$release" || exit 1 ;;
-        *:52) ;;
+        *:53) ;;
         *) echo "Unsupported system release $release." >&2; exit 1 ;;
     esac
     if [ "$(stat -c %s "$pending")" = 134217728 ]; then
         disktool boot-seed "$pending" /solin.elf || exit 1
     fi
-    if [ "$release" -ge 3 ] && [ "$release" -lt 52 ] && [ "$bytes" != 134217728 ]; then
+    if [ "$release" -ge 3 ] && [ "$release" -lt 53 ] && [ "$bytes" != 134217728 ]; then
         # A previous upgrade may already have moved the confirmed kernel to B.
         # Only rotate factory slots, preserving custom kernels and managed releases.
         slot=$(disktool factory-upgrade-slot "$pending") || exit 1
@@ -94,6 +94,7 @@ edit_disk() (
                         46|47|48) backup=/data/solin-before-v49.img ;;
                         49|50) backup=/data/solin-before-v51.img ;;
                         51) backup=/data/solin-before-v52.img ;;
+                        52) backup=/data/solin-before-v53.img ;;
                     esac
                     if [ ! -e "$backup" ]; then
                         ln "$disk" "$backup" || exit 1
@@ -369,7 +370,7 @@ case $(stat -c %s "$disk") in
     8192|532480|67141632) edit_disk upgrade ;;
     *)
         release=$(disktool release "$disk")
-        if [ "$release" != 52 ]; then edit_disk upgrade; fi
+        if [ "$release" != 53 ]; then edit_disk upgrade; fi
         ;;
 esac
 if [ "${1:-}" = gui-hvf-viewer ]; then
@@ -388,6 +389,11 @@ if [ "${1:-}" = gui-hvf-viewer ]; then
     exec python3 /usr/local/bin/solin-gui-server
 fi
 qemu=qemu-system-aarch64
+cpus=${SOLIN_CPUS:-1}
+case "$cpus" in
+    1|2) ;;
+    *) echo "SOLIN_CPUS accepts 1 or 2." >&2; exit 1 ;;
+esac
 # Docker publishes this port only on the host's loopback interface.
 ssh_channel=,hostfwd=tcp:0.0.0.0:2222-10.0.2.15:22
 # Both graphical and serial peers use the same private Ethernet link.
@@ -468,7 +474,7 @@ case ${1:-} in
             -device "virtio-net-device,netdev=wire,mac=$mac" "$@"
         ;;
 esac
-exec "$qemu" -machine virt,gic-version=2,highmem-ecam=off -device i6300esb,addr=1 -action watchdog=reset -cpu cortex-a53 -smp 1 -m "$(cat /usr/share/solin/ram-mib)M" \
+exec "$qemu" -machine virt,gic-version=2,highmem-ecam=off -device i6300esb,addr=1 -action watchdog=reset -cpu cortex-a53 -smp "$cpus" -m "$(cat /usr/share/solin/ram-mib)M" \
     -nodefaults -display none -serial stdio -monitor none -nic none \
     -global virtio-mmio.force-legacy=false \
     -drive "if=none,id=storage,file=$disk,format=raw,cache=writethrough" \

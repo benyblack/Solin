@@ -8,7 +8,7 @@ export SOLIN_SSH_PORT SSH_PUBLIC_KEY DEV_SSH_PUBLIC_KEY
 export SOLIN_PEER SOLIN_PEER_LINK
 export SOLIN_VOLUME SOLIN_VNC_PORT SOLIN_WEB_PORT SOLIN_GUI_OPEN SOLIN_FILM SOLIN_GPU SOLIN_GPU_LOG SOLIN_GPU_WINDOWS SOLIN_RESOLUTION
 export SOLIN_ACCEL SOLIN_QEMU SOLIN_IMPORT_VOLUME SOLIN_HVF_NETWORK SOLIN_HVF_INSTALL_DIR
-export SOLIN_HVF_VIDEO
+export SOLIN_CPUS SOLIN_HVF_VIDEO SOLIN_HVF_VIDEO_WIDTH
 
 NAME ?= hello
 PROGRAM ?=
@@ -28,7 +28,7 @@ build-hvf:
 	@sh tools/build-hvf.sh
 
 run: build
-	docker run --rm -it --platform linux/arm64 --network none -v "$(SOLIN_VOLUME):/data" solin-vm
+	docker run --rm -it --platform linux/arm64 --network none --env SOLIN_CPUS -v "$(SOLIN_VOLUME):/data" solin-vm
 
 # The GUI regression tests can replay a workload against a frozen guest image.
 GUI_BUILD = $(if $(SOLIN_TEST_IMAGE),,build)

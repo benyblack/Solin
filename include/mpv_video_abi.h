@@ -11,8 +11,8 @@ enum {
     SOLIN_VIDEO_MAX_HEADER = 1024 * 1024,
     SOLIN_VIDEO_MAX_PACKET = 16 * 1024 * 1024,
     /* Bound the cost of transferring and drawing frames in the guest. */
-    SOLIN_VIDEO_MAX_WIDTH = 480,
-    SOLIN_VIDEO_MAX_HEIGHT = 360,
+    SOLIN_VIDEO_MAX_WIDTH = 640,
+    SOLIN_VIDEO_MAX_HEIGHT = 480,
     SOLIN_VIDEO_PACKET = 1,
     SOLIN_VIDEO_PULL,
     SOLIN_VIDEO_DRAIN,

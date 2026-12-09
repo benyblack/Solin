@@ -2,6 +2,7 @@
 #define SOLIN_PROCFS_H
 
 #include "store.h"
+#include "solin.h"
 #include <stddef.h>
 
 typedef uint64_t procfs_node;
@@ -34,8 +35,14 @@ struct procfs_process_info {
     bool terminal;
 };
 
+struct procfs_cpu_info {
+    uint64_t user_ticks, system_ticks, idle_ticks;
+};
+
 struct procfs_system_info {
-    uint64_t elapsed_ticks, boot_time, user_ticks, idle_ticks, last_pid, load[3];
+    uint64_t elapsed_ticks, boot_time, last_pid, load[3];
+    struct procfs_cpu_info cpu[SOLIN_CPU_MAX];
+    unsigned cpu_count;
     unsigned runnable, processes;
 };
 

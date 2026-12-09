@@ -41,6 +41,36 @@ arch_psci:
     hvc #0
     ret
 
+.global arch_set_cpu_local
+arch_set_cpu_local:
+    .inst 0xd518d080  // msr tpidr_el1, x0
+    ret
+
+.global arch_cpu_local
+arch_cpu_local:
+    .inst 0xd538d080  // mrs x0, tpidr_el1
+    ret
+
+.global arch_lock
+arch_lock:
+    mov w1, #1
+    .inst 0xd50320bf  // sevl
+1:
+    .inst 0xd503205f  // wfe
+2:
+    .inst 0x885ffc02  // ldaxr w2, [x0]
+    cbnz w2, 1b
+    .inst 0x88027c01  // stxr w2, w1, [x0]
+    cbnz w2, 2b
+    ret
+
+.global arch_unlock
+arch_unlock:
+    .inst 0x889ffc1f  // stlr wzr, [x0]
+    dsb ishst
+    .inst 0xd503209f  // sev
+    ret
+
 .global arch_switch_tables
 arch_switch_tables:
     dsb ishst
@@ -95,7 +125,7 @@ arch_clean_code:
 .global arch_sync_instructions
 arch_sync_instructions:
     dsb ish
-    ic iallu
+    .inst 0xd508711f  // ic ialluis
     dsb ish
     isb
     ret

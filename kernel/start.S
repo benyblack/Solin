@@ -16,3 +16,22 @@ _start:
 3:
     wfi
     b 3b
+
+.global arch_start_secondary
+arch_start_secondary:
+    dsb sy
+    mov x3, x0          // PSCI context becomes CPU 1's x0
+    ldr x0, =0xc4000003  // PSCI CPU_ON (64-bit)
+    mov x1, #1          // QEMU virt CPU affinity
+    ldr x2, =secondary_start
+    hvc #0
+    ret
+
+.global secondary_start
+secondary_start:
+    msr daifset, #0xf
+    mov sp, x0
+    bl secondary_main
+4:
+    wfi
+    b 4b
