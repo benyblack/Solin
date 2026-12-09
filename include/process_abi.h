@@ -14,7 +14,7 @@
 
 #define SOLIN_SYS_ALLOC 9
 #define SOLIN_SYS_ALLOC_ARENA 106
-#define SOLIN_USER_ARENA 0x80000000
+#define SOLIN_USER_ARENA 0xc0000000ul
 #define SOLIN_USER_ARENA_SIZE 0x00400000
 #define SOLIN_SYS_PROCESS_ALARM 73
 #define SOLIN_SYS_PROCESS_DELAY 100
@@ -43,9 +43,11 @@
 #define SOLIN_WAIT_NOHANG 1
 #define SOLIN_PROCESS_INTERRUPTED 130
 #define SOLIN_PROCESS_NAME_MAX 32
-#define SOLIN_PROCESS_MAX 15
+#define SOLIN_PROCESS_MAX 24
 
 #ifndef __ASSEMBLER__
+enum { SOLIN_SPAWN_LARGE_PIE = 16 };
+
 struct solin_spawn_options {
     int input_fd, output_fd, error_fd;
     unsigned flags;

@@ -263,7 +263,7 @@ int main(int argc, char **argv)
         return 0;
     }
     if (argc == 3 && strcmp(argv[1], "mark-release") == 0)
-        return store_set_system_release(45) && fclose(disk) == 0 ? 0 : error("Cannot mark system release.");
+        return store_set_system_release(52) && fclose(disk) == 0 ? 0 : error("Cannot mark system release.");
     if (argc == 5 && strcmp(argv[1], "rename") == 0)
         return rename_file(argv[3], argv[4]);
     bool symlink = strcmp(argv[1], "symlink") == 0;

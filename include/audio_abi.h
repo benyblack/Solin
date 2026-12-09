@@ -9,5 +9,12 @@
 #define SOLIN_AUDIO_WRITE 0
 #define SOLIN_AUDIO_RESET 1
 #define SOLIN_AUDIO_WRITE_AT 2
+#ifndef __ASSEMBLER__
+/* Solin extension for Linux ABI tasks. */
+#define SOLIN_LINUX_SYS_AUDIO 0x534f4c01
+#define SOLIN_AUDIO_STATUS 3
+#define SOLIN_AUDIO_WRITE_AFTER 4
+#define SOLIN_AUDIO_MAX_DELAY_MS 1000
+#endif
 
 #endif

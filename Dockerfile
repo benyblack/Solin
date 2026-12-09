@@ -1,4 +1,4 @@
-ARG SOLIN_RAM_MIB=768
+ARG SOLIN_RAM_MIB=1536
 FROM debian:trixie-slim AS build
 RUN apt-get update && apt-get install -y --no-install-recommends gcc binutils libc6-dev && rm -rf /var/lib/apt/lists/*
 WORKDIR /src
@@ -56,6 +56,7 @@ RUN gcc -std=gnu11 -O2 -Wall -Wextra -Werror -DSOLIN_IMAGE_TOOL -Ikernel -I/incl
 FROM disktool AS image
 COPY --chmod=755 tools/seed.sh /usr/local/bin/solin-seed
 COPY rootfs/etc/solin/apps/*.app tools/app-entries/*.app /usr/share/solin/app-entries/
+COPY tools/mpv.conf /usr/share/solin/mpv.conf
 COPY rootfs/movies/demo.mpg /usr/share/solin/demo.mpg
 COPY tools/stock-v*.sha256 /usr/share/solin/
 COPY --from=user /programs/ /usr/share/solin/

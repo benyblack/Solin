@@ -104,3 +104,11 @@ arch_sync_instructions:
 arch_exception_syndrome:
     mrs x0, esr_el1
     ret
+
+.global arch_instruction_features
+arch_instruction_features:
+    .inst 0xd5380602 // mrs x2, id_aa64isar0_el1
+    .inst 0xd5380623 // mrs x3, id_aa64isar1_el1
+    str x2, [x0]
+    str x3, [x1]
+    ret

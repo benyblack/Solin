@@ -17,5 +17,6 @@ void arch_enable_translation(uint64_t control);
 void arch_sync_instructions(void);
 void arch_clean_code(uintptr_t start, uint64_t bytes);
 uint64_t arch_exception_syndrome(void);
+void arch_instruction_features(uint64_t *isar0, uint64_t *isar1);
 
 #endif

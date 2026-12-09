@@ -7,7 +7,8 @@ SSH_PUBLIC_KEY ?= $(HOME)/.ssh/id_ed25519.pub
 export SOLIN_SSH_PORT SSH_PUBLIC_KEY DEV_SSH_PUBLIC_KEY
 export SOLIN_PEER SOLIN_PEER_LINK
 export SOLIN_VOLUME SOLIN_VNC_PORT SOLIN_WEB_PORT SOLIN_GUI_OPEN SOLIN_FILM SOLIN_GPU SOLIN_GPU_LOG SOLIN_GPU_WINDOWS SOLIN_RESOLUTION
-export SOLIN_ACCEL SOLIN_QEMU SOLIN_IMPORT_VOLUME
+export SOLIN_ACCEL SOLIN_QEMU SOLIN_IMPORT_VOLUME SOLIN_HVF_NETWORK SOLIN_HVF_INSTALL_DIR
+export SOLIN_HVF_VIDEO
 
 NAME ?= hello
 PROGRAM ?=
@@ -133,6 +134,13 @@ install-galculator: $(GUI_BUILD)
 		docker build --platform linux/arm64 -f tools/linux-gtk.Dockerfile --output "type=local,dest=$$files" tools; \
 		docker run --rm --platform linux/arm64 --network none -v "$(SOLIN_VOLUME):/data" \
 			--mount "type=bind,source=$$files,target=/linux-gtk,readonly" "$${SOLIN_TEST_IMAGE:-solin-vm}" $@
+
+.PHONY: install-mpv
+install-mpv: $(GUI_BUILD)
+	@set -eu; files=$$(mktemp -d); trap 'rm -rf "$$files"' EXIT; \
+		docker build --platform linux/arm64 -f tools/linux-mpv.Dockerfile --output "type=local,dest=$$files" .; \
+		docker run --rm --platform linux/arm64 --network none -v "$(SOLIN_VOLUME):/data" \
+			--mount "type=bind,source=$$files,target=/linux-mpv,readonly" "$${SOLIN_TEST_IMAGE:-solin-vm}" $@
 
 .PHONY: install-xmessage install-xterm install-xedit install-xapps
 install-xmessage install-xterm: XAPPS_STAGE=terminals

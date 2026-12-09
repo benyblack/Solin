@@ -11,7 +11,7 @@
 #define SOLIN_PROGRAM_WINDOW_SIZE 0x200000ul
 #define SOLIN_LINUX_GNU_BASE 0x400000ul
 #define SOLIN_LINUX_LLD_BASE 0x200000ul
-#define SOLIN_LINUX_PIE_BASE 0x2000000ul
+#define SOLIN_LINUX_PIE_BASE SOLIN_LINUX_GNU_BASE
 #define SOLIN_LINUX_IMAGE_LIMIT (2ul * SOLIN_PROGRAM_WINDOW_SIZE)
 
 enum program_abi { PROGRAM_SOLIN, PROGRAM_LINUX };
@@ -249,12 +249,18 @@ static inline bool program_elf_header(const uint8_t *image, size_t size, Elf64_E
     return true;
 }
 
-static inline bool solin_program_parse(const uint8_t *image, size_t size, struct program *program)
+static inline bool solin_program_parse_at(const uint8_t *image, size_t size, uintptr_t pie_base,
+                                         struct program *program)
 {
     Elf64_Ehdr elf;
     return program_elf_header(image, size, &elf) &&
            ((elf.e_type == ET_EXEC && program_parse_native(image, size, &elf, program)) ||
-            program_parse_linux(image, size, &elf, SOLIN_LINUX_PIE_BASE, false, program));
+            program_parse_linux(image, size, &elf, pie_base, false, program));
+}
+
+static inline bool solin_program_parse(const uint8_t *image, size_t size, struct program *program)
+{
+    return solin_program_parse_at(image, size, SOLIN_LINUX_PIE_BASE, program);
 }
 
 #endif

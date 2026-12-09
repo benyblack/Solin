@@ -5,6 +5,9 @@
 #include <stddef.h>
 #include <stdint.h>
 
+/* Threads consume task slots while sharing these per-process resources. */
+#define SOLIN_ADDRESS_SPACE_MAX 15
+
 struct solin_memory_info;
 
 uint64_t timer_ticks(void);

@@ -1,4 +1,5 @@
 #include "window.h"
+#include "desktop_apps.h"
 #include "desktop_session.h"
 #include "desktop_settings.h"
 #include "native_font.h"
@@ -32,7 +33,7 @@ enum color {
 enum focus {
     FILES, OPEN, OPEN_WITH, UP, PREVIOUS, NEXT, NEW, EDITOR, SAVE, REVERT, FILE_ACTIONS,
     MAIN_FOCUS_COUNT, NAME = MAIN_FOCUS_COUNT, CREATE, CANCEL,
-    CHOOSE_EDITOR, CHOOSE_XEDIT, CHOOSE_CANCEL,
+    CHOOSE_EDITOR, CHOOSE_XEDIT, CHOOSE_MPV, CHOOSE_CANCEL,
     ACTION_SERVER, ACTION_RENAME, ACTION_FOLDER, ACTION_COPY, ACTION_CUT, ACTION_PASTE, ACTION_NEW_WINDOW,
     ACTION_MOVE_TO_TRASH, ACTION_TRASH, TRASH_CANCEL, TRASH_CONFIRM, FOCUS_COUNT,
 };
@@ -54,7 +55,7 @@ static const struct rect controls[FOCUS_COUNT] = {
     [NAME] = {126, 223, 388, 36}, [CREATE] = {417, 280, 97, 30},
     [CANCEL] = {312, 280, 94, 30},
     [CHOOSE_EDITOR] = {126, 234, 117, 30}, [CHOOSE_XEDIT] = {255, 234, 117, 30},
-    [CHOOSE_CANCEL] = {397, 234, 117, 30},
+    [CHOOSE_MPV] = {321, 234, 83, 30}, [CHOOSE_CANCEL] = {397, 234, 117, 30},
     [TRASH_CANCEL] = {126, 234, 92, 30}, [TRASH_CONFIRM] = {358, 234, 156, 30},
 };
 
@@ -74,15 +75,15 @@ struct editor {
     struct rect clip;
     int width, height;
     enum desktop_text_size text_size;
-    char directory[SOLIN_PATH_MAX];
-    struct solin_file_info_long rows[LIST_ROWS];
+    char directory[SFTP_PATH_MAX];
+    struct files_row rows[LIST_ROWS];
     unsigned first_entry, row_count, selected;
     bool more;
     bool trash_view, trash_pending;
     char trash_ids[LIST_ROWS][TRASH_ID_SIZE];
     char trash_origins[LIST_ROWS][SOLIN_PATH_MAX];
 
-    char document[SOLIN_PATH_MAX];
+    char document[SFTP_PATH_MAX];
     char *text, *saved, *scratch;
     unsigned *line_starts;
     unsigned size, saved_size, caret, anchor, line_count, first_line, first_column;
@@ -94,8 +95,8 @@ struct editor {
     enum focus name_return_focus;
     enum name_operation naming;
     bool name_selected;
-    bool xedit_available;
-    char name[sizeof("sftp://dev@") + SFTP_NAME_MAX + SOLIN_PATH_MAX];
+    bool xedit_available, mpv_available;
+    char name[sizeof("sftp://") + SFTP_NAME_MAX + SFTP_PATH_MAX];
     char name_parent[SOLIN_PATH_MAX];
     char rename_source[SOLIN_PATH_MAX];
     unsigned name_size;
@@ -108,8 +109,9 @@ struct editor {
     bool transfer_keep_both;
 
     struct {
-        char host[SFTP_NAME_MAX], pending_host[SFTP_NAME_MAX];
-        char local_directory[SOLIN_PATH_MAX], path[SOLIN_PATH_MAX];
+        char authority[SFTP_NAME_MAX], pending_authority[SFTP_NAME_MAX];
+        bool mpv_available;
+        char local_directory[SOLIN_PATH_MAX], path[SFTP_PATH_MAX];
         struct sftp_request request;
         struct sftp_response response;
         long pid;
@@ -213,8 +215,14 @@ static struct rect control_rect(const struct editor *d, enum focus control)
         }
         break;
     case EDITOR: r.w += dx; r.h += dy; break;
+    case CHOOSE_EDITOR: case CHOOSE_XEDIT: case CHOOSE_MPV: case CHOOSE_CANCEL:
+        if (d->mpv_available) {
+            if (control == CHOOSE_EDITOR) r.w = 83;
+            if (control == CHOOSE_XEDIT) r = (struct rect){223, 234, 83, 30};
+            if (control == CHOOSE_CANCEL) r = (struct rect){419, 234, 95, 30};
+        }
+        r.x += dx / 2; r.y += dy / 2; break;
     case NAME: case CREATE: case CANCEL:
-    case CHOOSE_EDITOR: case CHOOSE_XEDIT: case CHOOSE_CANCEL:
     case TRASH_CANCEL: case TRASH_CONFIRM:
         r.x += dx / 2; r.y += dy / 2; break;
     default: break;
@@ -327,6 +335,7 @@ static bool enabled(const struct editor *d, enum focus control)
     case ACTION_COPY:
     case ACTION_CUT: return transfer_selected(d);
     case CHOOSE_XEDIT: return d->xedit_available;
+    case CHOOSE_MPV: return d->mpv_available;
     case UP: return d->trash_view || d->directory[1] != 0;
     case NEW:
     case FILE_ACTIONS: return !d->trash_view;
@@ -380,6 +389,8 @@ static void file_icon(struct editor *d, int x, int y, unsigned kind)
     fill(d, (struct rect){x + 5, y + 10, 6, 1}, MUTED);
 }
 
+static bool remote_movie_selected(const struct editor *d);
+
 static void draw_files(struct editor *d)
 {
     const struct native_font *font = editor_font(d);
@@ -393,7 +404,7 @@ static void draw_files(struct editor *d)
     label(d, 30, 138 + (31 - (int)font->height) / 2 + 3, d->trash_view ? "Trash" : d->directory,
           font, MUTED, 168);
     if (d->remote.connected)
-        label(d, 88, 110, d->remote.host, small_font(d), MUTED, 70);
+        label(d, 88, 110, d->remote.authority, small_font(d), MUTED, 70);
     else
         button(d, OPEN_WITH, d->trash_view ? "Empty Trash" : "Open With", false);
     for (unsigned i = 0; i < d->row_count; ++i) {
@@ -411,7 +422,9 @@ static void draw_files(struct editor *d)
     }
     if (!d->row_count)
         label(d, 30, 187, "No entries", font, MUTED, 156);
-    button(d, OPEN, d->trash_view ? "Restore" : "Open", false);
+    const char *action = d->trash_view ? "Restore" :
+                         remote_movie_selected(d) ? "Play" : "Open";
+    button(d, OPEN, action, false);
     if (!d->trash_view)
         button(d, FILE_ACTIONS, "...", false);
     button(d, PREVIOUS, "<", false);
@@ -600,7 +613,7 @@ static void draw_dialog(struct editor *d)
     int title_y = dialog.y + (d->text_size == DESKTOP_TEXT_LARGE ? 7 : 17);
     label(d, field.x, title_y, title, font, INK, field.w);
     label(d, field.x, title_y + (int)font->height + 5,
-          d->naming == NAME_SERVER ? "sftp://dev@host[/path]" : d->name_parent, font, MUTED, field.w);
+          d->naming == NAME_SERVER ? "sftp://user@host[:port][/path]" : d->name_parent, font, MUTED, field.w);
     fill(d, field, FIELD);
     border(d, field, d->focus == NAME ? 2 : 1, d->focus == NAME ? ACCENT : EDGE);
     unsigned columns = (field.w - 24) / font->advance;
@@ -662,6 +675,8 @@ static void draw_open_with(struct editor *d)
           d->rows[d->selected].name, font, MUTED, 388);
     button(d, CHOOSE_EDITOR, "Editor", false);
     button(d, CHOOSE_XEDIT, "xedit", false);
+    if (d->mpv_available)
+        button(d, CHOOSE_MPV, "mpv", false);
     button(d, CHOOSE_CANCEL, "Cancel", false);
 }
 
@@ -702,11 +717,11 @@ static bool repaint(struct editor *d)
     return true;
 }
 
-static bool join_path(const char *directory, const char *name, char path[SOLIN_PATH_MAX])
+static bool join_path_in(const char *directory, const char *name, char *path, unsigned capacity)
 {
     unsigned prefix = length(directory), suffix = length(name);
     unsigned separator = prefix > 1;
-    if (prefix + separator + suffix >= SOLIN_PATH_MAX)
+    if (prefix + separator + suffix >= capacity)
         return false;
     copy(path, directory, prefix);
     if (separator)
@@ -715,10 +730,15 @@ static bool join_path(const char *directory, const char *name, char path[SOLIN_P
     return true;
 }
 
+static bool join_path(const char *directory, const char *name, char path[SOLIN_PATH_MAX])
+{
+    return join_path_in(directory, name, path, SOLIN_PATH_MAX);
+}
+
 static bool trash_internal(const char *directory, const char *entry);
 static void trash_refresh(struct editor *d);
 
-static void parent_path(const char *path, char parent[SOLIN_PATH_MAX])
+static void parent_path(const char *path, char *parent)
 {
     unsigned prefix = base_name(path) - path;
     unsigned keep = prefix > 1 ? prefix - 1 : 1;
@@ -751,9 +771,9 @@ static void refresh(struct editor *d)
             d->more = true;
             break;
         }
-        struct solin_file_info_long *row = &d->rows[d->row_count++];
+        struct files_row *row = &d->rows[d->row_count++];
         row->kind = info.kind;
-        copy(row->name, info.name, sizeof(row->name));
+        copy(row->name, info.name, sizeof(info.name));
     }
     if (d->selected >= d->row_count)
         d->selected = d->row_count ? d->row_count - 1 : 0;
@@ -814,7 +834,7 @@ static void navigate(struct editor *d, const char *directory)
 
 static void go_up(struct editor *d)
 {
-    char parent[SOLIN_PATH_MAX];
+    char parent[SFTP_PATH_MAX];
     parent_path(d->directory, parent);
     if (d->remote.connected)
         remote_start(d, SFTP_LIST, parent, 0);
@@ -972,6 +992,33 @@ static bool movie_file(const char *path)
     return extension_is(path, ".mpg") || extension_is(path, ".mpeg") || extension_is(path, ".mp4");
 }
 
+static bool remote_movie_selected(const struct editor *d)
+{
+    if (!d->remote.connected || !d->remote.mpv_available ||
+        d->selected >= d->row_count || d->rows[d->selected].kind != SOLIN_FILE_DATA)
+        return false;
+    const char *path = d->rows[d->selected].name;
+    unsigned split = length(path);
+    while (split && path[split] != '.')
+        --split;
+    if (!split)
+        return false;
+    char extension[8];
+    unsigned size = length(path + split);
+    if (size >= sizeof(extension))
+        return false;
+    for (unsigned i = 0; i <= size; ++i) {
+        char ch = path[split + i];
+        extension[i] = ch >= 'A' && ch <= 'Z' ? ch + 'a' - 'A' : ch;
+    }
+    const char *const supported[] = {".mp4", ".m4v", ".mkv", ".mov", ".webm", ".avi",
+                                      ".mpg", ".mpeg", ".ts", ".m2ts"};
+    for (unsigned i = 0; i < sizeof(supported) / sizeof(*supported); ++i)
+        if (!strcmp(extension, supported[i]))
+            return true;
+    return false;
+}
+
 static void launch_movie(struct editor *d, const char *path)
 {
     bool film = extension_is(path, ".mp4");
@@ -987,14 +1034,17 @@ static void open_selected(struct editor *d, bool associated)
 {
     if (d->selected >= d->row_count)
         return;
-    char path[SOLIN_PATH_MAX];
-    if (!join_path(d->directory, d->rows[d->selected].name, path)) {
+    char path[SFTP_PATH_MAX];
+    unsigned capacity = d->remote.connected ? sizeof(path) : SOLIN_PATH_MAX;
+    if (!join_path_in(d->directory, d->rows[d->selected].name, path, capacity)) {
         file_error(d, SOLIN_FILE_NAME_TOO_LONG);
         return;
     }
     if (d->remote.connected) {
         if (d->rows[d->selected].kind == SOLIN_FILE_DIRECTORY)
             remote_start(d, SFTP_LIST, path, 0);
+        else if (associated && remote_movie_selected(d))
+            remote_start(d, SFTP_PLAY, path, 0);
         else if (can_leave(d))
             remote_start(d, SFTP_LOAD, path, 0);
         return;
@@ -1018,10 +1068,12 @@ static void choose_app(struct editor *d)
 {
     struct desktop_app app;
     d->xedit_available = desktop_app_read("xedit.app", &app);
+    d->mpv_available = desktop_app_read("mpv.app", &app);
     d->focus = CHOOSE_EDITOR;
 }
 
-static void launch_xedit(struct editor *d)
+static void launch_registered_app(struct editor *d, const char *entry,
+                                  const char *success, const char *failure)
 {
     char path[SOLIN_PATH_MAX];
     struct solin_file_info_long info;
@@ -1040,10 +1092,10 @@ static void launch_xedit(struct editor *d)
     } else if (info.kind != SOLIN_FILE_DATA) {
         refresh(d);
         say(d, "Choose a regular file.", true);
-    } else if (!desktop_app_read("xedit.app", &app) || desktop_app_spawn(&app, path) <= 0) {
-        say(d, "Could not open xedit.", true);
+    } else if (!desktop_app_read(entry, &app) || desktop_app_spawn(&app, path) <= 0) {
+        say(d, failure, true);
     } else {
-        say(d, "Opened with xedit.", false);
+        say(d, success, false);
     }
 }
 
@@ -1309,7 +1361,12 @@ static void activate(struct editor *d)
         d->focus = OPEN_WITH;
         open_selected(d, false);
         break;
-    case CHOOSE_XEDIT: launch_xedit(d); break;
+    case CHOOSE_XEDIT:
+        launch_registered_app(d, "xedit.app", "Opened with xedit.", "Could not open xedit.");
+        break;
+    case CHOOSE_MPV:
+        launch_registered_app(d, "mpv.app", "Opened with mpv.", "Could not open mpv.");
+        break;
     case CHOOSE_CANCEL: d->focus = OPEN_WITH; break;
     case ACTION_SERVER:
         if (d->remote.connected)

@@ -64,16 +64,17 @@ static inline bool desktop_app_read(const char *entry, struct desktop_app *app)
         if (*c < ' ' || *c > '~')
             return false;
     app->name = lines[0];
-    app->x11 = !strcmp(lines[1], "x11");
+    bool display_argument = !strcmp(lines[1], "x11");
+    app->x11 = display_argument || !strcmp(lines[1], "x11-env");
     if (!app->x11 && strcmp(lines[1], "native"))
         return false;
     app->argc = 0;
     app->argv[app->argc++] = lines[2];
     bool explicit_display = false;
-    for (unsigned i = 3; app->x11 && i < count; ++i)
+    for (unsigned i = 3; display_argument && i < count; ++i)
         if (!strcmp(lines[i], "-display") || !strcmp(lines[i], "--display"))
             explicit_display = true;
-    if (app->x11 && !explicit_display) {
+    if (display_argument && !explicit_display) {
         app->argv[app->argc++] = "-display";
         app->argv[app->argc++] = "127.0.0.1:0";
     }
@@ -101,6 +102,18 @@ static inline bool desktop_xserver_ready(void)
     return false;
 }
 
+static inline long desktop_spawn(const char *const args[], unsigned argc, struct solin_spawn_options options)
+{
+    if (strcmp(args[0], "/bin/mpv"))
+        return process_spawn(args[0], argc, args, &options);
+    options.flags |= SOLIN_SPAWN_LARGE_PIE;
+    long result = process_spawn(args[0], argc, args, &options);
+    if (result != SOLIN_PROCESS_GROUP)
+        return result;
+    options.flags &= ~SOLIN_SPAWN_LARGE_PIE;
+    return process_spawn(args[0], argc, args, &options);
+}
+
 static inline long desktop_app_spawn(const struct desktop_app *app, const char *document)
 {
     const char *args[SOLIN_ARG_MAX];
@@ -114,7 +127,7 @@ static inline long desktop_app_spawn(const struct desktop_app *app, const char *
     if (document)
         args[argc++] = document;
     const struct solin_spawn_options options = {-1, 1, 2, 0, 0};
-    return process_spawn(args[0], argc, args, &options);
+    return desktop_spawn(args, argc, options);
 }
 
 #endif

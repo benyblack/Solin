@@ -40,6 +40,7 @@
 #define USER_XN (1ul << 54)
 
 #define BLOCK_SIZE SOLIN_PROGRAM_WINDOW_SIZE
+#define REGION_SIZE (512 * BLOCK_SIZE)
 #define LINUX_STACK_SIZE (512 * 1024ul)
 enum {
     SCRIPT_DEPTH_MAX = 4,
@@ -47,30 +48,44 @@ enum {
     EXEC_ARG_MAX = SOLIN_ARG_MAX + 2 * SCRIPT_DEPTH_MAX,
     LINUX_GROUPS_MAX = 32,
 };
-#if SOLIN_RAM_MIB >= 768
+#if SOLIN_RAM_MIB >= 1536
+#define LINUX_WINDOW_SIZE (62 * BLOCK_SIZE)
+#define LINUX_MAX_WINDOW_SIZE (3 * LINUX_WINDOW_SIZE)
+#define TABLES_SIZE (10 * BLOCK_SIZE)
+#elif SOLIN_RAM_MIB >= 1024
+#define LINUX_WINDOW_SIZE (44 * BLOCK_SIZE)
+#define TABLES_SIZE (3 * BLOCK_SIZE)
+#elif SOLIN_RAM_MIB >= 768
 #define LINUX_WINDOW_SIZE (32 * BLOCK_SIZE)
 #define TABLES_SIZE (2 * BLOCK_SIZE)
 #elif SOLIN_RAM_MIB >= 384
 #define LINUX_WINDOW_SIZE (16 * BLOCK_SIZE)
-#define TABLES_SIZE BLOCK_SIZE
+#define TABLES_SIZE (2 * BLOCK_SIZE)
 #else
 #define LINUX_WINDOW_SIZE (4 * BLOCK_SIZE)
 #define TABLES_SIZE BLOCK_SIZE
 #endif
+#ifndef LINUX_MAX_WINDOW_SIZE
+#define LINUX_MAX_WINDOW_SIZE LINUX_WINDOW_SIZE
+#endif
+#define LINUX_LARGE_PIE_BASE (4 * REGION_SIZE)
 #define LINUX_MMAP_OFFSET (2 * BLOCK_SIZE)
 #define RAM_BASE 0x40000000ul
 #define TABLES_BASE 0x40800000ul
 #define POOL_BASE (TABLES_BASE + TABLES_SIZE)
-/* On desktop builds, use the last pool window for compact native images
-   and compositor staging. */
-#define PROCESS_POOL_SIZE (11 * LINUX_WINDOW_SIZE)
 #if SOLIN_RAM_MIB >= 384
 #define FULL_BACKINGS 10
-#define NATIVE_BACKINGS (SOLIN_PROCESS_MAX - FULL_BACKINGS)
+/* Linux threads share their address space with the process that owns it. */
+#define NATIVE_BACKINGS (SOLIN_ADDRESS_SPACE_MAX - FULL_BACKINGS)
+/* Reserve space for compact native images and compositor staging separately
+   so larger Linux images do not take space from the display. */
+#define DESKTOP_POOL_SIZE (SOLIN_RAM_MIB >= 768 ? 32 * BLOCK_SIZE : LINUX_WINDOW_SIZE)
 #else
 #define FULL_BACKINGS 11
 #define NATIVE_BACKINGS 0
+#define DESKTOP_POOL_SIZE 0
 #endif
+#define PROCESS_POOL_SIZE (FULL_BACKINGS * LINUX_WINDOW_SIZE + DESKTOP_POOL_SIZE)
 #define NATIVE_POOL_BASE (POOL_BASE + FULL_BACKINGS * LINUX_WINDOW_SIZE)
 #define PROCESS_BACKING_END (NATIVE_POOL_BASE + NATIVE_BACKINGS * BLOCK_SIZE)
 #define IMAGE_STAGING_BASE (POOL_BASE + PROCESS_POOL_SIZE)
@@ -81,9 +96,9 @@ _Static_assert(WINDOW_STAGING_BASE <= IMAGE_STAGING_BASE, "desktop arena fits in
 #define IMAGE_STAGING_SIZE (2 * FILE_MAX)
 #define DISPLAY_BASE (IMAGE_STAGING_BASE + IMAGE_STAGING_SIZE)
 #define RAM_END (RAM_BASE + SOLIN_RAM_MIB * 1024ul * 1024)
-#define KERNEL_RAM_LIMIT (RAM_BASE + 512 * BLOCK_SIZE)
+#define KERNEL_RAM_LIMIT (RAM_BASE + 2 * REGION_SIZE)
 #define MAPPED_RAM_END (RAM_END < KERNEL_RAM_LIMIT ? RAM_END : KERNEL_RAM_LIMIT)
-#if SOLIN_RAM_MIB >= 400 && SOLIN_RAM_MIB <= 1024
+#if SOLIN_RAM_MIB >= 400 && SOLIN_RAM_MIB <= 2048
 #define GPU_MAILBOX_BASE (RAM_END - GPU_MAILBOX_BYTES)
 #define GRAPHICS_LIMIT (GPU_MAILBOX_BASE & ~(BLOCK_SIZE - 1))
 #else
@@ -96,9 +111,19 @@ static size_t display_backing_size;
 _Static_assert(DISPLAY_BASE <= GRAPHICS_LIMIT,
                "RAM configuration is too small for the process pool");
 _Static_assert(IMAGE_STAGING_SIZE % BLOCK_SIZE == 0, "staging buffer spans whole RAM blocks");
+_Static_assert(KERNEL_RAM_LIMIT <= SOLIN_USER_ARENA,
+               "the native graphics arena must not replace kernel RAM mappings");
+_Static_assert(LINUX_LARGE_PIE_BASE >= SOLIN_USER_ARENA + SOLIN_USER_ARENA_SIZE &&
+               LINUX_MAX_WINDOW_SIZE <= REGION_SIZE,
+               "the large PIE window must have a separate translation region");
+/* Linux processes share the kernel's low device mappings outside their user window. */
+_Static_assert(SOLIN_LINUX_PIE_BASE + LINUX_WINDOW_SIZE <= 0x08000000ul &&
+               SOLIN_LINUX_LLD_BASE + LINUX_WINDOW_SIZE <= 0x08000000ul &&
+               SOLIN_LINUX_GNU_BASE + LINUX_WINDOW_SIZE <= 0x08000000ul,
+               "Linux window must end before the GIC device block");
 
 struct address_space {
-    uint64_t root[512], regions[512], app[LINUX_WINDOW_SIZE / SOLIN_PAGE_SIZE];
+    uint64_t root[512], regions[512], app[LINUX_MAX_WINDOW_SIZE / SOLIN_PAGE_SIZE];
 };
 
 /* This layout is also used by the exception vectors in user_entry.S. */
@@ -159,6 +184,7 @@ struct process {
     struct user_context context;
     struct fd_table descriptors;
     uintptr_t backing, memory_base;
+    size_t backing_size;
     struct address_space *tables;
     struct process *vfork_parent, *vfork_child, *thread_leader;
     unsigned worker_count;
@@ -196,7 +222,7 @@ struct process {
 };
 
 static _Alignas(SOLIN_PAGE_SIZE) struct {
-    uint64_t root[512], regions[512];
+    uint64_t root[512], regions[512], upper_ram[512];
 } kernel_tables;
 /* The bootloader relinquishes this RAM before the kernel sets up its MMU. */
 static struct address_space *const process_tables = (void *)TABLES_BASE;
@@ -229,19 +255,23 @@ void user_init(void)
     const uint64_t normal_ram = NORMAL | INNER_SHAREABLE | ACCESSED;
     kernel_tables.root[0] = BLOCK | ACCESSED | PRIV_XN | USER_XN;
     kernel_tables.root[1] = (uintptr_t)kernel_tables.regions | TABLE_OR_PAGE;
+    if (MAPPED_RAM_END > RAM_BASE + REGION_SIZE)
+        kernel_tables.root[2] = (uintptr_t)kernel_tables.upper_ram | TABLE_OR_PAGE;
     kernel_tables.regions[0] = RAM_BASE | BLOCK | normal_ram | USER_XN;
 
     /* The second RAM block is the native process window. Kernel data and backing memory
        live above it and remain privileged in every address space. */
-    for (uintptr_t address = RAM_BASE + 2 * BLOCK_SIZE;
-         address + BLOCK_SIZE <= GRAPHICS_LIMIT; address += BLOCK_SIZE)
-        kernel_tables.regions[(address - RAM_BASE) / BLOCK_SIZE] =
-            address | BLOCK | normal_ram | PRIV_XN | USER_XN;
-
+    uintptr_t mapped_end = GRAPHICS_LIMIT & ~(BLOCK_SIZE - 1);
 #ifdef GPU_MAILBOX_BASE
-    for (uintptr_t address = GRAPHICS_LIMIT; address < RAM_END; address += BLOCK_SIZE)
-        kernel_tables.regions[(address - RAM_BASE) / BLOCK_SIZE] =
-            address | BLOCK | normal_ram | PRIV_XN | USER_XN;
+    mapped_end = RAM_END;
+#endif
+    for (uintptr_t address = RAM_BASE + 2 * BLOCK_SIZE;
+         address < mapped_end; address += BLOCK_SIZE) {
+        size_t block = (address - RAM_BASE) / BLOCK_SIZE;
+        uint64_t *entry = block < 512 ? &kernel_tables.regions[block] : &kernel_tables.upper_ram[block - 512];
+        *entry = address | BLOCK | normal_ram | PRIV_XN | USER_XN;
+    }
+#ifdef GPU_MAILBOX_BASE
     gpu_stream_init(GPU_MAILBOX_BASE);
 #endif
 
@@ -344,13 +374,19 @@ static struct process *linux_memory_process(struct process *task)
     return linux_process(task->vfork_parent ? task->vfork_parent : task);
 }
 
-static uintptr_t free_backing(uintptr_t start, uintptr_t end, size_t stride)
+static size_t linux_window_size(uintptr_t base)
 {
-    for (uintptr_t base = start; base < end; base += stride) {
+    return base == LINUX_LARGE_PIE_BASE ? LINUX_MAX_WINDOW_SIZE : LINUX_WINDOW_SIZE;
+}
+
+static uintptr_t free_backing(uintptr_t start, uintptr_t end, size_t stride, size_t size)
+{
+    for (uintptr_t base = start; base <= end && size <= end - base; base += stride) {
         unsigned i = 0;
         for (; i < SOLIN_PROCESS_MAX; ++i) {
             const struct process *p = &processes[i];
-            if (p->pid && !p->exited && p->backing == base)
+            if (p->pid && !p->exited && p->backing &&
+                p->backing < base + size && base < p->backing + p->backing_size)
                 break;
         }
         if (i == SOLIN_PROCESS_MAX)
@@ -359,14 +395,14 @@ static uintptr_t free_backing(uintptr_t start, uintptr_t end, size_t stride)
     return 0;
 }
 
-static uintptr_t allocate_backing(enum program_abi abi)
+static uintptr_t allocate_backing(enum program_abi abi, size_t size)
 {
     if (abi == PROGRAM_SOLIN) {
-        uintptr_t native = free_backing(NATIVE_POOL_BASE, PROCESS_BACKING_END, BLOCK_SIZE);
+        uintptr_t native = free_backing(NATIVE_POOL_BASE, PROCESS_BACKING_END, BLOCK_SIZE, BLOCK_SIZE);
         if (native)
             return native;
     }
-    return free_backing(POOL_BASE, NATIVE_POOL_BASE, LINUX_WINDOW_SIZE);
+    return free_backing(POOL_BASE, NATIVE_POOL_BASE, LINUX_WINDOW_SIZE, size);
 }
 
 static void release_borrowed_memory(struct process *task)
@@ -374,6 +410,7 @@ static void release_borrowed_memory(struct process *task)
     size_t slot = task - processes;
     task->tables = &process_tables[slot];
     task->backing = 0;
+    task->backing_size = 0;
 }
 
 static void release_vfork_memory(struct process *child)
@@ -398,15 +435,20 @@ static void reset_process_tables(struct process *process, enum program_abi abi, 
     process->abi = abi;
     process->memory_base = base;
     memcpy(tables->root, kernel_tables.root, sizeof(tables->root));
-    memset(tables->app, 0, sizeof(tables->app));
+    size_t window = abi == PROGRAM_LINUX ? linux_window_size(base) : BLOCK_SIZE;
+    memset(tables->app, 0, window / SOLIN_PAGE_SIZE * sizeof(*tables->app));
     if (abi == PROGRAM_LINUX) {
-        /* Split the privileged low device block around this process's EL0 window.
-           High RAM still uses the shared kernel table with the native window absent. */
-        tables->root[0] = (uintptr_t)tables->regions | TABLE_OR_PAGE;
-        for (size_t i = 0; i < sizeof(tables->regions) / sizeof(tables->regions[0]); ++i)
-            tables->regions[i] = (i * BLOCK_SIZE) | BLOCK | ACCESSED | PRIV_XN | USER_XN;
-        for (size_t offset = 0; offset < LINUX_WINDOW_SIZE; offset += BLOCK_SIZE)
-            tables->regions[(base + offset) / BLOCK_SIZE] =
+        size_t region = base / REGION_SIZE;
+        tables->root[region] = (uintptr_t)tables->regions | TABLE_OR_PAGE;
+        if (region) {
+            memset(tables->regions, 0, sizeof(tables->regions));
+        } else {
+            /* Keep the privileged device mappings outside a low Linux window. */
+            for (size_t i = 0; i < sizeof(tables->regions) / sizeof(tables->regions[0]); ++i)
+                tables->regions[i] = (i * BLOCK_SIZE) | BLOCK | ACCESSED | PRIV_XN | USER_XN;
+        }
+        for (size_t offset = 0; offset < window; offset += BLOCK_SIZE)
+            tables->regions[(base % REGION_SIZE + offset) / BLOCK_SIZE] =
                 (uintptr_t)&tables->app[offset / SOLIN_PAGE_SIZE] | TABLE_OR_PAGE;
     } else {
         memcpy(tables->regions, kernel_tables.regions, sizeof(tables->regions));
@@ -466,7 +508,7 @@ static void copy_process_memory(struct process *child, const struct process *par
     child->linux_mmap_scan = parent->linux_mmap_scan;
     const uint64_t attributes = (SOLIN_PAGE_SIZE - 1ul) | PRIV_XN | USER_XN;
     uintptr_t address = parent->memory_base;
-    size_t bytes = parent->abi == PROGRAM_LINUX ? LINUX_WINDOW_SIZE : BLOCK_SIZE;
+    size_t bytes = parent->abi == PROGRAM_LINUX ? linux_window_size(address) : BLOCK_SIZE;
     for (size_t offset = 0; offset < bytes; offset += SOLIN_PAGE_SIZE) {
         uintptr_t va = address + offset;
         uint64_t descriptor = *page_descriptor(parent, va);
@@ -487,7 +529,7 @@ static bool process_user_range(const struct process *task, uintptr_t address, si
     if (!bytes)
         return true;
     uintptr_t base = task->memory_base;
-    size_t limit = task->abi == PROGRAM_LINUX ? LINUX_WINDOW_SIZE : BLOCK_SIZE;
+    size_t limit = task->abi == PROGRAM_LINUX ? linux_window_size(base) : BLOCK_SIZE;
     size_t page_offset = 0;
     if (task == arena_owner && address >= SOLIN_USER_ARENA) {
         base = SOLIN_USER_ARENA;
@@ -725,8 +767,8 @@ static void stop_service_tree(uint64_t root);
 
 /* One CPU handles syscall entry, value comparison and wait registration
    without another user task running in between. MAP_SHARED is unsupported. */
-static unsigned linux_futex_wake(const struct process *owner, uintptr_t address,
-                                 unsigned limit, uint32_t mask)
+static unsigned linux_futex_notify(const struct process *owner, uintptr_t address,
+                                   unsigned limit, uint32_t mask, uintptr_t destination)
 {
     unsigned count = 0;
     for (unsigned i = 0; i < SOLIN_PROCESS_MAX && count < limit; ++i) {
@@ -735,11 +777,26 @@ static unsigned linux_futex_wake(const struct process *owner, uintptr_t address,
         if (p->pid && !p->exited && p->blocked && p->tables == owner->tables &&
             p->context.x[8] == LINUX_SYS_FUTEX && wait->active && !wait->futex_woken &&
             wait->futex_address == address && (wait->futex_mask & mask)) {
-            wait->futex_woken = true;
+            if (destination)
+                wait->futex_address = destination;
+            else
+                wait->futex_woken = true;
             ++count;
         }
     }
     return count;
+}
+
+/* musl condition broadcasts move sleeping waiters to the associated mutex. */
+static long linux_futex_requeue(uintptr_t address, unsigned wake, unsigned move,
+                               uintptr_t destination)
+{
+    if (address == destination || (destination & 3) || wake > INT32_MAX || move > INT32_MAX)
+        return -LINUX_EINVAL;
+    if (!user_range(destination, sizeof(uint32_t), false))
+        return -LINUX_EFAULT;
+    unsigned woken = linux_futex_notify(current, address, wake, UINT32_MAX, 0);
+    return woken + linux_futex_notify(current, address, move, UINT32_MAX, destination);
 }
 
 static void clear_linux_tid(struct process *task)
@@ -747,7 +804,7 @@ static void clear_linux_tid(struct process *task)
     uintptr_t address = task->clear_tid;
     if (address && process_user_range(task, address, sizeof(uint32_t), true)) {
         memset(backing_address(task, address), 0, sizeof(uint32_t));
-        linux_futex_wake(task, address, 1, UINT32_MAX);
+        linux_futex_notify(task, address, 1, UINT32_MAX, 0);
     }
     task->clear_tid = 0;
 }
@@ -1336,7 +1393,7 @@ uint64_t procfs_process_pid(unsigned slot)
 
 static unsigned process_page_count(const struct process *p)
 {
-    return (p->abi == PROGRAM_LINUX ? LINUX_WINDOW_SIZE : BLOCK_SIZE) / SOLIN_PAGE_SIZE;
+    return (p->abi == PROGRAM_LINUX ? linux_window_size(p->memory_base) : BLOCK_SIZE) / SOLIN_PAGE_SIZE;
 }
 
 size_t procfs_unused_process_kib(void)
@@ -1597,14 +1654,21 @@ static uintptr_t load_linux_stack(struct process *process, const struct program 
     enum { AUX_NULL = 0, AUX_PHDR = 3, AUX_PHENT = 4, AUX_PHNUM = 5,
            AUX_PAGESZ = 6, AUX_BASE = 7, AUX_FLAGS = 8, AUX_ENTRY = 9,
            AUX_UID = 11, AUX_EUID = 12, AUX_GID = 13, AUX_EGID = 14,
-           AUX_CLKTCK = 17, AUX_SECURE = 23, AUX_RANDOM = 25, AUX_EXECFN = 31 };
+           AUX_HWCAP = 16, AUX_CLKTCK = 17, AUX_SECURE = 23, AUX_RANDOM = 25,
+           AUX_HWCAP2 = 26, AUX_EXECFN = 31 };
+    /* Report optional vector instructions only when the virtual CPU exposes them. */
+    uint64_t isar0, isar1;
+    arch_instruction_features(&isar0, &isar1);
+    const uintptr_t hwcap = 3ul | (((isar0 >> 44) & 15) ? 1ul << 20 : 0); /* FP, ASIMD, ASIMDDP */
+    const uintptr_t hwcap2 = ((isar1 >> 52) & 15) ? 1ul << 13 : 0; /* I8MM */
     const uintptr_t program_headers[] = {AUX_PHDR, program->phdr, AUX_PHENT, sizeof(Elf64_Phdr),
                                          AUX_PHNUM, program->phnum};
     const uintptr_t random_aux[] = {AUX_RANDOM, random};
     const uintptr_t auxv[] = {AUX_PAGESZ, SOLIN_PAGE_SIZE, AUX_BASE, interpreter_base, AUX_FLAGS, 0,
                              AUX_ENTRY, program->entry, AUX_UID, process->uid.real,
                              AUX_EUID, process->uid.effective, AUX_GID, process->gid.real,
-                             AUX_EGID, process->gid.effective, AUX_CLKTCK, PROCFS_CLOCK_TICKS,
+                             AUX_EGID, process->gid.effective, AUX_HWCAP, hwcap, AUX_HWCAP2, hwcap2,
+                             AUX_CLKTCK, PROCFS_CLOCK_TICKS,
                              AUX_SECURE, process->uid.real != process->uid.effective ||
                                          process->gid.real != process->gid.effective, AUX_EXECFN, execfn,
                              AUX_NULL, 0};
@@ -1785,7 +1849,7 @@ static long resolve_script(const uint8_t *data, unsigned size, char line[SCRIPT_
 
 static long load_process_image(struct process *process, unsigned slot, unsigned argc,
                                const char *const argv[], unsigned envc, const char *const envp[],
-                               bool from_linux_exec, const char *name)
+                               bool from_linux_exec, const char *name, bool request_large_pie)
 {
     uint8_t *staging = (void *)IMAGE_STAGING_BASE;
     char script_lines[SCRIPT_DEPTH_MAX][SCRIPT_LINE_MAX + 1];
@@ -1813,14 +1877,28 @@ static long load_process_image(struct process *process, unsigned slot, unsigned 
 
     bool executable = store_program_size(slot) != 0;
     bool explicit_mode = store_explicit_mode(slot);
+    bool reuse_backing = process->pid && !process->vfork_parent;
+    uintptr_t backing = reuse_backing ? process->backing : 0;
+    bool try_large = LINUX_MAX_WINDOW_SIZE > LINUX_WINDOW_SIZE &&
+                     (reuse_backing ? process->backing_size == LINUX_MAX_WINDOW_SIZE : request_large_pie);
+    uintptr_t pie_base = try_large ? LINUX_LARGE_PIE_BASE : SOLIN_LINUX_PIE_BASE;
     struct program program;
-    if (!program_parse(staging, size, &program))
+    if (!solin_program_parse_at(staging, size, pie_base, &program))
         return executable ? SOLIN_FILE_BAD_EXECUTABLE : SOLIN_PROCESS_NOT_EXECUTABLE;
     if (program.abi == PROGRAM_SOLIN && process->uid.effective)
         return SOLIN_PROCESS_EXEC_DENIED;
     if (program.abi == PROGRAM_SOLIN &&
         (depth || (!executable && !explicit_mode) || size > PROGRAM_MAX))
         return SOLIN_PROCESS_NOT_EXECUTABLE;
+
+    if (program.base == LINUX_LARGE_PIE_BASE && !reuse_backing) {
+        /* Reserve three ordinary backings for a large PIE while it runs. If
+           no contiguous range is free, the normal launcher remains usable. */
+        backing = allocate_backing(PROGRAM_LINUX, LINUX_MAX_WINDOW_SIZE);
+        if (!backing && !program_parse(staging, size, &program))
+            return SOLIN_FILE_BAD_EXECUTABLE;
+    }
+    size_t window = linux_window_size(program.base);
 
     if (program.abi == PROGRAM_SOLIN)
         envc = 0;
@@ -1866,19 +1944,21 @@ static long load_process_image(struct process *process, unsigned slot, unsigned 
            above the main executable. Small images keep their original layout. */
         uintptr_t interp_base = (program.image_end + BLOCK_SIZE - 1) & ~(BLOCK_SIZE - 1);
         if (!program_parse_interpreter(staging, interp_size, interp_base, &interpreter) ||
-            interpreter.image_end > program.base + LINUX_WINDOW_SIZE - LINUX_STACK_SIZE - SOLIN_PAGE_SIZE)
+            interpreter.image_end > program.base + window - LINUX_STACK_SIZE - SOLIN_PAGE_SIZE)
             return SOLIN_FILE_BAD_EXECUTABLE;
         if (mmap_start < interpreter.image_end)
             mmap_start = interpreter.image_end;
     }
 
     /* Validation is complete. A vfork child can now leave its parent's pages. */
-    uintptr_t backing = process->pid && !process->vfork_parent ? process->backing :
-                        allocate_backing(program.abi);
+    if (!backing)
+        backing = allocate_backing(program.abi, window);
     if (!backing)
         return SOLIN_PROCESS_FULL;
     release_vfork_memory(process);
     process->backing = backing;
+    if (!reuse_backing)
+        process->backing_size = backing >= NATIVE_POOL_BASE ? BLOCK_SIZE : window;
     release_arena(process);
     reset_process_tables(process, program.abi, program.base);
     process->context = (struct user_context){
@@ -1890,7 +1970,7 @@ static long load_process_image(struct process *process, unsigned slot, unsigned 
     for (unsigned i = 0; i < interpreter.segment_count; ++i)
         load_segment(process, &interpreter.segments[i]);
     size_t stack_size = program.abi == PROGRAM_LINUX ? LINUX_STACK_SIZE : SOLIN_STACK_SIZE;
-    uintptr_t stack_base = program.abi == PROGRAM_LINUX ? program.base + LINUX_WINDOW_SIZE - stack_size
+    uintptr_t stack_base = program.abi == PROGRAM_LINUX ? program.base + window - stack_size
                                                         : SOLIN_USER_STACK;
     map_pages(process, stack_base, stack_size, true, false);
     if (program.legacy_stack)
@@ -1927,7 +2007,8 @@ static long spawn_program(unsigned slot, unsigned argc, const char *const argv[]
     struct process *parent = current ? linux_process(current) : NULL;
     process->uid = parent ? parent->uid : (struct process_ids){0};
     process->gid = parent ? parent->gid : (struct process_ids){0};
-    long result = load_process_image(process, slot, argc, argv, 0, NULL, false, name);
+    long result = load_process_image(process, slot, argc, argv, 0, NULL, false, name,
+                                     options->flags & SOLIN_SPAWN_LARGE_PIE);
     if (result < 0)
         return result;
 
@@ -2001,7 +2082,7 @@ static long process_spawn(uintptr_t name, unsigned long argc, uintptr_t addresse
         memcpy(&options, (const void *)settings, sizeof(options));
     }
     if (options.flags & ~(SOLIN_SPAWN_FOREGROUND | SOLIN_SPAWN_SAME_GROUP |
-                          SOLIN_SPAWN_SUPERVISED | SOLIN_SPAWN_PTY_SESSION))
+                          SOLIN_SPAWN_SUPERVISED | SOLIN_SPAWN_PTY_SESSION | SOLIN_SPAWN_LARGE_PIE))
         return SOLIN_PROCESS_GROUP;
     struct pty *new_terminal = NULL;
     if (options.flags & SOLIN_SPAWN_PTY_SESSION) {
@@ -2182,11 +2263,13 @@ static long linux_clone(const struct user_context *frame)
         child->abi = leader->abi;
         child->tables = leader->tables;
         child->backing = leader->backing;
+        child->backing_size = leader->backing_size;
         child->memory_base = leader->memory_base;
         if (frame->x[1])
             child->context.sp = frame->x[1];
     } else {
-        child->backing = allocate_backing(leader->abi);
+        child->backing_size = linux_window_size(leader->memory_base);
+        child->backing = allocate_backing(leader->abi, child->backing_size);
         if (!child->backing)
             return -LINUX_EAGAIN;
         copy_process_memory(child, leader);
@@ -2347,7 +2430,7 @@ static long linux_execve(struct user_context *frame)
     if (envc < 0)
         return envc;
 
-    result = load_process_image(current, path.slot, argc, argv, envc, envp, true, (const char *)name);
+    result = load_process_image(current, path.slot, argc, argv, envc, envp, true, (const char *)name, false);
     if (result < 0)
         return linux_exec_error(result);
 
@@ -2449,10 +2532,11 @@ static long linux_mmap(uintptr_t address, size_t length, unsigned prot, unsigned
     if (!length || !linux_protection(prot) || (flags & ~valid_flags) ||
         !(flags & LINUX_MAP_PRIVATE) || offset != program_page_start(offset))
         return -LINUX_EINVAL;
-    if (length > LINUX_WINDOW_SIZE)
+    size_t window = linux_window_size(current->memory_base);
+    if (length > window)
         return -LINUX_ENOMEM;
     size_t bytes = round_pages(length);
-    uintptr_t limit = current->memory_base + LINUX_WINDOW_SIZE - LINUX_STACK_SIZE - SOLIN_PAGE_SIZE;
+    uintptr_t limit = current->memory_base + window - LINUX_STACK_SIZE - SOLIN_PAGE_SIZE;
 
     if (flags & fixed) {
         if (address != program_page_start(address))
@@ -2492,8 +2576,9 @@ static long linux_mprotect(uintptr_t address, size_t length, unsigned prot)
 {
     if (!linux_protection(prot) || address != program_page_start(address))
         return -LINUX_EINVAL;
-    uintptr_t limit = current->memory_base + LINUX_WINDOW_SIZE;
-    if (length > LINUX_WINDOW_SIZE || !linux_memory_range(address, round_pages(length), limit))
+    size_t window = linux_window_size(current->memory_base);
+    uintptr_t limit = current->memory_base + window;
+    if (length > window || !linux_memory_range(address, round_pages(length), limit))
         return -LINUX_ENOMEM;
     size_t bytes = round_pages(length);
     if (!linux_pages_all(address, bytes, true))
@@ -2504,8 +2589,9 @@ static long linux_mprotect(uintptr_t address, size_t length, unsigned prot)
 
 static long linux_munmap(uintptr_t address, size_t length)
 {
-    uintptr_t limit = current->memory_base + LINUX_WINDOW_SIZE;
-    if (!length || length > LINUX_WINDOW_SIZE || !linux_memory_range(address, round_pages(length), limit))
+    size_t window = linux_window_size(current->memory_base);
+    uintptr_t limit = current->memory_base + window;
+    if (!length || length > window || !linux_memory_range(address, round_pages(length), limit))
         return -LINUX_EINVAL;
     linux_clear_pages(address, round_pages(length));
     return 0;
@@ -2965,10 +3051,10 @@ static long linux_futex_deadline(uintptr_t timeout, bool absolute, bool realtime
 
 static long linux_futex(const uint64_t a[6])
 {
-    enum { WAIT = 0, WAKE = 1, WAIT_BITSET = 9, WAKE_BITSET = 10,
+    enum { WAIT = 0, WAKE = 1, REQUEUE = 3, WAIT_BITSET = 9, WAKE_BITSET = 10,
            PRIVATE = 128, CLOCK_REALTIME = 256 };
     unsigned op = (unsigned)a[1] & ~(PRIVATE | CLOCK_REALTIME);
-    if ((op != WAIT && op != WAKE && op != WAIT_BITSET && op != WAKE_BITSET) ||
+    if ((op != WAIT && op != WAKE && op != REQUEUE && op != WAIT_BITSET && op != WAKE_BITSET) ||
         ((a[1] & CLOCK_REALTIME) && op != WAIT_BITSET))
         return -LINUX_ENOSYS;
     uint32_t mask = op == WAIT_BITSET || op == WAKE_BITSET ? (uint32_t)a[5] : UINT32_MAX;
@@ -2979,7 +3065,9 @@ static long linux_futex(const uint64_t a[6])
         if (!user_range(a[0], sizeof(uint32_t), false))
             return -LINUX_EFAULT;
         if (op == WAKE || op == WAKE_BITSET)
-            return linux_futex_wake(current, a[0], (uint32_t)a[2], mask);
+            return linux_futex_notify(current, a[0], (uint32_t)a[2], mask, 0);
+        if (op == REQUEUE)
+            return linux_futex_requeue(a[0], (uint32_t)a[2], (uint32_t)a[3], a[4]);
         uint32_t value;
         memcpy(&value, (const void *)a[0], sizeof(value));
         if (value != (uint32_t)a[2])
@@ -3308,7 +3396,8 @@ static long linux_prlimit(int pid, unsigned resource, uintptr_t replacement, uin
 {
     enum { RLIMIT_FSIZE = 1, RLIMIT_STACK = 3, RLIMIT_CORE = 4,
            RLIMIT_NOFILE = 7, RLIMIT_AS = 9 };
-    if (pid < 0 || (pid && !find_process(pid)))
+    const struct process *target = pid > 0 ? find_process(pid) : current;
+    if (pid < 0 || !target)
         return -LINUX_ESRCH;
     uint64_t limit;
     switch (resource) {
@@ -3316,7 +3405,7 @@ static long linux_prlimit(int pid, unsigned resource, uintptr_t replacement, uin
     case RLIMIT_STACK: limit = LINUX_STACK_SIZE; break;
     case RLIMIT_CORE: limit = 0; break;
     case RLIMIT_NOFILE: limit = SOLIN_FD_MAX; break;
-    case RLIMIT_AS: limit = LINUX_WINDOW_SIZE; break;
+    case RLIMIT_AS: limit = linux_window_size(target->memory_base); break;
     default: return -LINUX_EINVAL;
     }
     const uint64_t limits[2] = {limit, limit};
@@ -3569,11 +3658,33 @@ static long linux_get_res_ids(const struct process_ids *ids, const uint64_t addr
     return 0;
 }
 
+static long audio_call(unsigned pid, unsigned long operation, uintptr_t samples,
+                       unsigned long frames, uint64_t presentation)
+{
+    if (operation == SOLIN_AUDIO_STATUS)
+        return audio_status(pid);
+    if (operation == SOLIN_AUDIO_RESET)
+        return audio_reset(pid);
+    if (operation == SOLIN_AUDIO_WRITE_AFTER && presentation <= SOLIN_AUDIO_MAX_DELAY_MS) {
+        presentation += uptime_millis();
+    } else if (operation == SOLIN_AUDIO_WRITE) {
+        presentation = 0;
+    } else if (operation != SOLIN_AUDIO_WRITE_AT) {
+        return SOLIN_FILE_INVALID;
+    }
+    if (!frames || frames > SOLIN_AUDIO_MAX_FRAMES || (samples & 1) ||
+        !user_range(samples, frames * SOLIN_AUDIO_CHANNELS * sizeof(int16_t), false))
+        return SOLIN_FILE_INVALID;
+    return audio_write(pid, (const int16_t *)samples, (unsigned)frames, presentation);
+}
+
 static long linux_runtime_call(struct user_context *frame)
 {
     const uint64_t *a = frame->x;
     struct process *leader = linux_process(current);
     switch (a[8]) {
+    case SOLIN_LINUX_SYS_AUDIO:
+        return audio_call(leader->pid, a[0], a[1], a[2], a[3]);
     case LINUX_SYS_SET_TID_ADDRESS:
         current->clear_tid = a[0];
         return current->pid;
@@ -3818,14 +3929,7 @@ static long dispatch(struct user_context *frame)
             return SOLIN_FILE_INVALID;
         return gpu_stream_io(current - processes, a0, (void *)a1, a2);
     case SOLIN_SYS_AUDIO:
-        if (a0 == SOLIN_AUDIO_RESET)
-            return audio_reset(current->pid);
-        if ((a0 != SOLIN_AUDIO_WRITE && a0 != SOLIN_AUDIO_WRITE_AT) ||
-            !a2 || a2 > SOLIN_AUDIO_MAX_FRAMES ||
-            (a1 & 1) || !user_range(a1, a2 * SOLIN_AUDIO_CHANNELS * sizeof(int16_t), false))
-            return SOLIN_FILE_INVALID;
-        return audio_write(current->pid, (const int16_t *)a1, (unsigned)a2,
-                           a0 == SOLIN_AUDIO_WRITE_AT ? a3 : 0);
+        return audio_call(current->pid, a0, a1, a2, a3);
     case SOLIN_SYS_DISPLAY_SIZE: {
         struct solin_display_size size;
         if (!user_range(a0, sizeof(size), true))

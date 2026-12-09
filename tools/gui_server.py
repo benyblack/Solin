@@ -73,8 +73,8 @@ async def vnc(request):
 
 
 class Audio:
-    def __init__(self, path):
-        self.path = path
+    def __init__(self, connect):
+        self.connect = connect
         self.listeners = set()
 
     async def websocket(self, request):
@@ -144,7 +144,7 @@ class Audio:
     async def run(self):
         while True:
             try:
-                reader, writer = await asyncio.open_unix_connection(self.path)
+                reader, writer = await self.connect()
             except OSError:
                 await asyncio.sleep(0.1)
                 continue
@@ -169,8 +169,15 @@ def main(path=None):
     app.router.add_get("/", viewer)
     app.router.add_get("/vnc.html", viewer)
     app.router.add_get("/websockify", vnc)
-    if path:
-        audio = Audio(path)
+    port = os.getenv("SOLIN_AUDIO_BACKEND_PORT")
+    if port or path:
+        if path:
+            def connect():
+                return asyncio.open_unix_connection(path)
+        else:
+            def connect():
+                return asyncio.open_connection(os.getenv("SOLIN_AUDIO_HOST", "127.0.0.1"), int(port))
+        audio = Audio(connect)
         app.cleanup_ctx.append(audio.services)
         app.router.add_get("/solin-audio.js", audio_script)
         app.router.add_get("/audio", audio.websocket, name="audio")

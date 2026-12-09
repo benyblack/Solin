@@ -11,8 +11,8 @@ static bool remote_start(struct editor *d, unsigned operation, const char *path,
         fd_close(input[1]);
         goto failed;
     }
-    const char *host = d->remote.connecting ? d->remote.pending_host : d->remote.host;
-    const char *args[] = {"editor", "--sftp-worker", host, path};
+    const char *authority = d->remote.connecting ? d->remote.pending_authority : d->remote.authority;
+    const char *args[] = {"editor", "--sftp-worker", authority, path};
     struct solin_spawn_options options = {
         .input_fd = input[0], .output_fd = output[1], .error_fd = 2,
     };
@@ -41,7 +41,7 @@ static bool remote_start(struct editor *d, unsigned operation, const char *path,
     const char *status = d->remote.connecting ? "Connecting...   Esc Cancel" :
         operation == SFTP_LIST ? "Reading server folder...   Esc Cancel" :
         operation == SFTP_LOAD ? "Opening remote file...   Esc Cancel" :
-        "Saving remote file...   Esc Cancel";
+        operation == SFTP_PLAY ? "Opening remote movie in mpv..." : "Saving remote file...   Esc Cancel";
     say(d, status, false);
     return true;
 
@@ -52,7 +52,7 @@ failed:
 
 static void remote_connect(struct editor *d)
 {
-    const char scheme[] = "sftp://dev@";
+    const char scheme[] = "sftp://";
     if (d->name_size < sizeof(scheme) - 1 || memcmp(d->name, scheme, sizeof(scheme) - 1)) {
         say(d, "Use an address like sftp://dev@server.", true);
         return;
@@ -61,20 +61,21 @@ static void remote_connect(struct editor *d)
     const char *path = start;
     while (*path && *path != '/')
         ++path;
-    unsigned host_size = path - start;
-    if (host_size >= sizeof(d->remote.pending_host)) {
-        say(d, "Enter a valid server name.", true);
+    unsigned authority_size = path - start;
+    if (authority_size >= sizeof(d->remote.pending_authority)) {
+        say(d, "Enter a user and server, for example dev@server.", true);
         return;
     }
-    copy(d->remote.pending_host, start, host_size);
-    d->remote.pending_host[host_size] = 0;
-    if (!sftp_host_valid(d->remote.pending_host)) {
-        say(d, "Enter a valid server name.", true);
+    copy(d->remote.pending_authority, start, authority_size);
+    d->remote.pending_authority[authority_size] = 0;
+    if (!sftp_authority_valid(d->remote.pending_authority)) {
+        say(d, "Enter a user and server, for example dev@server.", true);
         return;
     }
-    if (!*path)
-        path = "/home/dev";
-    char directory[SOLIN_PATH_MAX];
+    unsigned operation = *path ? SFTP_LIST : SFTP_HOME;
+    if (operation == SFTP_HOME)
+        path = ".";
+    char directory[SFTP_PATH_MAX];
     unsigned size = length(path);
     if (size >= sizeof(directory)) {
         say(d, "The server folder path is too long.", true);
@@ -85,7 +86,7 @@ static void remote_connect(struct editor *d)
     copy(directory, path, size);
     directory[size] = 0;
     d->remote.connecting = true;
-    if (!remote_start(d, SFTP_LIST, directory, 0))
+    if (!remote_start(d, operation, directory, 0))
         d->remote.connecting = false;
 }
 
@@ -124,7 +125,10 @@ static const char *remote_error(int result, unsigned operation)
     case SFTP_OUTCOME_UNKNOWN: return "Save reply lost. Verify the remote file.";
     case SOLIN_FILE_BUFFER_SMALL: return "This editor supports files up to 48 KiB.";
     case SOLIN_FILE_MISSING: return "Remote file or folder not found.";
-    case SFTP_PROTOCOL_ERROR: return "SFTP interrupted. Unsaved edits are still open.";
+    case SFTP_PROTOCOL_ERROR:
+        return operation == SFTP_PLAY ? "The SFTP movie could not be opened." :
+               "SFTP interrupted. Unsaved edits are still open.";
+    case SFTP_PLAYER_FAILED: return "Could not start mpv.";
     default: return "The server refused the SFTP operation.";
     }
 }
@@ -151,7 +155,9 @@ static void remote_finish(struct editor *d, bool complete)
         say(d, remote_error(result, op), true);
         return;
     }
-    if (op == SFTP_LOAD) {
+    if (op == SFTP_PLAY) {
+        say(d, "Opened remote movie in mpv.", false);
+    } else if (op == SFTP_LOAD) {
         open_text(d, d->remote.path, result);
     } else if (op == SFTP_SAVE) {
         copy(d->saved, d->text, d->size);
@@ -161,22 +167,25 @@ static void remote_finish(struct editor *d, bool complete)
     } else {
         if (connecting) {
             copy(d->remote.local_directory, d->directory, length(d->directory) + 1);
-            copy(d->remote.host, d->remote.pending_host, length(d->remote.pending_host) + 1);
+            copy(d->remote.authority, d->remote.pending_authority, length(d->remote.pending_authority) + 1);
+            char support[2];
+            d->remote.mpv_available = file_read("/etc/mpv/solin-sftp", support, sizeof(support)) == sizeof(support) &&
+                                      desktop_app_executable("/bin/mpv");
             d->remote.connected = true;
             d->naming = NAME_NONE;
             set_document(d, "", 0);
         }
-        copy(d->directory, d->remote.path, length(d->remote.path) + 1);
+        unsigned prefix = op == SFTP_HOME ? SFTP_PATH_MAX : 0;
+        const char *path = prefix ? d->scratch : d->remote.path;
+        copy(d->directory, path, length(path) + 1);
         d->first_entry = d->remote.request.first;
         d->row_count = min(result, list_rows(d));
         d->more = (unsigned)result > d->row_count;
         d->selected = 0;
         d->focus = FILES;
-        const struct sftp_row *rows = (const struct sftp_row *)d->scratch;
-        for (unsigned i = 0; i < d->row_count; ++i) {
-            d->rows[i].kind = rows[i].kind;
-            copy(d->rows[i].name, rows[i].name, sizeof(rows[i].name));
-        }
+        const struct files_row *rows = (const struct files_row *)(d->scratch + prefix);
+        for (unsigned i = 0; i < d->row_count; ++i)
+            d->rows[i] = rows[i];
         say(d, connecting ? "Connected to server." : "Enter to open from the server", false);
     }
 }
@@ -216,9 +225,12 @@ static bool remote_response_valid(const struct editor *d)
     if (response->result < 0)
         return response->bytes == 0;
     switch (d->remote.request.operation) {
-    case SFTP_LIST:
+    case SFTP_HOME:
+    case SFTP_LIST: {
+        unsigned prefix = d->remote.request.operation == SFTP_HOME ? SFTP_PATH_MAX : 0;
         return (unsigned)response->result <= d->remote.request.rows + 1 &&
-               response->bytes == response->result * sizeof(struct sftp_row);
+               response->bytes == prefix + response->result * sizeof(struct files_row);
+    }
     case SFTP_LOAD:
         return response->result <= TEXT_LIMIT && response->bytes == (unsigned)response->result;
     default:

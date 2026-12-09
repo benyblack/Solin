@@ -115,12 +115,18 @@ static void submit(const int16_t *samples, unsigned frames, uint64_t presentatio
     REG(NOTIFY) = TX_QUEUE;
 }
 
-long audio_write(unsigned pid, const int16_t *samples, unsigned frames, uint64_t presentation_ms)
+long audio_status(unsigned pid)
 {
     if (!available())
         return SOLIN_FILE_IO;
-    if (owner && owner != pid)
-        return SOLIN_FILE_BUSY;
+    return owner && owner != pid ? SOLIN_FILE_BUSY : 0;
+}
+
+long audio_write(unsigned pid, const int16_t *samples, unsigned frames, uint64_t presentation_ms)
+{
+    long result = audio_status(pid);
+    if (result)
+        return result;
     /* Reserve the second slot for reset even when a write is in flight. */
     if (used.index != produced)
         return 0;

@@ -23,7 +23,7 @@ esac
 
 qemu=${SOLIN_QEMU:-}
 qemu_data=
-solin_qemu="$HOME/Library/Application Support/Solin"
+solin_qemu=${SOLIN_HVF_INSTALL_DIR:-"$HOME/Library/Application Support/Solin"}
 if [ -z "$qemu" ] && [ -x "$solin_qemu/qemu-system-aarch64" ] &&
    [ -r "$solin_qemu/keymaps/en-us" ] &&
    "$solin_qemu/qemu-system-aarch64" -accel help 2>/dev/null | grep -Fxq hvf; then
@@ -71,8 +71,35 @@ if [ -z "$qemu" ]; then
     codesign -s - --entitlements tools/qemu-hvf.entitlements "$qemu"
     qemu_data=$utm/Resources/qemu
 fi
+case ${SOLIN_HVF_NETWORK:-0} in
+    0) ;;
+    1)
+        if ! "$qemu" -machine virt -netdev help 2>&1 | grep -Fxq user; then
+            echo "This QEMU lacks user networking. Run make build-hvf with libslirp installed." >&2
+            exit 1
+        fi
+        ;;
+    *) echo "SOLIN_HVF_NETWORK accepts 0 or 1." >&2; exit 1 ;;
+esac
+case ${SOLIN_HVF_VIDEO:-0} in
+    0) ;;
+    1)
+        if [ "${SOLIN_HVF_NETWORK:-0}" != 1 ]; then
+            echo "SOLIN_HVF_VIDEO=1 requires SOLIN_HVF_NETWORK=1." >&2
+            exit 1
+        fi
+        if ! pkg-config --exists libavcodec libavutil libswscale; then
+            echo "Install FFmpeg and pkg-config on the Mac to enable SOLIN_HVF_VIDEO." >&2
+            exit 1
+        fi
+        # pkg-config supplies a list of compiler and linker arguments.
+        xcrun cc -std=c11 -O2 -Wall -Wextra -Werror -Iinclude tools/hvf-video.c \
+            $(pkg-config --cflags --libs libavcodec libavutil libswscale) -lz -o "$scratch/solin-video"
+        ;;
+    *) echo "SOLIN_HVF_VIDEO accepts 0 or 1." >&2; exit 1 ;;
+esac
 set --
-if [ -n "$qemu_data" ]; then set -- -L "$qemu_data"; fi
+if [ -n "$qemu_data" ]; then set -- -L "$qemu_data" "$@"; fi
 
 image=${SOLIN_TEST_IMAGE:-solin-vm}
 mkdir -p "$SOLIN_VOLUME"
@@ -114,10 +141,14 @@ if [ ! -f "$volume/solin.img" ]; then
     fi
 fi
 
-vnc=${SOLIN_VNC_PORT:-$(python3 -c 'import socket
-with socket.socket() as sock:
-    sock.bind(("127.0.0.1", 0))
-    print(sock.getsockname()[1])')}
+ports=$(python3 -c 'import socket
+with socket.socket() as vnc, socket.socket() as audio:
+    vnc.bind(("127.0.0.1", 0))
+    audio.bind(("127.0.0.1", 0))
+    print(vnc.getsockname()[1], audio.getsockname()[1])')
+vnc=${SOLIN_VNC_PORT:-${ports% *}}
+audio=${ports#* }
+if [ "$audio" = "$vnc" ]; then audio=${ports% *}; fi
 case "$vnc" in
     ''|*[!0-9]*) echo "SOLIN_VNC_PORT must be between 5900 and 65535." >&2; exit 1 ;;
 esac
@@ -130,6 +161,7 @@ fi
 viewer=$(docker create -v "$volume:/data" -v "$scratch:/host" \
     --publish "127.0.0.1:${SOLIN_WEB_PORT:-}:6080" \
     --env SOLIN_VNC_HOST=host.docker.internal --env "SOLIN_VNC_BACKEND_PORT=$vnc" \
+    --env SOLIN_AUDIO_HOST=host.docker.internal --env "SOLIN_AUDIO_BACKEND_PORT=$audio" \
     --env "SOLIN_RESOLUTION=${SOLIN_RESOLUTION:-}" \
     "$image" gui-hvf-viewer)
 docker start "$viewer" >/dev/null
@@ -152,6 +184,18 @@ case "$resolution" in
     *) echo "Invalid display resolution from the Solin viewer." >&2; exit 1 ;;
 esac
 
+if [ "${SOLIN_HVF_NETWORK:-0}" = 1 ]; then
+    forward=
+    if [ "${SOLIN_HVF_VIDEO:-0}" = 1 ]; then
+        command=$(python3 -c 'import shlex, sys
+print(shlex.quote(sys.argv[1]).replace(",", ",,"))' "$scratch/solin-video")
+        forward=",guestfwd=tcp:10.0.2.4:8052-cmd:$command"
+    fi
+    # The guest uses a reserved MAC to select the SLIRP IPv4 profile.
+    set -- "$@" -netdev "user,id=network,ipv6=off$forward" \
+        -device virtio-net-device,netdev=network,mac=52:54:00:53:15:03
+fi
+
 disk=$(printf '%s' "$volume/solin.img" | sed 's/,/,,/g')
 exec 3<&0
 "$qemu" "$@" -machine virt,gic-version=2,highmem-ecam=off -accel hvf -cpu host \
@@ -163,6 +207,8 @@ exec 3<&0
     -object rng-random,id=entropy,filename=/dev/urandom -device virtio-rng-device,rng=entropy \
     -device "virtio-gpu-device,xres=$xres,yres=$yres" \
     -device virtio-keyboard-device -device virtio-tablet-device \
+    -chardev "socket,id=pcm,host=127.0.0.1,port=$audio,server=on,wait=off" \
+    -device virtio-serial-device,max_ports=1 -device virtconsole,chardev=pcm \
     -vnc "127.0.0.1:$((vnc - 5900))" -kernel "$scratch/boot.elf" <&3 3<&- &
 guest=$!
 exec 3<&-

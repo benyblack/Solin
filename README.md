@@ -256,7 +256,7 @@ With the VM powered off, run `make install-xapps SOLIN_VOLUME=solin-gui-data`, t
 
 ![Applications menu on a guest-built Solin desktop](docs/desktop-applications.png)
 
-Applications reads `/etc/solin/apps/*.app` when you open the menu. Each file contains a display name, `native` or `x11`, an absolute executable path, and optionally one literal argument per additional line. Spaces inside a line stay in the same argument. The desktop supplies the local display to X11 clients. Only entries with an installed executable appear. The Xterm registration looks like this.
+Applications reads `/etc/solin/apps/*.app` when you open the menu. Each file contains a display name, `native`, `x11`, or `x11-env`, an absolute executable path, and optionally one literal argument per additional line. Spaces inside a line stay in the same argument. The desktop supplies the local display to X11 clients. Use `x11-env` for programs that read `DISPLAY` from the environment, such as mpv. Only entries with an installed executable appear. The Xterm registration looks like this.
 
 ```text
 Xterm
@@ -276,7 +276,66 @@ To edit a file with the stock ARM64 **xedit**, select a text file in **Files**, 
 
 ![Stock ARM64 xedit confirming that it saved the edited SolinFS file](docs/desktop-xedit.png)
 
-The native desktop supports six simultaneous windows. The standard VirtIO GPU display is 640×480. Use `make gui SOLIN_RESOLUTION=1024x768` for the larger desktop. The default VM has 768 MiB of RAM. Files and Editor uses a US keyboard layout, printable ASCII glyphs and a 48 KiB limit per text file. Tab moves between controls, Enter activates the selected control, and Ctrl+S saves. Editor checks for changes on disk before overwriting a file.
+The native desktop supports six simultaneous windows. The standard VirtIO GPU display is 640×480. Use `make gui SOLIN_RESOLUTION=1024x768` for the larger desktop. The default VM has 1.5 GiB of RAM. Files and Editor uses a US keyboard layout, printable ASCII glyphs and a 48 KiB limit per text file. Tab moves between controls, Enter activates the selected control, and Ctrl+S saves. Editor checks for changes on disk before overwriting a file.
+
+### mpv
+
+Install the ARM64 mpv player on a Solin disk. Use an absolute volume directory on
+Apple silicon to run the hardware-accelerated GUI, or a Docker volume name for
+the software-emulated GUI.
+
+```sh
+make install-mpv SOLIN_VOLUME="$HOME/Solin-MPV"
+make install-file SOLIN_VOLUME="$HOME/Solin-MPV" NAME=/movies/clip.mp4 FILE=/path/to/clip.mp4
+make gui SOLIN_VOLUME="$HOME/Solin-MPV"
+```
+
+Open **Files → movies**, select the clip, then choose **Open With → mpv**.
+**Applications → mpv** opens the player without a file. You can also run
+`mpv /movies/clip.mp4` from the guest Terminal. Move the pointer over the video
+for playback controls, press Space to pause or resume, and use the arrow keys
+to seek. Audio plays through the browser viewer after the first click or keypress.
+
+The package uses software decoding and X11 video output. It supports local
+media, including MP4 with H.264 and AAC, and uses the same 8 MiB per-file limit
+as the rest of SolinFS.
+
+#### Play a movie from SFTP
+
+Enable outbound IPv4 networking for HVF using a QEMU build with libslirp. If
+your installed Solin QEMU predates networking, run `brew install libslirp` and
+`make build-hvf`. Start the accelerated desktop with:
+
+```sh
+make gui SOLIN_ACCEL=hvf SOLIN_HVF_NETWORK=1 SOLIN_VOLUME="$HOME/Solin-MPV"
+```
+
+Install mpv and the SSH client on the same stopped disk. Files uses the
+guest's `/home/dev/.ssh/id_ed25519` key and requires the server's verified host
+key in `/home/dev/.ssh/known_hosts`, as in the SSH workstation setup above.
+For a custom port, use `[host]:port` in `known_hosts`.
+
+In **Files → … → Connect to Server**, enter a URL such as
+`sftp://cinema@192.168.1.20/movies` or
+`sftp://cinema@192.168.1.20:2222/movies`. Browse folders, select a movie,
+and choose **Play**. Omitting the path opens the SSH account’s starting folder.
+mpv requests byte ranges from the server when you seek.
+A remote movie can exceed the local 8 MiB file limit.
+
+For smoother HEVC playback above 1080p on Apple silicon, install FFmpeg and
+`pkg-config` on the Mac and re-run `make install-mpv` on the stopped guest disk.
+Start the HVF desktop with host decoding enabled:
+
+```sh
+make gui SOLIN_ACCEL=hvf SOLIN_HVF_NETWORK=1 SOLIN_HVF_VIDEO=1 SOLIN_VOLUME="$HOME/Solin-MPV"
+```
+
+The Mac decodes the video with VideoToolbox and scales frames to fit within
+480×360 pixels to sustain the playback rate. mpv keeps playback controls,
+audio, subtitles and seeking in the guest.
+SFTP credentials stay in Solin. If host decoding is unavailable, mpv can use
+its software decoder. Use `mpv --vd=hevc` in the guest to select software HEVC
+decoding explicitly.
 
 ### Galculator
 
@@ -289,7 +348,7 @@ make gui
 
 For the Docker GUI, use the same named volume for both commands, for example `SOLIN_VOLUME=solin-gui-data`.
 
-Choose **Applications → Galculator**. Try `6 * 7` and press Return. The build verifies the upstream source archive and the installer installs the shared libraries, UI resources, and fonts. Galculator uses the default VM's 64 MiB Linux address window and Solin's X11 display. In GUI sessions, Solin defaults GTK 3 to image surfaces so widgets can draw locally before sending pixels to X11.
+Choose **Applications → Galculator**. Try `6 * 7` and press Return. The build verifies the upstream source archive and the installer installs the shared libraries, UI resources, and fonts. Galculator uses the default VM's Linux address window and Solin's X11 display. In GUI sessions, Solin defaults GTK 3 to image surfaces so widgets can draw locally before sending pixels to X11.
 
 On the hardware-accelerated desktop, `make gui` selects 1024×768 when Galculator is installed. **Scientific Mode** fits at its native size, and the browser starts at 1:1. For the Docker GUI, select that resolution with `make gui SOLIN_RESOLUTION=1024x768`. You can still select 640×480 explicitly for the compact desktop.
 
@@ -820,7 +879,7 @@ solin# busybox sh -c '/bin/busybox cat /message | /bin/busybox wc -c'
 
 `busybox ls -1 --color=never /lib` lists the installed loader and library. Both the replacement and the executables survive a cold boot.
 
-**Compatibility limits.** The default VM has 768 MiB of RAM and gives each Linux process a 64 MiB address window. Builds with 384–767 MiB use a 32 MiB address window. Smaller builds use an 8 MiB window and need at least 114 MiB of RAM. Use the default build for the distribution applications below. The kernel supports fixed-address executables at the GNU and LLD layouts, position-independent executables with an interpreter, private file and anonymous mappings, a 512 KiB guarded Linux stack, thread-local storage for musl pthreads, and ARM64 floating-point and vector registers. It translates file descriptors, directory reads, pipes, fork-style `clone`, the shared-memory vfork used by musl's `posix_spawn`, executable interpreter scripts, `pselect6`, `execve`, `wait4`, and child-exit signal handlers, including the `SA_SIGINFO` form. Linux threads share memory and file descriptors and each uses one of the fifteen task slots. Futex wait and wake support musl's thread synchronization. `/proc` lists process leaders and currently reports a thread count of one per process. SolinFS path and file limits still apply. Unknown Linux system calls return `-ENOSYS`. Process-shared memory mappings, general signal handling and IPv6 sockets remain outside this subset. Start a new executable from a single-threaded process. Glibc programs and the full BusyBox applet collection are unverified.
+**Compatibility limits.** The default VM has 1.5 GiB of RAM and gives each Linux process a 124 MiB address window. Builds with 1024–1535 MiB use an 88 MiB address window. Builds with 768–1023 MiB use a 64 MiB address window. Builds with 384–767 MiB use a 32 MiB address window. Smaller builds use an 8 MiB window and need at least 114 MiB of RAM. Use the default build for the distribution applications below. The kernel supports fixed-address executables at the GNU and LLD layouts, position-independent executables with an interpreter, private file and anonymous mappings, a 512 KiB guarded Linux stack, thread-local storage for musl pthreads, and ARM64 floating-point and vector registers. It translates file descriptors, directory reads, pipes, fork-style `clone`, the shared-memory vfork used by musl's `posix_spawn`, executable interpreter scripts, `pselect6`, `execve`, `wait4`, and child-exit signal handlers, including the `SA_SIGINFO` form. Linux threads share memory and file descriptors and each uses one of the fifteen task slots. Futex wait and wake support musl's thread synchronization. `/proc` lists process leaders and currently reports a thread count of one per process. SolinFS path and file limits still apply. Unknown Linux system calls return `-ENOSYS`. Process-shared memory mappings, general signal handling and IPv6 sockets remain outside this subset. Start a new executable from a single-threaded process. Glibc programs and the full BusyBox applet collection are unverified.
 
 ### Run interactive htop
 
@@ -1302,6 +1361,36 @@ Release 43 smooths fitted X11 windows when scaling and keeps full-width windows 
 Release 44 increases X11 property and pixel backing capacity for GTK dialogs and installs the MIME data GTK uses to load PNG icons. Upgrading a recognized release 42 or 43 factory kernel saves the previous disk at `/data/solin-before-v44.img`. The launcher adds the GTK support files to disks that already have Galculator.
 
 Release 45 installs the GdkPixbuf SVG loader for Galculator's icons and fixes a memory leak when closing its Preferences dialog. Existing stock Galculator installs pick up both fixes the next time Solin starts.
+
+Release 46 adds optional mpv playback in the GUI, including browser audio in
+hardware-accelerated mode. The launcher backs up recognized release 44 and 45
+factory installs before staging the new kernel.
+
+Release 47 adds outbound networking for the accelerated GUI and seekable SFTP
+movie playback from Files. Re-run `make install-mpv` to update an earlier mpv
+installation.
+
+Release 48 opens the remote account’s starting folder when the SFTP URL omits a path.
+
+Release 49 gives Linux apps an 88 MiB address window in the default 1 GiB VM.
+mpv uses one decoder thread, a smaller initial window and a short read-ahead
+buffer to reduce memory pressure during HD playback. The launcher backs up
+recognized release 46–48 factory disks at `/data/solin-before-v49.img` before
+staging the new kernel.
+
+Release 50 supports SFTP names up to 255 bytes and paths up to 1,023 bytes.
+Re-run `make install-mpv` to update an existing player with AC-3, E-AC-3,
+DTS and TrueHD audio decoders.
+
+Release 51 reserves 124 MiB per Linux process in the default 1.5 GiB VM
+for 10-bit HD video decoding. The launcher backs up recognized release 49–50
+factory disks at `/data/solin-before-v51.img`.
+
+Release 52 lets mpv launched from the desktop use three contiguous process
+regions for a 372 MiB address window. This provides room for UHD decoding in
+the default VM. When the regions are busy, mpv can still use the standard
+window. The launcher saves recognized release 51 factory disks at
+`/data/solin-before-v52.img` before trying the new kernel.
 
 ## How it boots
 

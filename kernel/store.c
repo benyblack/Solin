@@ -4,6 +4,7 @@
 #include "block.h"
 #include "fd.h"
 #include "package_sha256.h"
+#include "solin.h"
 #include "store.h"
 #include "user_abi.h"
 
@@ -21,7 +22,7 @@ enum {
     ENTRIES_PER_PAGE = 16, NAMESPACE_PAGES = FILE_COUNT / ENTRIES_PER_PAGE,
     /* A full content area must still leave room to replace two directory pages. */
     DATA_END = DISK_BLOCKS - 2 * NAMESPACE_PAGES - 2,
-    HELD_COUNT = SOLIN_PROCESS_MAX * SOLIN_FD_MAX,
+    HELD_COUNT = SOLIN_ADDRESS_SPACE_MAX * SOLIN_FD_MAX,
     STORE_FORMAT = 0x354e4c53,
     DISK_NAME_SIZE = 32
 };

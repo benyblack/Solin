@@ -15,7 +15,7 @@
 #include "user_abi.h"
 #include <string.h>
 
-enum { DESCRIPTION_COUNT = SOLIN_PROCESS_MAX * SOLIN_FD_MAX, PIPE_COUNT = 16, PIPE_BYTES = 4096 };
+enum { DESCRIPTION_COUNT = SOLIN_ADDRESS_SPACE_MAX * SOLIN_FD_MAX, PIPE_COUNT = 16, PIPE_BYTES = 4096 };
 enum { LOCAL_SOCKET_PAIR_COUNT = 8 };
 enum { UNIX_PATH_BYTES = 108 };
 enum fd_kind {
@@ -47,7 +47,7 @@ struct epoll {
     unsigned next;
     struct epoll_watch watches[SOLIN_FD_MAX];
 };
-static struct epoll epolls[SOLIN_PROCESS_MAX];
+static struct epoll epolls[SOLIN_ADDRESS_SPACE_MAX];
 
 struct unix_name {
     uint16_t family;
@@ -293,7 +293,7 @@ static void drop_description(struct fd_description *description)
     if (is_console(description) || --description->refs)
         return;
     /* A watch survives a close while another fd refers to the same description. */
-    for (unsigned i = 0; i < SOLIN_PROCESS_MAX; ++i) {
+    for (unsigned i = 0; i < SOLIN_ADDRESS_SPACE_MAX; ++i) {
         if (!epolls[i].used)
             continue;
         for (unsigned j = 0; j < SOLIN_FD_MAX; ++j)
@@ -1162,7 +1162,7 @@ static void epoll_update_watch(struct epoll_watch *watch)
 
 void fd_linux_epoll_refresh(void)
 {
-    for (unsigned i = 0; i < SOLIN_PROCESS_MAX; ++i) {
+    for (unsigned i = 0; i < SOLIN_ADDRESS_SPACE_MAX; ++i) {
         if (!epolls[i].used)
             continue;
         for (unsigned j = 0; j < SOLIN_FD_MAX; ++j)
@@ -1178,7 +1178,7 @@ long fd_linux_epoll_create(struct fd_table *table, unsigned flags)
     struct fd_description *description = find_description(0);
     if (fd < 0 || !description)
         return -LINUX_EMFILE;
-    for (unsigned i = 0; i < SOLIN_PROCESS_MAX; ++i) {
+    for (unsigned i = 0; i < SOLIN_ADDRESS_SPACE_MAX; ++i) {
         struct epoll *epoll = &epolls[i];
         if (epoll->used)
             continue;

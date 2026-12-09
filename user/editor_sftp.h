@@ -1,13 +1,16 @@
 #ifndef SOLIN_EDITOR_SFTP_H
 #define SOLIN_EDITOR_SFTP_H
 
+#include "mpv_sftp_abi.h"
+
 /* SFTP v3 over the stock OpenSSH client's subsystem channel. Only the server
    name reaches the fixed shell invocation. Paths and contents are packet data. */
 enum {
-    SFTP_NAME_MAX = 128, SFTP_PACKET_MAX = 256 * 1024, SFTP_CHUNK = 8192,
+    SFTP_NAME_MAX = 128, SFTP_COMPONENT_MAX = 256, SFTP_PATH_MAX = 1024,
+    SFTP_PACKET_MAX = 256 * 1024, SFTP_CHUNK = 8192,
     SFTP_INIT = 1, SFTP_VERSION, SFTP_OPEN, SFTP_CLOSE, SFTP_READ, SFTP_WRITE,
     SFTP_LSTAT, SFTP_FSTAT, SFTP_SETSTAT, SFTP_FSETSTAT, SFTP_OPENDIR, SFTP_READDIR,
-    SFTP_REMOVE, SFTP_STATUS = 101, SFTP_HANDLE, SFTP_DATA, SFTP_NAME, SFTP_ATTRS,
+    SFTP_REMOVE, SFTP_REALPATH = 16, SFTP_STATUS = 101, SFTP_HANDLE, SFTP_DATA, SFTP_NAME, SFTP_ATTRS,
     SFTP_EXTENDED = 200,
     SFTP_ATTR_SIZE = 1, SFTP_ATTR_OWNER = 2, SFTP_ATTR_MODE = 4, SFTP_ATTR_TIMES = 8,
     SFTP_ATTR_EXTENDED = 0x80000000u,
@@ -15,9 +18,9 @@ enum {
     SFTP_MODE_PERMISSIONS = 07777,
     SFTP_READ_FLAG = 1, SFTP_WRITE_FLAG = 2, SFTP_CREATE_FLAG = 8, SFTP_EXCLUSIVE_FLAG = 32,
     SFTP_OK = 0, SFTP_EOF = 1,
-    SFTP_LIST = 1, SFTP_LOAD, SFTP_SAVE,
+    SFTP_LIST = 1, SFTP_LOAD, SFTP_SAVE, SFTP_PLAY, SFTP_HOME,
     SFTP_FAILED = -100, SFTP_CONNECT_FAILED, SFTP_UNSUPPORTED, SFTP_CHANGED,
-    SFTP_CANCELLED, SFTP_PROTOCOL_ERROR, SFTP_OUTCOME_UNKNOWN,
+    SFTP_CANCELLED, SFTP_PROTOCOL_ERROR, SFTP_OUTCOME_UNKNOWN, SFTP_PLAYER_FAILED,
 };
 
 struct sftp_request {
@@ -27,12 +30,13 @@ struct sftp_response {
     int result;
     unsigned bytes;
 };
-struct sftp_row {
+struct files_row {
     unsigned kind;
-    char name[SOLIN_COMPONENT_MAX];
+    char name[SFTP_COMPONENT_MAX];
 };
 struct sftp_attrs {
     unsigned flags, uid, gid, mode, mtime;
+    uint64_t size;
 };
 struct sftp_handle {
     unsigned size;
@@ -58,30 +62,50 @@ static bool sftp_io(int fd, void *memory, unsigned size, bool writing)
     return true;
 }
 
-static bool sftp_host_valid(const char *host)
+static bool sftp_alphanumeric(char c)
 {
-    unsigned count = 0;
-    for (; host[count]; ++count) {
-        char c = host[count];
-        if (count == SFTP_NAME_MAX - 1 ||
-            !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') ||
-              (c >= 'A' && c <= 'Z') || (count && (c == '.' || c == '-'))))
-            return false;
-    }
-    return count && host[count - 1] != '.' && host[count - 1] != '-';
+    return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z');
 }
 
-static long sftp_ssh(const char *host, struct sftp_client *s)
+static bool sftp_authority_valid(const char *authority)
+{
+    if (length(authority) >= SFTP_NAME_MAX)
+        return false;
+    const char *p = authority;
+    if (!sftp_alphanumeric(*p) && *p != '_')
+        return false;
+    while (sftp_alphanumeric(*p) || *p == '_' || *p == '-' || *p == '.')
+        ++p;
+    if (*p++ != '@' || !sftp_alphanumeric(*p))
+        return false;
+    while (sftp_alphanumeric(*p) || *p == '.' || *p == '-')
+        ++p;
+    if (!sftp_alphanumeric(p[-1]))
+        return false;
+    if (*p == ':') {
+        unsigned port = 0;
+        for (++p; *p >= '0' && *p <= '9'; ++p) {
+            port = port * 10 + (unsigned)(*p - '0');
+            if (port > 65535)
+                return false;
+        }
+        if (!port)
+            return false;
+    }
+    return !*p;
+}
+
+static long sftp_ssh(const char *authority, struct sftp_client *s)
 {
     const char prefix[] = "exec /bin/ssh -F/dev/null -oBatchMode=yes -oStrictHostKeyChecking=yes "
         "-oUserKnownHostsFile=/home/dev/.ssh/known_hosts -oGlobalKnownHostsFile=/dev/null "
         "-oIdentitiesOnly=yes -oIdentityAgent=none -oUpdateHostKeys=no -oConnectTimeout=8 "
-        "-oIPQoS=none -oTCPKeepAlive=no -i/home/dev/.ssh/id_ed25519 -Ts dev@";
+        "-oIPQoS=none -oTCPKeepAlive=no -i/home/dev/.ssh/id_ed25519 -Ts ssh://";
     char command[sizeof(prefix) + SFTP_NAME_MAX + sizeof(" sftp")];
-    unsigned host_size = length(host);
+    unsigned address_size = length(authority);
     copy(command, prefix, sizeof(prefix) - 1);
-    copy(command + sizeof(prefix) - 1, host, host_size);
-    copy(command + sizeof(prefix) - 1 + host_size, " sftp", sizeof(" sftp"));
+    copy(command + sizeof(prefix) - 1, authority, address_size);
+    copy(command + sizeof(prefix) - 1 + address_size, " sftp", sizeof(" sftp"));
 
     int in[2], out[2];
     if (fd_pipe(in) < 0)
@@ -241,8 +265,10 @@ static int sftp_expect_status(struct sftp_client *s)
 static struct sftp_attrs sftp_attributes(struct sftp_client *s)
 {
     struct sftp_attrs attr = {.flags = sftp_read_uint(s)};
-    if (attr.flags & SFTP_ATTR_SIZE)
-        sftp_take(s, 8);
+    if (attr.flags & SFTP_ATTR_SIZE) {
+        uint64_t high = sftp_read_uint(s);
+        attr.size = (high << 32) | sftp_read_uint(s);
+    }
     if (attr.flags & SFTP_ATTR_OWNER) {
         attr.uid = sftp_read_uint(s);
         attr.gid = sftp_read_uint(s);
@@ -289,7 +315,7 @@ static int sftp_close(struct sftp_client *s, const struct sftp_handle *handle)
 
 static bool sftp_entry(const char *name, unsigned size)
 {
-    if (!name || !size || size >= SOLIN_COMPONENT_MAX || name[0] == '.')
+    if (!name || !size || size >= SFTP_COMPONENT_MAX || name[0] == '.')
         return false;
     for (unsigned i = 0; i < size; ++i)
         if ((unsigned char)name[i] < ' ' || name[i] == 127 || name[i] == '/')
@@ -297,8 +323,33 @@ static bool sftp_entry(const char *name, unsigned size)
     return true;
 }
 
+static int sftp_home(struct sftp_client *s, char path[SFTP_PATH_MAX])
+{
+    sftp_begin(s, SFTP_REALPATH);
+    sftp_string(s, ".");
+    int type = sftp_reply(s);
+    if (type != SFTP_NAME) {
+        int result = sftp_status(s, type);
+        return result < 0 ? result : SFTP_PROTOCOL_ERROR;
+    }
+    if (sftp_read_uint(s) != 1)
+        return SFTP_PROTOCOL_ERROR;
+    unsigned size;
+    const char *name = sftp_read_blob(s, &size);
+    if (!name || !size || size >= SFTP_PATH_MAX || name[0] != '/')
+        return SFTP_PROTOCOL_ERROR;
+    for (unsigned i = 0; i < size; ++i)
+        if ((unsigned char)name[i] < ' ' || name[i] == 127)
+            return SFTP_PROTOCOL_ERROR;
+    while (size > 1 && name[size - 1] == '/')
+        --size;
+    memset(path, 0, SFTP_PATH_MAX);
+    copy(path, name, size);
+    return 0;
+}
+
 static int sftp_list(struct sftp_client *s, const char *path, unsigned first,
-                     unsigned capacity, struct sftp_row *rows)
+                     unsigned capacity, struct files_row *rows)
 {
     struct sftp_handle handle;
     sftp_begin(s, SFTP_OPENDIR);
@@ -344,7 +395,8 @@ static int sftp_list(struct sftp_client *s, const char *path, unsigned first,
 }
 
 static int sftp_file_attrs(struct sftp_client *s, const char *path,
-                           const struct sftp_handle *handle, struct sftp_attrs *attrs)
+                           const struct sftp_handle *handle, struct sftp_attrs *attrs,
+                           unsigned required)
 {
     sftp_begin(s, handle ? SFTP_FSTAT : SFTP_LSTAT);
     if (handle)
@@ -357,7 +409,7 @@ static int sftp_file_attrs(struct sftp_client *s, const char *path,
         return result < 0 ? result : SFTP_PROTOCOL_ERROR;
     }
     *attrs = sftp_attributes(s);
-    unsigned required = SFTP_ATTR_OWNER | SFTP_ATTR_MODE;
+    required |= SFTP_ATTR_MODE;
     if (!s->valid)
         return SFTP_PROTOCOL_ERROR;
     if ((attrs->flags & required) != required || (attrs->mode & SFTP_MODE_TYPE) != SFTP_MODE_FILE)
@@ -382,39 +434,48 @@ static int sftp_open(struct sftp_client *s, const char *path, unsigned flags,
     return sftp_read_handle(s, handle);
 }
 
+/* Returns the validated data length and borrows the packet until the next request. */
+static int sftp_read_at(struct sftp_client *s, const struct sftp_handle *handle,
+                        uint64_t offset, unsigned requested, const char **data)
+{
+    sftp_begin(s, SFTP_READ);
+    sftp_blob(s, handle->bytes, handle->size);
+    sftp_uint(s, offset >> 32);
+    sftp_uint(s, (unsigned)offset);
+    sftp_uint(s, requested);
+    int type = sftp_reply(s);
+    if (type != SFTP_DATA) {
+        int status = sftp_status(s, type);
+        return status == SFTP_EOF ? 0 : status < 0 ? status : SFTP_PROTOCOL_ERROR;
+    }
+    unsigned size;
+    *data = sftp_read_blob(s, &size);
+    return *data && size && size <= requested ? (int)size : SFTP_PROTOCOL_ERROR;
+}
+
 static int sftp_read_file(struct sftp_client *s, const char *path, char *bytes,
                           unsigned capacity, struct sftp_attrs *attrs)
 {
     struct sftp_attrs initial;
-    int status = sftp_file_attrs(s, path, NULL, &initial);
+    int status = sftp_file_attrs(s, path, NULL, &initial, SFTP_ATTR_OWNER);
     if (status < 0)
         return status;
     struct sftp_handle handle;
     status = sftp_open(s, path, SFTP_READ_FLAG, &handle);
     if (status < 0)
         return status;
-    status = sftp_file_attrs(s, path, &handle, attrs);
+    status = sftp_file_attrs(s, path, &handle, attrs, SFTP_ATTR_OWNER);
     if (!status && !sftp_same_file(&initial, attrs))
         status = SFTP_CHANGED;
     unsigned offset = 0;
     while (!status) {
-        sftp_begin(s, SFTP_READ);
-        sftp_blob(s, handle.bytes, handle.size);
-        sftp_uint(s, 0);
-        sftp_uint(s, offset);
-        sftp_uint(s, SFTP_CHUNK);
-        int type = sftp_reply(s);
-        if (type != SFTP_DATA) {
-            status = sftp_status(s, type);
-            if (!status)
-                status = SFTP_PROTOCOL_ERROR;
+        const char *data;
+        int size = sftp_read_at(s, &handle, offset, SFTP_CHUNK, &data);
+        if (size <= 0) {
+            status = size;
             break;
         }
-        unsigned size;
-        const char *data = sftp_read_blob(s, &size);
-        if (!data || !size) {
-            status = SFTP_PROTOCOL_ERROR;
-        } else if (size > capacity - offset) {
+        if ((unsigned)size > capacity - offset) {
             status = SOLIN_FILE_BUFFER_SMALL;
         } else {
             copy(bytes + offset, data, size);
@@ -449,7 +510,7 @@ static int sftp_write_stage(struct sftp_client *s, const struct sftp_handle *han
         offset += chunk;
     }
     struct sftp_attrs staged;
-    int status = sftp_file_attrs(s, NULL, handle, &staged);
+    int status = sftp_file_attrs(s, NULL, handle, &staged, SFTP_ATTR_OWNER);
     if (status < 0)
         return status;
     if (staged.uid != original->uid || staged.gid != original->gid)
@@ -462,7 +523,7 @@ static int sftp_write_stage(struct sftp_client *s, const struct sftp_handle *han
         status = sftp_expect_status(s);
         if (status < 0)
             return status;
-        status = sftp_file_attrs(s, NULL, handle, &staged);
+        status = sftp_file_attrs(s, NULL, handle, &staged, SFTP_ATTR_OWNER);
         if (status < 0 || staged.mode != original->mode)
             return status < 0 ? status : SFTP_UNSUPPORTED;
     }
@@ -495,7 +556,7 @@ static int sftp_save_file(struct sftp_client *s, const char *path, const char *b
     if (status < 0 || sftp_cancelled())
         return status < 0 ? status : SFTP_CANCELLED;
 
-    char stage[SOLIN_PATH_MAX + 32];
+    char stage[SFTP_PATH_MAX + 32];
     unsigned prefix = base_name(path) - path;
     const char staging_name[] = ".solin-edit-0000000000000000";
     copy(stage, path, prefix);
@@ -534,15 +595,95 @@ static int sftp_save_file(struct sftp_client *s, const char *path, const char *b
     return status;
 }
 
-static int sftp_worker(const char *host, const char *path)
+static int sftp_start_player(struct sftp_client *s, const char *path)
 {
-    if (!sftp_host_valid(host) || path[0] != '/' || length(path) >= SOLIN_PATH_MAX)
+    struct sftp_handle handle;
+    int status = sftp_open(s, path, SFTP_READ_FLAG, &handle);
+    if (status < 0)
+        return status;
+
+    struct sftp_attrs attrs;
+    status = sftp_file_attrs(s, NULL, &handle, &attrs, SFTP_ATTR_SIZE);
+    if (!status && (!attrs.size || attrs.size > (UINT64_MAX >> 1)))
+        status = SFTP_UNSUPPORTED;
+    if (!status && sftp_cancelled())
+        status = SFTP_CANCELLED;
+    if (status < 0) {
+        sftp_close(s, &handle);
+        return status;
+    }
+
+    int requests[2], replies[2];
+    if (fd_pipe(requests) < 0) {
+        sftp_close(s, &handle);
+        return SFTP_PLAYER_FAILED;
+    }
+    if (fd_pipe(replies) < 0) {
+        fd_close(requests[0]);
+        fd_close(requests[1]);
+        sftp_close(s, &handle);
+        return SFTP_PLAYER_FAILED;
+    }
+    const char title_option[] = "--force-media-title=";
+    char title[sizeof(title_option) + SFTP_COMPONENT_MAX];
+    const char *name = base_name(path);
+    copy(title, title_option, sizeof(title_option) - 1);
+    copy(title + sizeof(title_option) - 1, name, length(name) + 1);
+    const char *args[] = {"/bin/mpv", "--terminal=no", "--idle=no", "--force-window=immediate",
+                          "--autoload-files=no", "--access-references=no",
+                          "--sws-scaler=fast-bilinear", "--sws-fast=yes",
+                          "--demuxer-max-bytes=8MiB", "--demuxer-max-back-bytes=2MiB",
+                          title, "solin-sftp://media"};
+    const struct solin_spawn_options options = {
+        .input_fd = replies[0], .output_fd = requests[1], .error_fd = 2,
+    };
+    long pid = desktop_xserver_ready() ?
+               desktop_spawn(args, sizeof(args) / sizeof(*args), options) : -1;
+    fd_close(replies[0]);
+    fd_close(requests[1]);
+
+    if (pid > 0) {
+        struct sftp_response response = {0};
+        bool reported = sftp_io(1, &response, sizeof(response), true);
+        fd_close(1);
+        process_alarm(0);
+        struct solin_mpv_sftp_read request;
+        bool ready = reported && sftp_io(replies[1], &attrs.size, sizeof(attrs.size), true);
+        while (ready && sftp_io(requests[0], &request, sizeof(request), false)) {
+            const char *data = NULL;
+            int32_t count = SFTP_PROTOCOL_ERROR;
+            if (request.size && request.size <= SOLIN_MPV_SFTP_CHUNK && !request.reserved) {
+                unsigned size = request.offset < attrs.size ? request.size : 0;
+                if (size && attrs.size - request.offset < size)
+                    size = attrs.size - request.offset;
+                process_alarm(25000);
+                count = size ? sftp_read_at(s, &handle, request.offset, size, &data) : 0;
+                process_alarm(0);
+                if (size && !count)
+                    count = SFTP_CHANGED;
+            }
+            if (!sftp_io(replies[1], &count, sizeof(count), true) ||
+                (count > 0 && !sftp_io(replies[1], (void *)data, count, true)) || count < 0)
+                break;
+        }
+    }
+    fd_close(requests[0]);
+    fd_close(replies[1]);
+    process_alarm(25000);
+    sftp_close(s, &handle);
+    return pid > 0 ? 0 : SFTP_PLAYER_FAILED;
+}
+
+static int sftp_worker(const char *authority, const char *path)
+{
+    if (!sftp_authority_valid(authority) || length(path) >= SFTP_PATH_MAX)
         return 1;
     process_alarm(25000);
     struct sftp_request request;
     if (!sftp_io(0, &request, sizeof(request), false))
         return 1;
-    if (request.size > TEXT_LIMIT || request.expected_size > TEXT_LIMIT || request.rows > LIST_ROWS)
+    if ((request.operation == SFTP_HOME ? strcmp(path, ".") != 0 : path[0] != '/') ||
+        request.size > TEXT_LIMIT || request.expected_size > TEXT_LIMIT || request.rows > LIST_ROWS)
         return 1;
     char *bytes = user_alloc(TEXT_LIMIT * 3);
     struct sftp_client s = {.packet = user_alloc(SFTP_PACKET_MAX)};
@@ -552,20 +693,33 @@ static int sftp_worker(const char *host, const char *path)
         (!sftp_io(0, bytes, request.size, false) ||
          !sftp_io(0, bytes + TEXT_LIMIT, request.expected_size, false) || fd_nonblock(0, 1) < 0))
         return 1;
+    if (request.operation == SFTP_PLAY &&
+        (length(base_name(path)) >= SFTP_COMPONENT_MAX || fd_nonblock(0, 1) < 0))
+        return 1;
     struct sftp_response response = {.result = SFTP_CONNECT_FAILED};
-    long pid = sftp_ssh(host, &s);
+    long pid = sftp_ssh(authority, &s);
     if (pid > 0) {
         if (sftp_handshake(&s)) {
-            if (request.operation == SFTP_LIST) {
-                response.result = sftp_list(&s, path, request.first, request.rows + 1,
-                                            (struct sftp_row *)bytes);
+            if (request.operation == SFTP_LIST || request.operation == SFTP_HOME) {
+                unsigned prefix = request.operation == SFTP_HOME ? SFTP_PATH_MAX : 0;
+                response.result = prefix ? sftp_home(&s, bytes) : 0;
+                if (!response.result)
+                    response.result = sftp_list(&s, prefix ? bytes : path, request.first,
+                                                request.rows + 1, (struct files_row *)(bytes + prefix));
                 if (response.result >= 0)
-                    response.bytes = response.result * sizeof(struct sftp_row);
+                    response.bytes = prefix + response.result * sizeof(struct files_row);
             } else if (request.operation == SFTP_LOAD) {
                 struct sftp_attrs attrs;
                 response.result = sftp_read_file(&s, path, bytes, TEXT_LIMIT, &attrs);
                 if (response.result >= 0)
                     response.bytes = response.result;
+            } else if (request.operation == SFTP_PLAY) {
+                response.result = sftp_start_player(&s, path);
+                if (!response.result) {
+                    fd_close(s.output);
+                    fd_close(s.input);
+                    return 0;
+                }
             } else if (request.operation == SFTP_SAVE) {
                 response.result = sftp_save_file(&s, path, bytes, request.size,
                                                  bytes + TEXT_LIMIT, request.expected_size,

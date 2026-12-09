@@ -880,12 +880,19 @@ static long open_toplevel(struct x_client *c, struct x_drawable *d)
 {
     struct solin_display_size fit = fit_window(d->width, d->height);
     struct solin_window_open request = {.width = fit.width, .height = fit.height, .title = "X11"};
-    const struct x_property *p = property(c, d->id, X_WM_NAME, false);
-    if (p && p->format == 8 && p->length && p->type == X_STRING) {
+    const struct x_property *p = property(c, d->id, named_atom("_NET_WM_NAME"), false);
+    if (!p || p->format != 8 || !p->length || p->type != X_UTF8_STRING)
+        p = property(c, d->id, X_WM_NAME, false);
+    if (!p || p->format != 8 || !p->length ||
+        (p->type != X_STRING && p->type != X_UTF8_STRING))
+        p = property(c, d->id, X_WM_CLASS, false);
+    if (p && p->format == 8 && p->length && (p->type == X_STRING || p->type == X_UTF8_STRING)) {
         const uint8_t *bytes = property_bytes(p);
-        unsigned size = p->length < sizeof(request.title) ? p->length : sizeof(request.title) - 1;
-        for (unsigned i = 0; i < size; ++i)
-            request.title[i] = bytes[i] >= ' ' && bytes[i] <= '~' ? bytes[i] : '?';
+        unsigned size = 0;
+        while (size < p->length && size + 1 < sizeof(request.title) && bytes[size]) {
+            request.title[size] = bytes[size] >= ' ' && bytes[size] <= '~' ? bytes[size] : '?';
+            ++size;
+        }
         request.title[size] = 0;
     }
     struct solin_display_size minimum = size_hints(c, d, d->width, d->height, fit);
@@ -3133,7 +3140,7 @@ int main(void)
     uint8_t *inputs = user_alloc(input_bytes);
     backing = user_alloc(backing_bytes);
     pixels = user_alloc_arena(SOLIN_USER_ARENA_SIZE);
-    if ((uintptr_t)pixels == SOLIN_USER_ARENA) {
+    if ((intptr_t)pixels > 0) {
         pixel_capacity = SOLIN_USER_ARENA_SIZE / sizeof(*pixels);
     } else {
         pixel_capacity = (SOLIN_HEAP_SIZE - backing_bytes - input_bytes) / sizeof(*pixels);

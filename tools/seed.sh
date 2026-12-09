@@ -72,6 +72,10 @@ upgrade_stock() (
     for name in desktop editor terminal xserver movie triangle checker breakout netstat ether ifconfig ping udp-echo udp-send tcp-echo tcp-send httpd greet-web fetch netup dhcp lookup pkg pkg-sign svc svcd health; do
         update_stock "/bin/$name" "$name.elf" install
     done
+    if [ "${mode#stock-v}" -ge 46 ] &&
+       disktool extract "$disk" /etc/mpv/mpv.conf >/dev/null 2>&1; then
+        update_stock /etc/mpv/mpv.conf mpv.conf install-file
+    fi
     for src in "$files"/cc_*.h "$files/cc.c" "$files/ld.c"; do
         update_stock "/${src##*/}" "${src##*/}" replace-source
     done
@@ -117,7 +121,7 @@ else
     register_app triangle
     register_app checker
     register_app breakout
-    for app in xeyes xmessage xterm xedit galculator; do
+    for app in xeyes xmessage xterm xedit galculator mpv; do
         if disktool extract "$disk" "/bin/$app" >/dev/null; then
             register_app "$app"
         else
@@ -134,7 +138,7 @@ else
     disktool source "$disk" /movies/demo.mpg "$files/demo.mpg"
 fi
 case "$mode" in
-stock-v[3-9]|stock-v1[0-9]|stock-v2[0-9]|stock-v3[0-9]|stock-v40|stock-v41|stock-v42|stock-v43)
+stock-v[3-9]|stock-v[1-4][0-9]|stock-v50|stock-v51)
     upgrade_stock
     # Release 3 had core.elf but did not yet expose its release-install alias.
     if [ "$mode" = stock-v3 ]; then

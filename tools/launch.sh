@@ -18,20 +18,27 @@ factory_kernel() {
 # The entry point holds the volume lock across disk edits and QEMU execution.
 # Stage offline edits beside the image so a failed install leaves it intact.
 edit_disk() (
-    # Earlier releases only held QEMU's byte-range locks on the raw image.
-    exec 9<>"$disk"
-    flock --fcntl --nonblock 9 || { echo "Disk is in use." >&2; exit 1; }
     pending=$(mktemp /data/.solin-img.XXXXXX) || exit 1
     trap 'rm -f "$pending" "$pending.dependency" "$pending.accounts"' EXIT
-    bytes=$(stat -c %s "$disk")
-    case $bytes in
-        8192|532480|67141632)
-            disktool create "$pending" "$disk" || exit 1
-            ;;
-        *)
-            cp --sparse=always "$disk" "$pending" || exit 1
-            ;;
-    esac
+    if [ -e "$disk" ]; then
+        # Earlier releases only held QEMU's byte-range locks on the raw image.
+        exec 9<>"$disk"
+        flock --fcntl --nonblock 9 || { echo "Disk is in use." >&2; exit 1; }
+        bytes=$(stat -c %s "$disk")
+        case $bytes in
+            8192|532480|67141632)
+                disktool create "$pending" "$disk" || exit 1
+                ;;
+            *)
+                cp --sparse=always "$disk" "$pending" || exit 1
+                ;;
+        esac
+    else
+        # A host directory mount hides the image bundled at /data/solin.img.
+        disktool create "$pending" || exit 1
+        solin-seed "$pending" || exit 1
+        bytes=$(stat -c %s "$pending")
+    fi
     release=$(disktool release "$pending") || exit 1
     case "$bytes:$release" in
         8192:*) solin-seed "$pending" fresh || exit 1 ;;
@@ -39,16 +46,15 @@ edit_disk() (
         *:0) solin-seed "$pending" existing-userland || exit 1 ;;
         *:1) solin-seed "$pending" existing-shell || exit 1 ;;
         *:2) solin-seed "$pending" existing-native || exit 1 ;;
-        *:[3-9]|*:1[0-9]|*:2[0-9]|*:3[0-9]|*:40|*:41|*:42|*:43)
+        *:[3-9]|*:[1-4][0-9]|*:50|*:51)
             solin-seed "$pending" "stock-v$release" || exit 1 ;;
-        *:44) disktool mark-release "$pending" || exit 1 ;;
-        *:45) ;;
+        *:52) ;;
         *) echo "Unsupported system release $release." >&2; exit 1 ;;
     esac
     if [ "$(stat -c %s "$pending")" = 134217728 ]; then
         disktool boot-seed "$pending" /solin.elf || exit 1
     fi
-    if [ "$release" -ge 3 ] && [ "$release" -lt 44 ] && [ "$bytes" != 134217728 ]; then
+    if [ "$release" -ge 3 ] && [ "$release" -lt 52 ] && [ "$bytes" != 134217728 ]; then
         # A previous upgrade may already have moved the confirmed kernel to B.
         # Only rotate factory slots, preserving custom kernels and managed releases.
         slot=$(disktool factory-upgrade-slot "$pending") || exit 1
@@ -84,6 +90,10 @@ edit_disk() (
                         40) backup=/data/solin-before-v41.img ;;
                         41) backup=/data/solin-before-v42.img ;;
                         42|43) backup=/data/solin-before-v44.img ;;
+                        44|45) backup=/data/solin-before-v46.img ;;
+                        46|47|48) backup=/data/solin-before-v49.img ;;
+                        49|50) backup=/data/solin-before-v51.img ;;
+                        51) backup=/data/solin-before-v52.img ;;
                     esac
                     if [ ! -e "$backup" ]; then
                         ln "$disk" "$backup" || exit 1
@@ -149,7 +159,7 @@ edit_disk() (
                 ./etc/passwd|./etc/group)
                     install_accounts "/${file#./}" "$tree/${file#./}" || exit 1
                     continue ;;
-                ./etc/ssh/ssh_config|./etc/ssl/cert.pem|./etc/ssl/certs/ca-certificates.crt)
+                ./etc/mpv/mpv.conf|./etc/ssh/ssh_config|./etc/ssl/cert.pem|./etc/ssl/certs/ca-certificates.crt)
                     disktool source "$pending" "/${file#./}" "$tree/${file#./}" || exit 1
                     continue ;;
                 ./usr/share/mime/*|./usr/share/icons/hicolor/*)
@@ -194,6 +204,7 @@ edit_disk() (
         install-xapps) assets=/linux-xapps; apps="busybox dash xmessage xterm xedit" ;;
         install-xeyes) assets=/linux-xeyes; apps="xeyes" ;;
         install-galculator) assets=/linux-gtk; apps="galculator" ;;
+        install-mpv) assets=/linux-mpv; apps="mpv" ;;
         install-linux-apps) apps="tar sqlite3 curl" ;;
         install-tar|install-sqlite3|install-curl) apps=${1#install-} ;;
         install-dash) assets=/linux-dev-apps; apps="busybox dash" ;;
@@ -213,14 +224,27 @@ edit_disk() (
     esac
     if [ -n "$apps" ]; then
         (cd "$assets" && sha256sum --quiet -c SHA256SUMS) || exit 1
-        disktool mkdir "$pending" /lib || exit 1
+        libdir=/lib
+        if [ "$1" = install-mpv ]; then
+            # Keep the media build's libraries separate from SSH and desktop apps.
+            for directory in /usr /usr/lib /usr/lib/mpv; do
+                disktool mkdir "$pending" "$directory" || exit 1
+            done
+            libdir=/usr/lib/mpv
+        else
+            disktool mkdir "$pending" "$libdir" || exit 1
+        fi
         if [ -d "$assets/extras/common" ]; then
             install_tree "$assets/extras/common" || exit 1
         fi
         for app in $apps; do
             while read -r lib; do
                 case "$lib" in ''|*/*|.|..) exit 1 ;; esac
-                install_dependency "/lib/$lib" "$assets/lib/$lib" || exit 1
+                if [ "$1" = install-mpv ]; then
+                    disktool install-file "$pending" "$libdir/$lib" "$assets/lib/$lib" || exit 1
+                else
+                    install_dependency "$libdir/$lib" "$assets/lib/$lib" || exit 1
+                fi
             done < "$assets/deps/$app"
             case "$1:$app" in
                 install-dropbear:sftp-server)
@@ -236,7 +260,7 @@ edit_disk() (
                 *) disktool install "$pending" "/bin/$app" "$assets/bin/$app" || exit 1 ;;
             esac
             case "$app" in
-                xterm|xmessage|xedit|xeyes|galculator) solin-seed "$pending" register-app "$app" || exit 1 ;;
+                xterm|xmessage|xedit|xeyes|galculator|mpv) solin-seed "$pending" register-app "$app" || exit 1 ;;
                 git)
                     # Alpine Git dispatches its SSH transport helpers by argv[0].
                     for helper in git-upload-pack git-receive-pack; do
@@ -327,7 +351,7 @@ edit_disk() (
 )
 
 case ${1:-} in
-    install-film|install-xmessage|install-xterm|install-xedit|install-xapps|install-xeyes|install-galculator|install-linux-apps|install-tar|install-sqlite3|install-curl|install-linux-dev-apps|install-dash|install-make|install-git|install-nginx|install-runtime-curl|install-git-https|install-python3|install-runtime-apps|install-dropbear|install-ssh-client|install-rsync|install-tmux) edit_disk "$1"; exit ;;
+    install-film|install-xmessage|install-xterm|install-xedit|install-xapps|install-xeyes|install-galculator|install-mpv|install-linux-apps|install-tar|install-sqlite3|install-curl|install-linux-dev-apps|install-dash|install-make|install-git|install-nginx|install-runtime-curl|install-git-https|install-python3|install-runtime-apps|install-dropbear|install-ssh-client|install-rsync|install-tmux) edit_disk "$1"; exit ;;
 esac
 if [ "${1:-}" = install-htop ]; then
     edit_disk install-htop
@@ -345,7 +369,7 @@ case $(stat -c %s "$disk") in
     8192|532480|67141632) edit_disk upgrade ;;
     *)
         release=$(disktool release "$disk")
-        if [ "$release" != 45 ]; then edit_disk upgrade; fi
+        if [ "$release" != 52 ]; then edit_disk upgrade; fi
         ;;
 esac
 if [ "${1:-}" = gui-hvf-viewer ]; then
