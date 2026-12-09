@@ -1400,6 +1400,13 @@ release 52 factory disks at `/data/solin-before-v53.img` before trying the kerne
 Re-run `make install-mpv` on a stopped disk to use the 640-pixel VideoToolbox
 mode with an existing mpv installation.
 
+Release 54 speeds up large X11 frame uploads by moving local TCP data through
+in-kernel buffers. Larger TCP receive buffers also give streamed media and the
+host decoder more room to deliver data before a reader runs. SFTP playback
+reads consecutive ranges ahead with a bounded 128 KiB buffer. The launcher
+backs up recognized release 53 factory disks at `/data/solin-before-v54.img`
+before trying the new kernel.
+
 ## How it boots
 
 QEMU loads a small bootstrap ELF, `/boot.elf`. The loader mounts the Solin filesystem, reads the selected kernel file from `/boot`, verifies its checksum and ELF load ranges, and transfers control to its entry point. Installation writes the inactive slot before publishing a pending trial. The trial becomes the confirmed kernel when init’s foreground shell reaches its first terminal read. If a candidate hangs first, QEMU’s watchdog resets the VM after about ten seconds. An interrupted or failed trial returns to the previous confirmed kernel on the next boot. User files stay on the same filesystem.

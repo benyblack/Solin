@@ -1,14 +1,13 @@
 #include "tcp.h"
 #include "fd.h"
+#include "fd_abi.h"
 #include "ipv4.h"
 #include "solin.h"
 #include <string.h>
 
 enum {
-    SOCKET_COUNT = 16,
     TIME_WAIT_COUNT = 32,
     BACKLOG_MAX = 8,
-    RECEIVE_BYTES = 4096,
     EPHEMERAL_FIRST = 49152,
     EPHEMERAL_LAST = 65535,
     TCP_HEADER = 20,
@@ -44,15 +43,16 @@ struct tcp_socket {
     uint32_t bound_address;
     struct tcp_endpoint local, remote;
     struct tcp_socket *listener;
+    struct tcp_socket *loopback_peer;
     unsigned backlog;
     uint64_t accept_order;
+    bool loopback;
 
     uint32_t send_unacked, send_highest, receive_next;
     uint32_t window_sequence, window_ack;
     unsigned peer_window, mss;
     bool receive_fin, send_fin_acked, passive_close;
 
-    uint8_t receive_buffer[RECEIVE_BYTES];
     unsigned receive_head, receive_count;
     uint8_t send_buffer[MSS_MAX];
     unsigned send_count, send_flags, retry_ms;
@@ -75,11 +75,19 @@ struct tcp_time_wait {
     uint64_t deadline;
 };
 
-static struct tcp_socket sockets[SOCKET_COUNT];
+static struct tcp_socket sockets[TCP_SOCKET_COUNT];
+static uint8_t *receive_buffers;
+static unsigned receive_capacity;
 static struct tcp_time_wait closed_connections[TIME_WAIT_COUNT];
 static unsigned next_port = EPHEMERAL_FIRST;
 static uint32_t next_sequence;
 static uint64_t next_accept_order;
+
+void tcp_init_buffers(void *storage, unsigned capacity)
+{
+    receive_buffers = storage;
+    receive_capacity = capacity;
+}
 
 static unsigned read16(const uint8_t *data)
 {
@@ -106,6 +114,22 @@ static void write32(uint8_t *data, uint32_t value)
 static unsigned smaller(unsigned a, unsigned b)
 {
     return a < b ? a : b;
+}
+
+static uint8_t *receive_storage(struct tcp_socket *socket)
+{
+    return receive_buffers + (socket - sockets) * receive_capacity;
+}
+
+static void append_received(struct tcp_socket *socket, const void *data, unsigned count)
+{
+    uint8_t *buffer = receive_storage(socket);
+    unsigned tail = (socket->receive_head + socket->receive_count) & (receive_capacity - 1);
+    unsigned first = smaller(count, receive_capacity - tail);
+    memcpy(buffer + tail, data, first);
+    if (count > first)
+        memcpy(buffer, (const uint8_t *)data + first, count - first);
+    socket->receive_count += count;
 }
 
 static bool before(uint32_t a, uint32_t b)
@@ -162,7 +186,7 @@ static int emit(const struct tcp_endpoint *local, const struct tcp_endpoint *rem
 
 static unsigned receive_space(const struct tcp_socket *socket)
 {
-    return socket->receive_fin ? 0 : RECEIVE_BYTES - socket->receive_count;
+    return socket->receive_fin ? 0 : receive_capacity - socket->receive_count;
 }
 
 static int send_segment(const struct tcp_socket *socket, uint32_t sequence, unsigned flags,
@@ -170,7 +194,7 @@ static int send_segment(const struct tcp_socket *socket, uint32_t sequence, unsi
 {
     uint32_t ack = (flags & ACK) ? socket->receive_next : 0;
     return emit(&socket->local, &socket->remote, sequence, ack, flags,
-                receive_space(socket), data, size);
+                smaller(receive_space(socket), UINT16_MAX), data, size);
 }
 
 static void send_ack(struct tcp_socket *socket)
@@ -286,14 +310,14 @@ static void poll_socket(struct tcp_socket *socket, uint64_t now)
 void tcp_poll(void)
 {
     uint64_t now = timer_ticks();
-    for (unsigned i = 0; i < SOCKET_COUNT; ++i)
-        if (sockets[i].state >= TCP_SYN_SENT && sockets[i].state <= TCP_CONNECTED)
+    for (unsigned i = 0; i < TCP_SOCKET_COUNT; ++i)
+        if (!sockets[i].loopback && sockets[i].state >= TCP_SYN_SENT && sockets[i].state <= TCP_CONNECTED)
             poll_socket(&sockets[i], now);
 }
 
 void tcp_network_changed(void)
 {
-    for (unsigned i = 0; i < SOCKET_COUNT; ++i)
+    for (unsigned i = 0; i < TCP_SOCKET_COUNT; ++i)
         if (sockets[i].state >= TCP_SYN_SENT && sockets[i].state <= TCP_CONNECTED &&
             sockets[i].local.address != SOLIN_INADDR_LOOPBACK)
             fail(&sockets[i], SOLIN_NET_DOWN);
@@ -304,7 +328,7 @@ void tcp_network_changed(void)
 
 struct tcp_socket *tcp_open(void)
 {
-    for (unsigned i = 0; i < SOCKET_COUNT; ++i) {
+    for (unsigned i = 0; i < TCP_SOCKET_COUNT; ++i) {
         struct tcp_socket *socket = &sockets[i];
         if (socket->state == TCP_FREE) {
             memset(socket, 0, sizeof(*socket));
@@ -317,7 +341,7 @@ struct tcp_socket *tcp_open(void)
 
 static bool port_reserved(unsigned port)
 {
-    for (unsigned i = 0; i < SOCKET_COUNT; ++i)
+    for (unsigned i = 0; i < TCP_SOCKET_COUNT; ++i)
         if (sockets[i].state != TCP_FREE && sockets[i].owns_port && sockets[i].local.port == port)
             return true;
     return false;
@@ -335,7 +359,7 @@ bool tcp_reuse_address(const struct tcp_socket *socket)
 
 static bool bind_conflict(const struct tcp_socket *candidate, unsigned port)
 {
-    for (unsigned i = 0; i < SOCKET_COUNT; ++i) {
+    for (unsigned i = 0; i < TCP_SOCKET_COUNT; ++i) {
         const struct tcp_socket *socket = &sockets[i];
         if (socket->state == TCP_FREE || !socket->owns_port || socket->local.port != port)
             continue;
@@ -376,7 +400,7 @@ static struct tcp_time_wait *closed_connection(const struct tcp_endpoint *local,
 static struct tcp_socket *connection(const struct tcp_endpoint *local,
                                      const struct tcp_endpoint *remote)
 {
-    for (unsigned i = 0; i < SOCKET_COUNT; ++i) {
+    for (unsigned i = 0; i < TCP_SOCKET_COUNT; ++i) {
         struct tcp_socket *socket = &sockets[i];
         if (socket->state >= TCP_SYN_SENT && socket->state <= TCP_CONNECTED &&
             same_endpoint(&socket->local, local) && same_endpoint(&socket->remote, remote))
@@ -424,6 +448,38 @@ static void start_send_sequence(struct tcp_socket *socket)
     socket->send_highest = socket->send_unacked = next_sequence;
 }
 
+static struct tcp_socket *find_listener(const struct tcp_endpoint *local);
+
+static bool backlog_full(const struct tcp_socket *listener)
+{
+    unsigned count = 0;
+    for (unsigned i = 0; i < TCP_SOCKET_COUNT; ++i)
+        if (sockets[i].state != TCP_FREE && sockets[i].listener == listener)
+            ++count;
+    return count >= listener->backlog;
+}
+
+/* Two endpoints owned by this kernel can exchange a byte stream directly.
+   Keep the packet path for network traffic and loopback connection retries. */
+static bool connect_loopback(struct tcp_socket *socket)
+{
+    struct tcp_socket *listener = find_listener(&socket->remote);
+    if (!listener || backlog_full(listener))
+        return false;
+    struct tcp_socket *child = tcp_open();
+    if (!child)
+        return false;
+    child->listener = listener;
+    child->accept_order = ++next_accept_order;
+    child->local = socket->remote;
+    child->remote = socket->local;
+    child->state = socket->state = TCP_CONNECTED;
+    child->loopback = socket->loopback = true;
+    child->loopback_peer = socket;
+    socket->loopback_peer = child;
+    return true;
+}
+
 long tcp_connect(struct tcp_socket *socket, const struct solin_sockaddr_in *peer)
 {
     if (peer->family != SOLIN_AF_INET || !peer->port || !peer->address)
@@ -444,6 +500,8 @@ long tcp_connect(struct tcp_socket *socket, const struct solin_sockaddr_in *peer
         if (connection(&socket->local, &socket->remote) ||
             closed_connection(&socket->local, &socket->remote))
             return SOLIN_NET_ADDRESS_IN_USE;
+        if (loopback && connect_loopback(socket))
+            return 0;
         socket->state = TCP_SYN_SENT;
         socket->error = 0;
         socket->connecting = true;
@@ -481,7 +539,7 @@ bool tcp_connect_ready(const struct tcp_socket *socket)
 static struct tcp_socket *accept_child(const struct tcp_socket *listener)
 {
     struct tcp_socket *first = NULL;
-    for (unsigned i = 0; i < SOCKET_COUNT; ++i) {
+    for (unsigned i = 0; i < TCP_SOCKET_COUNT; ++i) {
         struct tcp_socket *socket = &sockets[i];
         if (socket->state == TCP_CONNECTED && socket->listener == listener &&
             (!first || socket->accept_order < first->accept_order))
@@ -509,14 +567,36 @@ bool tcp_accept_ready(const struct tcp_socket *socket)
     return socket->state != TCP_LISTEN || accept_child(socket);
 }
 
+static void close_loopback(struct tcp_socket *socket, bool reset)
+{
+    struct tcp_socket *peer = socket->loopback_peer;
+    if (peer) {
+        peer->loopback_peer = NULL;
+        if (reset)
+            fail(peer, SOLIN_NET_CONNECTION_RESET);
+        else
+            peer->receive_fin = true;
+    }
+    socket->loopback_peer = NULL;
+    socket->state = TCP_FREE;
+}
+
 void tcp_close(struct tcp_socket *socket)
 {
+    if (socket->loopback) {
+        close_loopback(socket, false);
+        return;
+    }
     if (socket->state == TCP_LISTEN) {
-        for (unsigned i = 0; i < SOCKET_COUNT; ++i) {
+        for (unsigned i = 0; i < TCP_SOCKET_COUNT; ++i) {
             struct tcp_socket *child = &sockets[i];
             if (child->state != TCP_FREE && child->listener == socket) {
-                send_segment(child, child->send_highest, RST | ACK, NULL, 0);
-                child->state = TCP_FREE;
+                if (child->loopback) {
+                    close_loopback(child, true);
+                } else {
+                    send_segment(child, child->send_highest, RST | ACK, NULL, 0);
+                    child->state = TCP_FREE;
+                }
             }
         }
     }
@@ -541,15 +621,16 @@ long tcp_read(struct tcp_socket *socket, void *buffer, size_t count, bool peek)
         if (!count)
             return 0;
         unsigned head = socket->receive_head;
-        unsigned first = smaller(count, RECEIVE_BYTES - head);
-        memcpy(buffer, socket->receive_buffer + head, first);
+        uint8_t *source = receive_storage(socket);
+        unsigned first = smaller(count, receive_capacity - head);
+        memcpy(buffer, source + head, first);
         if (count > first)
-            memcpy((uint8_t *)buffer + first, socket->receive_buffer, count - first);
+            memcpy((uint8_t *)buffer + first, source, count - first);
         if (peek)
             return count;
-        socket->receive_head = (head + count) % RECEIVE_BYTES;
+        socket->receive_head = (head + count) & (receive_capacity - 1);
         socket->receive_count -= count;
-        if (socket->state == TCP_CONNECTED && !socket->receive_fin)
+        if (!socket->loopback && socket->state == TCP_CONNECTED && !socket->receive_fin)
             send_ack(socket);
         return count;
     }
@@ -568,6 +649,17 @@ long tcp_write(struct tcp_socket *socket, const void *buffer, size_t count)
         return SOLIN_NET_NOT_CONNECTED;
     if (!count)
         return 0;
+    if (socket->loopback) {
+        struct tcp_socket *peer = socket->loopback_peer;
+        if (!peer)
+            return SOLIN_FD_BROKEN_PIPE;
+        unsigned available = receive_space(peer);
+        if (!available)
+            return SOLIN_FD_BLOCKED;
+        unsigned bytes = count < available ? count : available;
+        append_received(peer, buffer, bytes);
+        return bytes;
+    }
     uint64_t now = timer_ticks();
     if (transmit_waiting(socket) || !socket->peer_window) {
         socket->write_blocked = true;
@@ -591,8 +683,12 @@ bool tcp_ready(const struct tcp_socket *socket, bool writing)
 {
     if (socket->state != TCP_CONNECTED)
         return true;
-    if (writing)
+    if (writing) {
+        if (socket->loopback)
+            return !socket->loopback_peer ||
+                   receive_space(socket->loopback_peer);
         return !transmit_waiting(socket) && socket->peer_window;
+    }
     return socket->receive_count || socket->receive_fin;
 }
 
@@ -664,7 +760,7 @@ static unsigned peer_mss(const struct tcp_segment *segment)
 
 static struct tcp_socket *find_listener(const struct tcp_endpoint *local)
 {
-    for (unsigned i = 0; i < SOCKET_COUNT; ++i) {
+    for (unsigned i = 0; i < TCP_SOCKET_COUNT; ++i) {
         struct tcp_socket *socket = &sockets[i];
         if (socket->state == TCP_LISTEN && socket->local.port == local->port &&
             (socket->bound_address == SOLIN_INADDR_ANY || socket->bound_address == local->address))
@@ -675,11 +771,7 @@ static struct tcp_socket *find_listener(const struct tcp_endpoint *local)
 
 static void receive_syn(struct tcp_socket *listener, const struct tcp_segment *segment)
 {
-    unsigned count = 0;
-    for (unsigned i = 0; i < SOCKET_COUNT; ++i)
-        if (sockets[i].state != TCP_FREE && sockets[i].listener == listener)
-            ++count;
-    if (count >= listener->backlog)
+    if (backlog_full(listener))
         return;
     struct tcp_socket *child = tcp_open();
     if (!child)
@@ -799,14 +891,8 @@ static void receive_data(struct tcp_socket *socket, const struct tcp_segment *se
         return;
     unsigned window = receive_space(socket);
     unsigned bytes = smaller(segment->size - skip, window);
-    if (bytes && !socket->detached) {
-        unsigned tail = (socket->receive_head + socket->receive_count) % RECEIVE_BYTES;
-        unsigned first = smaller(bytes, RECEIVE_BYTES - tail);
-        memcpy(socket->receive_buffer + tail, segment->data + skip, first);
-        if (bytes > first)
-            memcpy(socket->receive_buffer, segment->data + skip + first, bytes - first);
-        socket->receive_count += bytes;
-    }
+    if (bytes && !socket->detached)
+        append_received(socket, segment->data + skip, bytes);
     socket->receive_next += bytes;
     if ((segment->flags & FIN) && bytes < window && skip + bytes == segment->size) {
         ++socket->receive_next;
@@ -893,6 +979,8 @@ void tcp_receive(uint32_t source, uint32_t destination, const uint8_t *payload, 
     };
     struct tcp_socket *socket = connection(&segment.local, &segment.remote);
     if (socket) {
+        if (socket->loopback)
+            return;
         if (socket->state == TCP_SYN_SENT)
             receive_syn_sent(socket, &segment);
         else if (socket->state == TCP_CONNECTED || receive_syn_received(socket, &segment))

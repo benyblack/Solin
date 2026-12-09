@@ -165,6 +165,23 @@ def reliability(a, b, log):
     print("128 KiB arrived byte-for-byte after data loss, ACK loss and a paused reader.", flush=True)
 
 
+def loopback_bulk(guest):
+    source = (BULK.replace("0x0a000002", "0x7f000001")
+              .replace("0x0a000001", "0x7f000001").replace("/resume", "/loopback-resume"))
+    edit(guest, "/loopback.c", source)
+    assert guest("cc --user /loopback.c -o /loopback") == ""
+    for _ in range(2):
+        background(guest, "/loopback receive > /loopback-rx.log")
+        wait_text(lambda: guest("cat /loopback-rx.log"), "listening")
+        background(guest, "/loopback send > /loopback-tx.log")
+        assert "verified" not in guest("cat /loopback-tx.log")
+        assert guest("touch /loopback-resume") == ""
+        wait_text(lambda: guest("cat /loopback-rx.log"), "131072 bytes verified")
+        wait_text(lambda: guest("cat /loopback-tx.log"), "131072 bytes verified")
+        assert guest("rm /loopback-resume") == ""
+    print("Loopback streamed 128 KiB across a full receive buffer, drained to EOF and reconnected.")
+
+
 if __name__ == "__main__":
     with pair() as (a, b, log):
         configure(a, b)
@@ -175,5 +192,6 @@ if __name__ == "__main__":
         hello(a, b, log)
         reliability(a, b, log)
         check_connections(a, b)
+        loopback_bulk(a)
         check_http(a, b)
         assert "consistent" in a("fsck") and "consistent" in b("fsck")

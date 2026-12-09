@@ -19,7 +19,7 @@
 typedef struct SolinVideoDecoder {
     int socket;
     int width, height;
-    bool pending, draining, wait_keyframe, reported;
+    bool pending, draining, wait_keyframe, reported, waiting_for_packet;
     AVPacket *packet;
     AVCodecContext *software;
     uint8_t *wire_buffer;
@@ -230,6 +230,10 @@ static int receive_frame(AVCodecContext *ctx, AVFrame *frame)
         int ready = video->pending ? 0 : ff_decode_get_packet(ctx, video->packet);
         if (ready != AVERROR(EAGAIN) && ready != AVERROR_EOF && ready < 0)
             return ready;
+        /* Feed more input before polling an empty host decoder again. */
+        if (ready == AVERROR(EAGAIN) && video->waiting_for_packet && !video->draining)
+            return ready;
+        video->waiting_for_packet = false;
         video->pending = ready == 0;
         if (video->pending) {
             request = (struct solin_video_request){
@@ -260,8 +264,10 @@ static int receive_frame(AVCodecContext *ctx, AVFrame *frame)
             return 0;
         if (reply.result == SOLIN_VIDEO_EOF)
             return AVERROR_EOF;
-        if (request.operation == SOLIN_VIDEO_PULL && !video->draining)
+        if (request.operation == SOLIN_VIDEO_PULL && !video->draining) {
+            video->waiting_for_packet = true;
             return AVERROR(EAGAIN);
+        }
         /* An asynchronous hardware decoder can move frames between queues
            without returning one on either side of a packet submission. */
         stalled = reply.consumed && !video->draining ? 0 : stalled + 1;
@@ -280,7 +286,7 @@ static void flush_decoder(AVCodecContext *ctx)
 {
     SolinVideoDecoder *video = ctx->priv_data;
     av_packet_unref(video->packet);
-    video->pending = video->draining = false;
+    video->pending = video->draining = video->waiting_for_packet = false;
     if (video->socket >= 0) {
         struct solin_video_request request = {.operation = SOLIN_VIDEO_FLUSH};
         struct solin_video_reply reply;

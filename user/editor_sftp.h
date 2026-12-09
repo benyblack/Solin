@@ -8,6 +8,7 @@
 enum {
     SFTP_NAME_MAX = 128, SFTP_COMPONENT_MAX = 256, SFTP_PATH_MAX = 1024,
     SFTP_PACKET_MAX = 256 * 1024, SFTP_CHUNK = 8192,
+    SFTP_MOVIE_READAHEAD = 128 * 1024,
     SFTP_INIT = 1, SFTP_VERSION, SFTP_OPEN, SFTP_CLOSE, SFTP_READ, SFTP_WRITE,
     SFTP_LSTAT, SFTP_FSTAT, SFTP_SETSTAT, SFTP_FSETSTAT, SFTP_OPENDIR, SFTP_READDIR,
     SFTP_REMOVE, SFTP_REALPATH = 16, SFTP_STATUS = 101, SFTP_HANDLE, SFTP_DATA, SFTP_NAME, SFTP_ATTRS,
@@ -649,18 +650,44 @@ static int sftp_start_player(struct sftp_client *s, const char *path)
         process_alarm(0);
         struct solin_mpv_sftp_read request;
         bool ready = reported && sftp_io(replies[1], &attrs.size, sizeof(attrs.size), true);
+        const char *cached = NULL;
+        uint64_t cached_offset = 0, next_offset = UINT64_MAX;
+        unsigned cached_size = 0;
+        bool read_ahead = true;
         while (ready && sftp_io(requests[0], &request, sizeof(request), false)) {
             const char *data = NULL;
             int32_t count = SFTP_PROTOCOL_ERROR;
             if (request.size && request.size <= SOLIN_MPV_SFTP_CHUNK && !request.reserved) {
-                unsigned size = request.offset < attrs.size ? request.size : 0;
-                if (size && attrs.size - request.offset < size)
-                    size = attrs.size - request.offset;
-                process_alarm(25000);
-                count = size ? sftp_read_at(s, &handle, request.offset, size, &data) : 0;
-                process_alarm(0);
-                if (size && !count)
-                    count = SFTP_CHANGED;
+                uint64_t remaining = request.offset < attrs.size ? attrs.size - request.offset : 0;
+                unsigned size = remaining < request.size ? (unsigned)remaining : request.size;
+                count = 0;
+                if (size) {
+                    if (request.offset < cached_offset || request.offset - cached_offset >= cached_size) {
+                        unsigned fetch = read_ahead && request.offset == next_offset ?
+                                         SFTP_MOVIE_READAHEAD : size;
+                        if (remaining < fetch)
+                            fetch = (unsigned)remaining;
+                        process_alarm(25000);
+                        count = sftp_read_at(s, &handle, request.offset, fetch, &cached);
+                        if (count == SFTP_FAILED && fetch > size) {
+                            read_ahead = false;
+                            count = sftp_read_at(s, &handle, request.offset, size, &cached);
+                        }
+                        process_alarm(0);
+                        cached_offset = request.offset;
+                        cached_size = count > 0 ? (unsigned)count : 0;
+                    }
+                    if (cached_size) {
+                        /* The SFTP packet stays valid until the next network read. */
+                        unsigned offset = (unsigned)(request.offset - cached_offset);
+                        unsigned available = cached_size - offset;
+                        data = cached + offset;
+                        count = size < available ? size : available;
+                        next_offset = request.offset + count;
+                    } else if (!count) {
+                        count = SFTP_CHANGED;
+                    }
+                }
             }
             if (!sftp_io(replies[1], &count, sizeof(count), true) ||
                 (count > 0 && !sftp_io(replies[1], (void *)data, count, true)) || count < 0)

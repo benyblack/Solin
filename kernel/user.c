@@ -128,6 +128,14 @@ struct address_space {
     uint64_t root[512], regions[512], app[LINUX_MAX_WINDOW_SIZE / SOLIN_PAGE_SIZE];
 };
 
+enum {
+    TCP_BUFFER_ROOM = (TABLES_SIZE - SOLIN_PROCESS_MAX * sizeof(struct address_space) -
+                       PROGRAM_MAX - SECONDARY_STACK_BYTES) / TCP_SOCKET_COUNT,
+    TCP_BUFFER_BYTES = TCP_BUFFER_ROOM >= TCP_RECEIVE_MAX ? TCP_RECEIVE_MAX :
+                       TCP_BUFFER_ROOM >= 32 * 1024 ? 32 * 1024 : 16 * 1024,
+};
+#define TCP_RECEIVE_BASE (SECONDARY_STACK_TOP - SECONDARY_STACK_BYTES - TCP_SOCKET_COUNT * TCP_BUFFER_BYTES)
+
 /* This layout is also used by the exception vectors in user_entry.S. */
 struct user_context {
     uint64_t x[31], sp, pc, pstate, tpidr, tpidrro;
@@ -231,8 +239,8 @@ static _Alignas(SOLIN_PAGE_SIZE) struct {
 static struct address_space *const process_tables = (void *)TABLES_BASE;
 /* File and kernel-install scratch occupy the end of the page-table region. */
 static uint8_t *const image = (void *)(POOL_BASE - PROGRAM_MAX);
-_Static_assert(SOLIN_PROCESS_MAX * sizeof(struct address_space) + SECONDARY_STACK_BYTES +
-               PROGRAM_MAX <= TABLES_SIZE, "page tables, CPU stack and file scratch must fit");
+_Static_assert(TABLES_BASE + SOLIN_PROCESS_MAX * sizeof(struct address_space) <= TCP_RECEIVE_BASE,
+               "page tables, TCP buffers, CPU stack and file scratch must fit");
 static struct process processes[SOLIN_PROCESS_MAX];
 struct cpu_state {
     struct process *task;
@@ -338,6 +346,7 @@ void user_init(void)
         processes[i].tables = &process_tables[i];
 
     user_enable_translation();
+    tcp_init_buffers((void *)TCP_RECEIVE_BASE, TCP_BUFFER_BYTES);
 }
 
 void *user_display_backing(size_t bytes)

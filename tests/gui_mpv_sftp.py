@@ -125,7 +125,8 @@ def exercise(disk, authority, pin, authorized, screenshot):
         if hardware:
             assert "hardware HEVC decoding active" in shell(
                 "busybox grep -F 'hardware HEVC decoding active' /mpv-test.log")
-            assert "480x200" in shell("busybox grep -F 'VO: [x11] 480x200' /mpv-test.log")
+            dimensions = "640x266" if os.environ.get("SOLIN_HVF_VIDEO_WIDTH") == "640" else "480x200"
+            assert dimensions in shell(f"busybox grep -F 'VO: [x11] {dimensions}' /mpv-test.log")
             assert not shell("busybox grep -F 'host decoder disconnected' /mpv-test.log")
         assert "network-movie" not in shell("ls /movies")
         assert "consistent" in shell("fsck")

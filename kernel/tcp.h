@@ -8,6 +8,12 @@
 
 struct tcp_socket;
 
+enum {
+    TCP_SOCKET_COUNT = 16,
+    TCP_RECEIVE_MAX = 64 * 1024,
+};
+
+void tcp_init_buffers(void *storage, unsigned capacity);
 struct tcp_socket *tcp_open(void);
 void tcp_close(struct tcp_socket *socket);
 long tcp_bind(struct tcp_socket *socket, const struct solin_sockaddr_in *local);
