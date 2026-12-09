@@ -13,9 +13,10 @@ from gui import ROOT, gui
 from milestones import background
 
 
-def user_ticks(shell):
+def cpu_ticks(shell):
     stat = shell("busybox cat /proc/stat")
-    return [int(ticks) for ticks in re.findall(r"^cpu\d+\s+(\d+)", stat, re.M)]
+    return [(int(user), int(idle)) for user, idle in
+            re.findall(r"^cpu\d+\s+(\d+)\s+\d+\s+\d+\s+(\d+)", stat, re.M)]
 
 
 def exercise(disk, cpus):
@@ -25,11 +26,15 @@ def exercise(disk, cpus):
         assert re.findall(r"^processor\s*:\s*(\d+)", cpuinfo, re.M) == [
             str(index) for index in range(cpus)
         ], cpuinfo
-        jobs = [background(shell, "spin"), background(shell, "spin")]
-        before = user_ticks(shell)
+        idle_start = cpu_ticks(shell)
         time.sleep(2)
-        after = user_ticks(shell)
-        ticks = [end - start for start, end in zip(before, after)]
+        idle = [end[1] - start[1] for start, end in zip(idle_start, cpu_ticks(shell))]
+        assert len(idle) == cpus and min(idle) > 140, idle
+        jobs = [background(shell, "spin"), background(shell, "spin")]
+        before = cpu_ticks(shell)
+        time.sleep(2)
+        after = cpu_ticks(shell)
+        ticks = [end[0] - start[0] for start, end in zip(before, after)]
         assert len(ticks) == cpus and min(ticks) > 140, ticks
         if cpus == 2:
             assert sum(ticks) > 300, ticks
@@ -40,7 +45,7 @@ def exercise(disk, cpus):
             assert time.monotonic() < deadline, "A killed job remained runnable"
             time.sleep(0.02)
         assert "consistent" in shell("fsck")
-        print(f"{cpus} vCPU(s), user ticks over two seconds: {ticks}", flush=True)
+        print(f"{cpus} vCPU(s), two-second samples, idle ticks {idle}, user ticks {ticks}", flush=True)
 
 
 def main():

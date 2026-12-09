@@ -4611,14 +4611,16 @@ static void process_run(bool primary)
         bool rx = console_buffer_ready();
         if (primary)
             console_rx_irq(rx);
-        if (secondary_started)
-            arch_timer_arm(timer_frequency() / 500);
-        else if (!rx || netdev_present() || timed_process_pending())
+        if (secondary_started || !rx || netdev_present() || timed_process_pending())
             arm_scheduler_timer();
         uint64_t idle_started = timer_ticks();
         unlock_kernel();
         console_wait();
         uint64_t idle_ended = timer_ticks();
+        /* Idle runs with IRQs masked. Retire the timer's pending interrupt
+           here so an idle CPU does not repeatedly wake on the same IRQ. */
+        if (secondary_started)
+            acknowledge_irq();
         lock_kernel();
         cpu->idle_ticks += idle_ended - idle_started;
         timer_stop();
