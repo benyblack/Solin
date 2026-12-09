@@ -51,5 +51,6 @@ unsigned process_cpu_count(void);
 bool user_range(uintptr_t address, size_t bytes, bool writable);
 void timer_stop(void);
 void acknowledge_irq(void);
+void interrupt_cpu(unsigned cpu);
 
 #endif

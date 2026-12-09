@@ -359,6 +359,12 @@ void acknowledge_irq(void)
         REG32(GIC_CPU + 0x10) = ack;
 }
 
+void interrupt_cpu(unsigned cpu)
+{
+    /* Send SGI 0 to a single GICv2 CPU interface. */
+    REG32(GIC_DIST + 0xf00) = 1u << (16 + cpu);
+}
+
 uint64_t uptime_ticks(void)
 {
     return timer_ticks() - boot_ticks;
