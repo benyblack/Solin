@@ -11,12 +11,13 @@
 enum {
     X_ROOT = 0x100, X_VISUAL = 2, X_COLORMAP = 3,
     X_PROTOCOL = 11, X_SHAPE = 128,
-    X_CLIENTS = 2, X_DRAWABLES = 64, X_GCS = 64, X_PROPERTIES = 24,
+    X_CLIENTS = 2, X_DRAWABLES = 64, X_GCS = 64, X_PROPERTIES = 256,
     X_FONTS = 16, X_CURSORS = 24, X_BUTTON_GRABS = 64,
-    X_WIRE_BYTES = 8192, X_PROPERTY_BYTES = SOLIN_CLIPBOARD_TEXT_MAX,
+    X_WIRE_BYTES = 65536, X_REPLY_BYTES = 65536, X_PROPERTY_BYTES = X_WIRE_BYTES,
     X_ATOM_NAME = 80, X_DYNAMIC_ATOMS = 64,
     X_PIXEL_ROWS = 16, X_PIXEL_BANDS = (SOLIN_DISPLAY_MAX_HEIGHT + X_PIXEL_ROWS - 1) / X_PIXEL_ROWS,
     X_TILE_ROWS = 8,
+    X_FIRST_FRAME_QUIET_MS = 30, X_FIRST_FRAME_LIMIT_MS = 400, X_PRESENT_INTERVAL_MS = 8,
     X_CLIP_RECTS = 12,
     X_RESOURCE_BITS = 20, X_RESOURCE_MASK = (1 << X_RESOURCE_BITS) - 1,
     X_PORT = 6000, X_LOOPBACK = 0x7f000001,
@@ -29,8 +30,10 @@ enum x_opcode {
     X_INTERN_ATOM = 16, X_GET_ATOM_NAME = 17, X_CHANGE_PROPERTY = 18,
     X_DELETE_PROPERTY = 19, X_GET_PROPERTY = 20,
     X_SET_SELECTION_OWNER = 22, X_GET_SELECTION_OWNER = 23, X_CONVERT_SELECTION = 24,
-    X_SEND_EVENT = 25, X_GRAB_BUTTON = 28, X_UNGRAB_BUTTON = 29,
-    X_QUERY_POINTER = 38,
+    X_SEND_EVENT = 25, X_GRAB_POINTER = 26, X_UNGRAB_POINTER = 27,
+    X_GRAB_BUTTON = 28, X_UNGRAB_BUTTON = 29, X_CHANGE_ACTIVE_POINTER_GRAB = 30,
+    X_GRAB_KEYBOARD = 31, X_UNGRAB_KEYBOARD = 32, X_ALLOW_EVENTS = 35,
+    X_GRAB_SERVER = 36, X_UNGRAB_SERVER = 37, X_QUERY_POINTER = 38,
     X_TRANSLATE_COORDINATES = 40, X_SET_INPUT_FOCUS = 42, X_GET_INPUT_FOCUS = 43,
     X_QUERY_KEYMAP = 44, X_OPEN_FONT = 45, X_CLOSE_FONT = 46, X_QUERY_FONT = 47,
     X_QUERY_TEXT_EXTENTS = 48, X_LIST_FONTS = 49, X_LIST_FONTS_WITH_INFO = 50,
@@ -38,7 +41,7 @@ enum x_opcode {
     X_CHANGE_GC = 56, X_SET_CLIP_RECTANGLES = 59, X_FREE_GC = 60,
     X_CLEAR_AREA = 61, X_COPY_AREA = 62, X_COPY_PLANE = 63,
     X_POLY_LINE = 65, X_POLY_SEGMENT = 66, X_POLY_RECTANGLE = 67,
-    X_POLY_FILL_RECTANGLE = 70, X_POLY_FILL_ARC = 71, X_PUT_IMAGE = 72,
+    X_POLY_FILL_RECTANGLE = 70, X_POLY_FILL_ARC = 71, X_PUT_IMAGE = 72, X_GET_IMAGE = 73,
     X_POLY_TEXT8 = 74, X_POLY_TEXT16 = 75, X_IMAGE_TEXT8 = 76, X_IMAGE_TEXT16 = 77,
     X_ALLOC_COLOR = 84, X_ALLOC_NAMED_COLOR = 85, X_QUERY_COLORS = 91,
     X_LOOKUP_COLOR = 92, X_CREATE_GLYPH_CURSOR = 94, X_FREE_CURSOR = 95,
@@ -54,8 +57,11 @@ enum x_error {
     X_BAD_NAME = 15, X_BAD_IMPLEMENTATION = 17,
 };
 
+enum { X_DEFER_REPLY = 256 };
+
 enum x_event {
     X_KEY_PRESS = 2, X_KEY_RELEASE = 3, X_BUTTON_PRESS = 4, X_BUTTON_RELEASE = 5, X_MOTION_NOTIFY = 6,
+    X_ENTER_NOTIFY = 7, X_LEAVE_NOTIFY = 8,
     X_FOCUS_IN = 9, X_FOCUS_OUT = 10, X_EXPOSE = 12, X_GRAPHICS_EXPOSE = 13,
     X_NO_EXPOSE = 14, X_DESTROY_NOTIFY = 17,
     X_UNMAP_NOTIFY = 18, X_MAP_NOTIFY = 19, X_REPARENT_NOTIFY = 21, X_CONFIGURE_NOTIFY = 22,
@@ -66,11 +72,14 @@ enum x_event {
 enum {
     X_MASK_KEY_PRESS = 1 << 0, X_MASK_KEY_RELEASE = 1 << 1,
     X_MASK_BUTTON_PRESS = 1 << 2, X_MASK_BUTTON_RELEASE = 1 << 3,
+    X_MASK_ENTER = 1 << 4, X_MASK_LEAVE = 1 << 5,
     X_MASK_POINTER_MOTION = 1 << 6, X_MASK_EXPOSURE = 1 << 15,
     X_MASK_STRUCTURE = 1 << 17, X_MASK_SUBSTRUCTURE = 1 << 19,
     X_MASK_FOCUS = 1 << 21, X_MASK_PROPERTY = 1 << 22,
     X_MASK_BACKGROUND = 1 << 1, X_MASK_BORDER = 1 << 3, X_MASK_OVERRIDE = 1 << 9,
     X_MASK_EVENTS = 1 << 11, X_MASK_NO_PROPAGATE = 1 << 12,
+    X_INPUT_ONLY_ATTRIBUTES = (1 << 5) | X_MASK_OVERRIDE | X_MASK_EVENTS |
+                              X_MASK_NO_PROPAGATE | (1 << 14),
     X_GC_FUNCTION = 1 << 0, X_GC_PLANE_MASK = 1 << 1,
     X_GC_FOREGROUND = 1 << 2, X_GC_BACKGROUND = 1 << 3, X_GC_LINE_WIDTH = 1 << 4,
     X_GC_CAP_STYLE = 1 << 6, X_GC_FONT = 1 << 14,
@@ -82,6 +91,8 @@ enum {
     X_CLIPBOARD = 69, X_TARGETS, X_TIMESTAMP, X_UTF8_STRING, X_TEXT,
     X_SOLIN_PRIMARY, X_SOLIN_CLIPBOARD, X_MULTIPLE, X_ATOM_PAIR,
 };
+
+enum { X_COPY_FROM_PARENT, X_INPUT_OUTPUT, X_INPUT_ONLY };
 
 struct pixel_span {
     unsigned first, count;
@@ -99,13 +110,17 @@ struct rectangle {
 
 struct x_drawable {
     uint32_t id, parent, background, uniform, border_color, event_mask, no_propagate;
+    uint32_t popup_for;
     struct pixel_span shape, clip_shape;
     unsigned pixel_slot;
     uint64_t pixel_bands;
     unsigned order, native;
     unsigned width, height, border, depth;
+    struct solin_display_size native_size;
     int x, y;
-    bool mapped, dirty, override_redirect;
+    struct rectangle damage;
+    uint32_t mapped_at, painted_at, presented_at;
+    bool mapped, painted, presented, override_redirect, popup;
 };
 
 struct x_gc {
@@ -131,7 +146,7 @@ struct x_button_grab {
 struct x_property {
     uint32_t window, name, type;
     unsigned format, length;
-    uint8_t bytes[X_PROPERTY_BYTES];
+    struct pixel_span storage;
 };
 
 struct x_client {
@@ -139,14 +154,20 @@ struct x_client {
     uint32_t base;
     unsigned sequence, input_length, output_length;
     bool big, setup, closing, failed;
-    uint8_t input[X_WIRE_BYTES], output[X_WIRE_BYTES];
+    uint8_t *input;
+    uint8_t output[X_REPLY_BYTES];
     struct x_drawable drawables[X_DRAWABLES];
     struct x_gc gcs[X_GCS];
     struct x_font fonts[X_FONTS];
     uint32_t cursors[X_CURSORS];
     struct x_button_grab button_grabs[X_BUTTON_GRABS], active_grab;
+    struct x_button_grab pointer_grab;
+    uint32_t keyboard_grab;
+    bool keyboard_owner_events;
     uint32_t focus, focus_time;
+    uint32_t pointer_window;
     unsigned focus_revert, input_buttons;
+    unsigned property_slots;
     struct x_property properties[X_PROPERTIES];
 };
 
@@ -176,11 +197,14 @@ static const char *const predefined_atoms[] = {
 enum { X_PREDEFINED_ATOMS = sizeof(predefined_atoms) / sizeof(*predefined_atoms) };
 static char dynamic_atoms[X_DYNAMIC_ATOMS][X_ATOM_NAME];
 static struct x_client clients[X_CLIENTS];
+static struct x_client *server_grab;
+static struct x_client *pointer_owner, *keyboard_owner;
 static struct pixel_span *backing;
 static unsigned backing_bands, pixel_capacity;
 static unsigned *pixels;
 static bool backing_failed;
 static unsigned tile[SOLIN_DISPLAY_WIDTH * X_TILE_ROWS];
+static unsigned scaled_rows[2][SOLIN_DISPLAY_MAX_WIDTH];
 static unsigned order;
 static struct solin_display_size screen;
 static int pointer_x, pointer_y;
@@ -374,14 +398,20 @@ static struct x_property *property(struct x_client *c, uint32_t id, uint32_t nam
                                    bool create)
 {
     struct x_property *empty = NULL;
-    for (unsigned i = 0; i < X_PROPERTIES; ++i) {
+    for (unsigned i = 0; i < c->property_slots; ++i) {
         struct x_property *p = &c->properties[i];
         if (p->window == id && p->name == name)
             return p;
         if (!p->window && !empty)
             empty = p;
     }
-    return create ? empty : NULL;
+    if (!create)
+        return NULL;
+    if (empty)
+        return empty;
+    if (c->property_slots == X_PROPERTIES)
+        return NULL;
+    return &c->properties[c->property_slots++];
 }
 
 static bool new_id(struct x_client *c, uint32_t id)
@@ -398,13 +428,15 @@ static unsigned after_span(struct pixel_span span, unsigned first, unsigned coun
     return next;
 }
 
-/* Find the first reusable gap among live backing bands and shape masks. */
+/* Find the first reusable gap among live backing bands, shapes and properties. */
 static struct pixel_span allocate_pixels(unsigned count)
 {
     unsigned first = 0;
     while (count <= pixel_capacity - first) {
         unsigned next = first;
         for (unsigned i = 0; i < X_CLIENTS; ++i) {
+            for (unsigned j = 0; j < clients[i].property_slots; ++j)
+                next = after_span(clients[i].properties[j].storage, first, count, next);
             for (unsigned j = 0; j < X_DRAWABLES; ++j) {
                 const struct x_drawable *d = &clients[i].drawables[j];
                 next = after_span(d->shape, first, count, next);
@@ -422,10 +454,33 @@ static struct pixel_span allocate_pixels(unsigned count)
     return (struct pixel_span){0, 0};
 }
 
+static uint8_t *property_bytes(const struct x_property *p)
+{
+    return (uint8_t *)(pixels + p->storage.first);
+}
+
+static bool reserve_property(struct x_property *p, unsigned bytes, unsigned preserve)
+{
+    if (bytes > X_PROPERTY_BYTES)
+        return false;
+    unsigned words = padded(bytes) / 4;
+    if (words > p->storage.count) {
+        struct pixel_span next = allocate_pixels(words);
+        if (!next.count)
+            return false;
+        if (preserve)
+            memcpy(pixels + next.first, property_bytes(p), preserve);
+        p->storage = next;
+    } else {
+        p->storage.count = words;
+    }
+    return true;
+}
+
 static struct x_drawable *create_drawable(struct x_client *c, uint32_t id,
                                           unsigned width, unsigned height)
 {
-    if (!width || !height || width > screen.width || height > screen.height)
+    if (!width || !height || width > SOLIN_DISPLAY_MAX_WIDTH || height > SOLIN_DISPLAY_MAX_HEIGHT)
         return NULL;
     for (unsigned i = 0; i < X_DRAWABLES; ++i) {
         struct x_drawable *d = &c->drawables[i];
@@ -447,11 +502,72 @@ static struct x_drawable *top_level(struct x_client *c, struct x_drawable *d)
     return d;
 }
 
+static struct rectangle clipped(const struct x_drawable *d, int x, int y,
+                                unsigned width, unsigned height)
+{
+    int right = x + (int)width, bottom = y + (int)height;
+    return (struct rectangle){
+        x < 0 ? 0 : x, y < 0 ? 0 : y,
+        right > (int)d->width ? (int)d->width : right,
+        bottom > (int)d->height ? (int)d->height : bottom,
+    };
+}
+
+static struct rectangle intersect(struct rectangle a, struct rectangle b)
+{
+    return (struct rectangle){
+        a.left > b.left ? a.left : b.left, a.top > b.top ? a.top : b.top,
+        a.right < b.right ? a.right : b.right, a.bottom < b.bottom ? a.bottom : b.bottom,
+    };
+}
+
+static bool empty_rectangle(struct rectangle r)
+{
+    return r.left >= r.right || r.top >= r.bottom;
+}
+
+static struct rectangle union_rectangle(struct rectangle a, struct rectangle b)
+{
+    if (empty_rectangle(a))
+        return b;
+    if (empty_rectangle(b))
+        return a;
+    return (struct rectangle){
+        a.left < b.left ? a.left : b.left, a.top < b.top ? a.top : b.top,
+        a.right > b.right ? a.right : b.right, a.bottom > b.bottom ? a.bottom : b.bottom,
+    };
+}
+
+static struct rectangle drawable_bounds(const struct x_drawable *d)
+{
+    return (struct rectangle){0, 0, d->width, d->height};
+}
+
 static void invalidate(struct x_client *c, struct x_drawable *d)
 {
     struct x_drawable *top = top_level(c, d);
     if (top)
-        top->dirty = true;
+        top->damage = drawable_bounds(top);
+}
+
+static void damage_region(struct x_client *c, struct x_drawable *d, struct rectangle rect, bool paint)
+{
+    while (d && d->mapped) {
+        rect = intersect(rect, drawable_bounds(d));
+        if (empty_rectangle(rect))
+            return;
+        if (d->parent == X_ROOT) {
+            d->damage = union_rectangle(d->damage, rect);
+            if (paint && !d->presented) {
+                d->painted = true;
+                d->painted_at = system_uptime_ms();
+            }
+            return;
+        }
+        int x = d->x + (int)d->border, y = d->y + (int)d->border;
+        rect = (struct rectangle){rect.left + x, rect.top + y, rect.right + x, rect.bottom + y};
+        d = window(c, d->parent);
+    }
 }
 
 static unsigned *pixel_row(const struct x_drawable *d, unsigned y)
@@ -489,6 +605,11 @@ static unsigned *allocate_band(struct x_drawable *d, unsigned y)
     return pixels + span.first + (y % X_PIXEL_ROWS) * d->width;
 }
 
+static int scale_offset(int offset, unsigned source, unsigned target)
+{
+    return source && source != target ? offset * (int)target / (int)source : offset;
+}
+
 static void position(struct x_client *c, struct x_drawable *d, int *x, int *y)
 {
     *x = *y = 0;
@@ -496,8 +617,8 @@ static void position(struct x_client *c, struct x_drawable *d, int *x, int *y)
         if (d->native) {
             struct solin_window_pointer p;
             if (window_get_pointer(d->native, &p) >= 0) {
-                pointer_x = p.x;
-                pointer_y = p.y;
+                pointer_x = p.origin_x + scale_offset(p.x - p.origin_x, d->native_size.width, d->width);
+                pointer_y = p.origin_y + scale_offset(p.y - p.origin_y, d->native_size.height, d->height);
                 pointer_buttons = p.buttons;
                 *x += p.origin_x;
                 *y += p.origin_y;
@@ -561,6 +682,8 @@ static void focus_event(struct x_client *c, struct x_drawable *d, unsigned kind,
 
 static void expose(struct x_client *c, struct x_drawable *d)
 {
+    if (!d->depth)
+        return;
     if (d->event_mask & X_MASK_EXPOSURE) {
         uint8_t *p = event(c, X_EXPOSE);
         if (p) {
@@ -652,50 +775,150 @@ static unsigned desktop_class(struct x_client *c, const struct x_drawable *d)
     };
     for (unsigned i = SOLIN_WINDOW_X11_EYES; i <= SOLIN_WINDOW_X11_EDIT; ++i) {
         size_t length = strlen(classes[i]) + 1;
-        if (p->length >= length && !memcmp(p->bytes, classes[i], length))
+        if (p->length >= length && !memcmp(property_bytes(p), classes[i], length))
             return i;
     }
     return 0;
+}
+
+static bool is_tooltip(struct x_client *c, const struct x_drawable *d)
+{
+    if (!d->override_redirect)
+        return false;
+    uint32_t type_atom = named_atom("_NET_WM_WINDOW_TYPE");
+    uint32_t tooltip_atom = named_atom("_NET_WM_WINDOW_TYPE_TOOLTIP");
+    const struct x_property *p = type_atom ? property(c, d->id, type_atom, false) : NULL;
+    if (!p || !tooltip_atom || p->type != X_ATOM || p->format != 32)
+        return false;
+    const uint8_t *bytes = property_bytes(p);
+    for (unsigned i = 0; i + 4 <= p->length; i += 4)
+        if (read32(c, bytes + i) == tooltip_atom)
+            return true;
+    return false;
+}
+
+static struct solin_window_position popup_position(struct x_client *c, const struct x_drawable *d,
+                                                    int x, int y)
+{
+    struct x_drawable *parent = window(c, d->popup_for);
+    if (parent) {
+        int left, top;
+        position(c, parent, &left, &top);
+        x = left + scale_offset(x - left, parent->width, parent->native_size.width);
+        y = top + scale_offset(y - top, parent->height, parent->native_size.height);
+    }
+    return (struct solin_window_position){x, y};
+}
+
+static void open_popup(struct x_client *c, struct x_drawable *d)
+{
+    uint32_t transient_atom = named_atom("WM_TRANSIENT_FOR");
+    const struct x_property *p = transient_atom ? property(c, d->id, transient_atom, false) : NULL;
+    struct x_drawable *parent = NULL;
+    if (p && p->format == 32 && p->length == 4)
+        parent = top_level(c, window(c, read32(c, property_bytes(p))));
+    if (!parent || !parent->native || parent->popup)
+        parent = top_level(c, window(c, desktop_focus));
+    if (!parent || !parent->native || parent->popup)
+        return;
+    d->popup_for = parent->id;
+    struct solin_window_open request = {.width = d->width, .height = d->height};
+    struct solin_window_popup popup = {
+        .position = popup_position(c, d, d->x, d->y),
+        .flags = is_tooltip(c, d) ? SOLIN_POPUP_POINTER_PASSTHROUGH : 0,
+    };
+    long native = window_call(SOLIN_WINDOW_OPEN_POPUP, parent->native, (unsigned long)&request,
+                              (unsigned long)&popup);
+    if (native > 0)
+        d->native = native;
+}
+
+static struct solin_display_size fit_window(unsigned width, unsigned height)
+{
+    const unsigned max_width = screen.width - 2;
+    if (width > max_width) {
+        height = (height * max_width + width - 1) / width;
+        width = max_width;
+    }
+    if (height > screen.height) {
+        width = (width * screen.height + height - 1) / height;
+        height = screen.height;
+    }
+    return (struct solin_display_size){width, height};
+}
+
+static struct solin_display_size size_hints(struct x_client *c, const struct x_drawable *d,
+                                           unsigned width, unsigned height,
+                                           struct solin_display_size fit)
+{
+    unsigned min_width = width < 64 ? width : 64;
+    unsigned min_height = height < 32 ? height : 32;
+    const struct x_property *hints = property(c, d->id, X_WM_NORMAL_HINTS, false);
+    if (hints && hints->type == X_WM_SIZE_HINTS && hints->format == 32 && hints->length >= 36) {
+        const uint8_t *bytes = property_bytes(hints);
+        unsigned flags = read32(c, bytes);
+        if (flags & (1u << 4)) { /* PMinSize */
+            unsigned hint_width = read32(c, bytes + 20);
+            unsigned hint_height = read32(c, bytes + 24);
+            if (hint_width && hint_width <= width)
+                min_width = hint_width;
+            if (hint_height && hint_height <= height)
+                min_height = hint_height;
+        }
+        if ((flags & (3u << 4)) == (3u << 4) &&
+            read32(c, bytes + 20) == width && read32(c, bytes + 24) == height &&
+            read32(c, bytes + 28) == width && read32(c, bytes + 32) == height)
+            min_width = min_height = 0;
+    }
+    return (struct solin_display_size){
+        min_width > fit.width ? fit.width : min_width,
+        min_height > fit.height ? fit.height : min_height,
+    };
+}
+
+static long open_toplevel(struct x_client *c, struct x_drawable *d)
+{
+    struct solin_display_size fit = fit_window(d->width, d->height);
+    struct solin_window_open request = {.width = fit.width, .height = fit.height, .title = "X11"};
+    const struct x_property *p = property(c, d->id, X_WM_NAME, false);
+    if (p && p->format == 8 && p->length && p->type == X_STRING) {
+        const uint8_t *bytes = property_bytes(p);
+        unsigned size = p->length < sizeof(request.title) ? p->length : sizeof(request.title) - 1;
+        for (unsigned i = 0; i < size; ++i)
+            request.title[i] = bytes[i] >= ' ' && bytes[i] <= '~' ? bytes[i] : '?';
+        request.title[size] = 0;
+    }
+    struct solin_display_size minimum = size_hints(c, d, d->width, d->height, fit);
+    unsigned tag = desktop_class(c, d);
+    unsigned long hint = minimum.width && minimum.height ? (unsigned long)&minimum : 0;
+    long native = window_call(SOLIN_WINDOW_OPEN_STAGED, tag, (unsigned long)&request, hint);
+    if (native == SOLIN_DISPLAY_INVALID)
+        native = window_call(SOLIN_WINDOW_OPEN, tag, (unsigned long)&request, hint);
+    if (native > 0)
+        d->native_size = fit;
+    return native;
 }
 
 static bool map_window(struct x_client *c, struct x_drawable *d)
 {
     if (d->mapped)
         return true;
-    if (d->parent == X_ROOT) {
-        char title[32] = "X11";
-        const struct x_property *p = property(c, d->id, X_WM_NAME, false);
-        if (p && p->format == 8 && p->length && p->type == X_STRING) {
-            unsigned size = p->length < sizeof(title) ? p->length : sizeof(title) - 1;
-            for (unsigned i = 0; i < size; ++i)
-                title[i] = p->bytes[i] >= ' ' && p->bytes[i] <= '~' ? p->bytes[i] : '?';
-            title[size] = 0;
+    if (d->parent == X_ROOT && d->depth) {
+        d->popup = d->override_redirect;
+        if (d->popup) {
+            open_popup(c, d);
+        } else {
+            long native = open_toplevel(c, d);
+            if (native <= 0)
+                return false;
+            d->native = native;
         }
-        unsigned min_width = d->width < 64 ? d->width : 64;
-        unsigned min_height = d->height < 32 ? d->height : 32;
-        const struct x_property *hints = property(c, d->id, X_WM_NORMAL_HINTS, false);
-        if (hints && hints->type == X_WM_SIZE_HINTS && hints->format == 32 && hints->length >= 36) {
-            unsigned flags = read32(c, hints->bytes);
-            if (flags & (1u << 4)) { /* PMinSize */
-                unsigned width = read32(c, hints->bytes + 20);
-                unsigned height = read32(c, hints->bytes + 24);
-                if (width && width <= d->width)
-                    min_width = width;
-                if (height && height <= d->height)
-                    min_height = height;
-            }
-            if ((flags & (3u << 4)) == (3u << 4) &&
-                read32(c, hints->bytes + 20) == d->width && read32(c, hints->bytes + 24) == d->height &&
-                read32(c, hints->bytes + 28) == d->width && read32(c, hints->bytes + 32) == d->height)
-                min_width = min_height = 0;
-        }
-        long native = window_open_tagged(d->width, d->height, min_width, min_height, title,
-                                         desktop_class(c, d));
-        if (native <= 0)
-            return false;
-        d->native = native;
     }
     d->mapped = true;
+    if (d->native) {
+        d->mapped_at = system_uptime_ms();
+        d->painted = d->presented = false;
+    }
     invalidate(c, d);
     structure_event(c, d, X_MAP_NOTIFY);
     if (mapped(c, d))
@@ -710,10 +933,17 @@ static void unmap_window(struct x_client *c, struct x_drawable *d)
     if (d->native) {
         window_close(d->native);
         d->native = 0;
+        d->native_size = (struct solin_display_size){0};
     }
     if (desktop_focus == d->id)
         desktop_focus = 0;
+    if (c->pointer_window == d->id)
+        c->pointer_window = 0;
     d->mapped = false;
+    if (pointer_owner == c && !mapped(c, window(c, c->pointer_grab.window)))
+        pointer_owner = NULL;
+    if (keyboard_owner == c && !mapped(c, window(c, c->keyboard_grab)))
+        keyboard_owner = NULL;
     struct x_drawable *focused = window(c, c->focus);
     if (focused && !mapped(c, focused)) {
         focus_event(c, focused, X_FOCUS_OUT, 3); /* NotifyNonlinear */
@@ -733,6 +963,8 @@ static unsigned reparent_window(const struct x_request *r, struct x_drawable *d)
         return X_BAD_MATCH;
     if (parent_id != X_ROOT && !parent)
         return X_BAD_WINDOW;
+    if (d->depth && parent && !parent->depth)
+        return X_BAD_MATCH;
     for (struct x_drawable *ancestor = parent; ancestor; ancestor = window(c, ancestor->parent))
         if (ancestor == d)
             return X_BAD_MATCH;
@@ -774,38 +1006,14 @@ static void destroy_window(struct x_client *c, struct x_drawable *d)
     for (unsigned i = 0; i < X_DRAWABLES; ++i)
         if (c->drawables[i].parent == d->id)
             destroy_window(c, &c->drawables[i]);
-    for (unsigned i = 0; i < X_PROPERTIES; ++i)
+    for (unsigned i = 0; i < c->property_slots; ++i)
         if (c->properties[i].window == d->id)
-            c->properties[i].window = 0;
+            c->properties[i] = (struct x_property){0};
     for (unsigned i = 0; i < X_BUTTON_GRABS; ++i)
         if (c->button_grabs[i].window == d->id)
             c->button_grabs[i].window = 0;
     structure_event(c, d, X_DESTROY_NOTIFY);
     memset(d, 0, sizeof(*d));
-}
-
-static struct rectangle clipped(const struct x_drawable *d, int x, int y,
-                                unsigned width, unsigned height)
-{
-    int right = x + (int)width, bottom = y + (int)height;
-    return (struct rectangle){
-        x < 0 ? 0 : x, y < 0 ? 0 : y,
-        right > (int)d->width ? (int)d->width : right,
-        bottom > (int)d->height ? (int)d->height : bottom,
-    };
-}
-
-static struct rectangle intersect(struct rectangle a, struct rectangle b)
-{
-    return (struct rectangle){
-        a.left > b.left ? a.left : b.left, a.top > b.top ? a.top : b.top,
-        a.right < b.right ? a.right : b.right, a.bottom < b.bottom ? a.bottom : b.bottom,
-    };
-}
-
-static bool empty_rectangle(struct rectangle r)
-{
-    return r.left >= r.right || r.top >= r.bottom;
 }
 
 static void put_pixel(struct x_drawable *d, const struct x_gc *gc,
@@ -1113,23 +1321,30 @@ static unsigned create_window(const struct x_request *r)
     uint32_t id = req32(r, 4), parent = req32(r, 8), visual = req32(r, 24);
     uint32_t mask = req32(r, 28);
     struct x_drawable *ancestor = window(c, parent);
+    unsigned class = req16(r, 22), border = req16(r, 20);
     if (!value_list(r, 32, mask) || (mask & ~0x7fffu))
         return X_BAD_LENGTH;
     if (!new_id(c, id))
         return X_BAD_ID;
     if (!ancestor && parent != X_ROOT)
         return X_BAD_WINDOW;
-    if ((r->detail && r->detail != 24) || req16(r, 22) > 1 ||
-        (visual && visual != X_VISUAL))
+    if (class == X_COPY_FROM_PARENT)
+        class = ancestor && !ancestor->depth ? X_INPUT_ONLY : X_INPUT_OUTPUT;
+    if (class > X_INPUT_ONLY)
+        return X_BAD_VALUE;
+    if (visual && visual != X_VISUAL)
+        return X_BAD_MATCH;
+    if (class == X_INPUT_ONLY ? r->detail || border || (mask & ~X_INPUT_ONLY_ATTRIBUTES)
+                              : (r->detail && r->detail != 24) || (ancestor && !ancestor->depth))
         return X_BAD_MATCH;
     struct x_drawable *d = create_drawable(c, id, req16(r, 16), req16(r, 18));
     if (!d)
         return X_BAD_ALLOC;
     d->x = req_position(r, 12);
     d->y = req_position(r, 14);
-    d->border = req16(r, 20);
+    d->border = border;
     d->parent = parent;
-    d->depth = 24;
+    d->depth = class == X_INPUT_ONLY ? 0 : 24;
     window_values(r, d, 32, mask);
     d->uniform = d->background;
     return 0;
@@ -1172,12 +1387,12 @@ static unsigned change_property(const struct x_request *r, struct x_drawable *d)
     unsigned size = count * unit, prior = !r->detail || !p->window ? 0 : p->length;
     if (prior && (p->type != type || p->format != format))
         return X_BAD_MATCH;
-    if (size + prior > sizeof(p->bytes))
+    if (!reserve_property(p, size + prior, prior))
         return X_BAD_ALLOC;
+    uint8_t *bytes = property_bytes(p);
     if (prior && r->detail == 1)
-        memmove(p->bytes + size, p->bytes, prior);
-    uint8_t *bytes = p->bytes + (r->detail == 2 ? prior : 0);
-    change_byte_order(owner, bytes, c, r->bytes + 24, format, size);
+        memmove(bytes + size, bytes, prior);
+    change_byte_order(owner, bytes + (r->detail == 2 ? prior : 0), c, r->bytes + 24, format, size);
     p->window = id;
     p->name = atom;
     p->type = type;
@@ -1214,20 +1429,40 @@ static unsigned get_property(const struct x_request *r, struct x_drawable *d)
     unsigned size = length - offset;
     if (size > limit)
         size = limit;
+    if (size > X_REPLY_BYTES - 32)
+        size = X_REPLY_BYTES - 32;
+    if (32 + padded(size) > sizeof(c->output) - c->output_length)
+        return X_DEFER_REPLY;
     unsigned after = length - offset - size;
     uint8_t *p = reply(c, property_value->format, size);
     if (p) {
         write32(c, p + 8, property_value->type);
         write32(c, p + 12, after);
         write32(c, p + 16, size / (property_value->format / 8));
-        change_byte_order(c, p + 32, owner, property_value->bytes + offset,
+        change_byte_order(c, p + 32, owner, property_bytes(property_value) + offset,
                           property_value->format, size);
     }
     if (r->detail && !after) {
-        property_value->window = 0;
+        *property_value = (struct x_property){0};
         property_event(owner, d, atom, 1);
     }
     return 0;
+}
+
+static void copy_image_row(struct x_drawable *d, const uint8_t *source,
+                           unsigned y, unsigned left, unsigned right)
+{
+    unsigned *dest = pixel_row(d, y);
+    for (unsigned x = left; x < right; ++x, source += 4) {
+        unsigned value = source[0] | (source[1] << 8) | (source[2] << 16);
+        if (!dest && value != d->uniform) {
+            dest = allocate_band(d, y);
+            if (!dest)
+                return;
+        }
+        if (dest)
+            dest[x] = value;
+    }
 }
 
 static unsigned put_image(const struct x_request *r, struct x_drawable *d,
@@ -1245,8 +1480,16 @@ static unsigned put_image(const struct x_request *r, struct x_drawable *d,
     if ((uint64_t)stride * height != r->length - 24)
         return X_BAD_LENGTH;
     struct rectangle clip = clipped(d, x, y, width, height);
-    for (int py = clip.top; py < clip.bottom; ++py) {
+    if (empty_rectangle(clip))
+        return 0;
+    bool copy = !bitmap && gc->function == 3 && (gc->plane_mask & 0xffffffu) == 0xffffffu &&
+                !gc->clip_set && !d->clip_shape.count;
+    for (int py = clip.top; py < clip.bottom && !backing_failed; ++py) {
         const uint8_t *row = r->bytes + 24 + (py - y) * stride;
+        if (copy) {
+            copy_image_row(d, row + (clip.left - x) * 4, py, clip.left, clip.right);
+            continue;
+        }
         for (int px = clip.left; px < clip.right; ++px) {
             unsigned column = px - x, value;
             if (bitmap) {
@@ -1259,6 +1502,50 @@ static unsigned put_image(const struct x_request *r, struct x_drawable *d,
                 value = source[0] | (source[1] << 8) | (source[2] << 16);
             }
             put_pixel(d, gc, px, py, value);
+        }
+    }
+    damage_region(r->client, d, clip, true);
+    return backing_failed ? X_BAD_ALLOC : 0;
+}
+
+static unsigned get_image(const struct x_request *r, const struct x_drawable *d)
+{
+    if (r->length != 20)
+        return X_BAD_LENGTH;
+    if (r->detail != 2) /* ZPixmap */
+        return X_BAD_VALUE;
+    if (!d)
+        return X_BAD_DRAWABLE;
+
+    int x = req_position(r, 8), y = req_position(r, 10);
+    unsigned width = req16(r, 12), height = req16(r, 14);
+    if (x < 0 || y < 0 || !width || !height || x + width > d->width || y + height > d->height)
+        return X_BAD_MATCH;
+
+    bool bitmap = d->depth == 1;
+    unsigned stride = bitmap ? ((width + 31) / 32) * 4 : width * 4;
+    unsigned bytes = stride * height;
+    struct x_client *c = r->client;
+    if (bytes > sizeof(c->output) - 32)
+        return X_BAD_ALLOC;
+    if (bytes + 32 > sizeof(c->output) - c->output_length)
+        return X_DEFER_REPLY;
+
+    uint8_t *p = reply(c, d->depth, bytes);
+    write32(c, p + 8, d->parent ? X_VISUAL : 0);
+    unsigned mask = req32(r, 16);
+    for (unsigned row = 0; row < height; ++row) {
+        uint8_t *dest = p + 32 + row * stride;
+        for (unsigned col = 0; col < width; ++col) {
+            unsigned color = drawable_pixel(d, x + col, y + row) & mask;
+            if (bitmap) {
+                dest[col / 8] |= (color & 1u) << (col % 8);
+            } else {
+                /* Image bytes use the LSB-first order advertised in setup. */
+                dest[col * 4] = color;
+                dest[col * 4 + 1] = color >> 8;
+                dest[col * 4 + 2] = color >> 16;
+            }
         }
     }
     return 0;
@@ -1324,7 +1611,10 @@ static const uint8_t minimum_lengths[128] = {
     [X_DELETE_PROPERTY] = 12, [X_GET_PROPERTY] = 24,
     [X_SET_SELECTION_OWNER] = 16, [X_GET_SELECTION_OWNER] = 8, [X_CONVERT_SELECTION] = 24,
     [X_SEND_EVENT] = 44, [X_GRAB_BUTTON] = 24,
-    [X_UNGRAB_BUTTON] = 12, [X_QUERY_POINTER] = 8,
+    [X_GRAB_POINTER] = 24, [X_UNGRAB_POINTER] = 8,
+    [X_UNGRAB_BUTTON] = 12, [X_CHANGE_ACTIVE_POINTER_GRAB] = 16,
+    [X_GRAB_KEYBOARD] = 16, [X_UNGRAB_KEYBOARD] = 8, [X_ALLOW_EVENTS] = 8, [X_QUERY_POINTER] = 8,
+    [X_GRAB_SERVER] = 4, [X_UNGRAB_SERVER] = 4,
     [X_TRANSLATE_COORDINATES] = 16, [X_SET_INPUT_FOCUS] = 12,
     [X_GET_INPUT_FOCUS] = 4, [X_QUERY_KEYMAP] = 4,
     [X_OPEN_FONT] = 12, [X_CLOSE_FONT] = 8, [X_QUERY_FONT] = 8,
@@ -1332,7 +1622,7 @@ static const uint8_t minimum_lengths[128] = {
     [X_CREATE_PIXMAP] = 16, [X_FREE_PIXMAP] = 8, [X_CREATE_GC] = 16,
     [X_CHANGE_GC] = 12, [X_SET_CLIP_RECTANGLES] = 12, [X_FREE_GC] = 8,
     [X_CLEAR_AREA] = 16, [X_COPY_AREA] = 28, [X_COPY_PLANE] = 32,
-    [X_POLY_FILL_RECTANGLE] = 12, [X_POLY_FILL_ARC] = 12, [X_PUT_IMAGE] = 24,
+    [X_POLY_FILL_RECTANGLE] = 12, [X_POLY_FILL_ARC] = 12, [X_PUT_IMAGE] = 24, [X_GET_IMAGE] = 20,
     [X_POLY_LINE] = 12, [X_POLY_SEGMENT] = 12, [X_POLY_RECTANGLE] = 12,
     [X_POLY_TEXT8] = 16, [X_POLY_TEXT16] = 16, [X_IMAGE_TEXT8] = 16, [X_IMAGE_TEXT16] = 16,
     [X_ALLOC_COLOR] = 16, [X_ALLOC_NAMED_COLOR] = 12, [X_QUERY_COLORS] = 8,
@@ -1371,7 +1661,9 @@ static unsigned configure_window(const struct x_request *r, struct x_drawable *d
     }
     if (!width || !height || mode > 4)
         return X_BAD_VALUE;
-    if (width > screen.width || height > screen.height)
+    if (!d->depth && (mask & (1u << 4)))
+        return X_BAD_MATCH;
+    if (width > SOLIN_DISPLAY_MAX_WIDTH || height > SOLIN_DISPLAY_MAX_HEIGHT)
         return X_BAD_ALLOC;
     if (mask & (1u << 5)) {
         const struct x_drawable *neighbor = window(c, sibling);
@@ -1380,10 +1672,26 @@ static unsigned configure_window(const struct x_request *r, struct x_drawable *d
         if (neighbor == d || neighbor->parent != d->parent || !(mask & (1u << 6)))
             return X_BAD_MATCH;
     }
-    if (d->native) {
-        /* Managed top-level geometry comes from the desktop. */
+    if (d->native && !d->popup) {
+        if (width != d->width || height != d->height) {
+            struct solin_display_size fit = fit_window(width, height);
+            struct solin_window_configuration request = {fit, size_hints(c, d, width, height, fit)};
+            if (window_call(SOLIN_WINDOW_CONFIGURE, d->native, (unsigned long)&request, 0) < 0)
+                return X_BAD_ALLOC;
+            d->native_size = fit;
+            configure_size(c, d, width, height);
+            d->mapped_at = system_uptime_ms();
+            d->painted = d->presented = false;
+            expose(c, d);
+        }
         configure_event(c, d, 0);
         return 0;
+    }
+    if (d->native) {
+        struct solin_window_geometry geometry = {popup_position(c, d, x, y), {width, height}};
+        if (window_call(SOLIN_WINDOW_POPUP_GEOMETRY, d->native,
+                        (unsigned long)&geometry, 0) < 0)
+            return X_BAD_ALLOC;
     }
     if ((mask & (1u << 6)) && !sibling && mode == 0)
         d->order = ++order;
@@ -1424,6 +1732,66 @@ static unsigned grab_button(const struct x_request *r, uint32_t id)
     return 0;
 }
 
+static unsigned grab_input(const struct x_request *r)
+{
+    struct x_client *c = r->client;
+    if (r->length != minimum_lengths[r->op])
+        return X_BAD_LENGTH;
+    if (r->op == X_ALLOW_EVENTS)
+        return r->detail <= 7 ? 0 : X_BAD_VALUE;
+
+    bool keyboard = r->op == X_GRAB_KEYBOARD || r->op == X_UNGRAB_KEYBOARD;
+    struct x_client **owner = keyboard ? &keyboard_owner : &pointer_owner;
+    if (r->op == X_UNGRAB_POINTER || r->op == X_UNGRAB_KEYBOARD) {
+        if (*owner == c)
+            *owner = NULL;
+        return 0;
+    }
+
+    uint32_t cursor_id = keyboard ? 0 : req32(r, r->op == X_GRAB_POINTER ? 16 : 4);
+    if (cursor_id && !cursor(c, cursor_id))
+        return X_BAD_CURSOR;
+    if (r->op == X_CHANGE_ACTIVE_POINTER_GRAB) {
+        if (pointer_owner == c)
+            c->pointer_grab.event_mask = req16(r, 12);
+        return 0;
+    }
+
+    uint32_t id = req32(r, 4);
+    struct x_drawable *d = window(c, id);
+    if (!d && id != X_ROOT)
+        return X_BAD_WINDOW;
+    unsigned modes = keyboard ? 12 : 10;
+    unsigned pointer_mode = r->bytes[modes], keyboard_mode = r->bytes[modes + 1];
+    if (r->detail > 1 || pointer_mode > 1 || keyboard_mode > 1)
+        return X_BAD_VALUE;
+
+    enum { GRAB_SUCCESS, GRAB_ALREADY_HELD, GRAB_INVALID_TIME, GRAB_NOT_VIEWABLE, GRAB_FROZEN };
+    unsigned status = GRAB_SUCCESS;
+    uint32_t time = req32(r, keyboard ? 8 : 20);
+    if (*owner && *owner != c)
+        status = GRAB_ALREADY_HELD;
+    else if (!mapped(c, d) || (!keyboard && req32(r, 12)))
+        status = GRAB_NOT_VIEWABLE;
+    else if (time && (int32_t)(time - system_uptime_ms()) > 0)
+        status = GRAB_INVALID_TIME;
+    else if (!pointer_mode || !keyboard_mode)
+        status = GRAB_FROZEN; /* The desktop supports asynchronous grabs. */
+    if (status == GRAB_SUCCESS) {
+        *owner = c;
+        if (keyboard) {
+            c->keyboard_grab = id;
+            c->keyboard_owner_events = r->detail;
+        } else {
+            c->pointer_grab = (struct x_button_grab){
+                .window = id, .event_mask = req16(r, 8), .owner_events = r->detail,
+            };
+        }
+    }
+    reply(c, status, 0);
+    return 0;
+}
+
 static unsigned window_request(const struct x_request *r)
 {
     struct x_client *c = r->client;
@@ -1441,21 +1809,27 @@ static unsigned window_request(const struct x_request *r)
         r->length != minimum_lengths[r->op])
         return X_BAD_LENGTH;
     switch (r->op) {
-    case X_CHANGE_WINDOW_ATTRIBUTES:
-        if (!value_list(r, 12, req32(r, 8)))
+    case X_CHANGE_WINDOW_ATTRIBUTES: {
+        uint32_t mask = req32(r, 8);
+        if (!value_list(r, 12, mask))
             return X_BAD_LENGTH;
-        if (d)
-            window_values(r, d, 12, req32(r, 8));
+        if (d) {
+            if (!d->depth && (mask & ~X_INPUT_ONLY_ATTRIBUTES))
+                return X_BAD_MATCH;
+            window_values(r, d, 12, mask);
+        }
         return 0;
+    }
     case X_GET_WINDOW_ATTRIBUTES: {
         uint8_t *p = reply(c, 0, 12);
         if (p) {
             write32(c, p + 8, X_VISUAL);
-            write16(c, p + 12, 1); /* InputOutput */
+            bool input_only = d && !d->depth;
+            write16(c, p + 12, input_only ? X_INPUT_ONLY : X_INPUT_OUTPUT);
             write32(c, p + 16, 0xffffffu);
-            p[24] = 1; /* mapInstalled */
+            p[24] = !input_only; /* mapInstalled */
             p[25] = !d || mapped(c, d) ? 2 : d->mapped ? 1 : 0;
-            write32(c, p + 28, X_COLORMAP);
+            write32(c, p + 28, input_only ? 0 : X_COLORMAP);
             if (d) {
                 write32(c, p + 32, d->event_mask);
                 write32(c, p + 36, d->event_mask);
@@ -1516,7 +1890,7 @@ static unsigned window_request(const struct x_request *r)
         struct x_client *owner = d ? client_for_window(id) : c;
         struct x_property *p = property(owner, id, atom, false);
         if (p) {
-            p->window = 0;
+            *p = (struct x_property){0};
             property_event(owner, d, atom, 1);
         }
         return 0;
@@ -1610,12 +1984,14 @@ static unsigned fill_rectangles(const struct x_request *r, struct x_drawable *d,
     uint32_t mask = (1u << d->depth) - 1;
     uint32_t color = gc->foreground & mask;
     bool solid_copy = gc->function == 3 && (gc->plane_mask & mask) == mask;
+    struct rectangle damage = {0};
     for (unsigned off = 12; off < r->length; off += 8) {
         int x = req_position(r, off), y = req_position(r, off + 2);
         unsigned width = req16(r, off + 4), height = req16(r, off + 6);
         struct rectangle rect = clipped(d, x, y, width, height);
         if (empty_rectangle(rect) || (solid_copy && !d->pixel_bands && d->uniform == color))
             continue;
+        damage = union_rectangle(damage, rect);
         if (solid_copy && !gc->clip_set && !d->clip_shape.count && !rect.left && !rect.top &&
             rect.right == (int)d->width && rect.bottom == (int)d->height) {
             d->pixel_bands = 0;
@@ -1624,9 +2000,10 @@ static unsigned fill_rectangles(const struct x_request *r, struct x_drawable *d,
         }
         fill_rectangle(d, gc, x, y, width, height);
         if (backing_failed)
-            return X_BAD_ALLOC;
+            break;
     }
-    return 0;
+    damage_region(r->client, d, damage, true);
+    return backing_failed ? X_BAD_ALLOC : 0;
 }
 
 static unsigned graphics_request(const struct x_request *r)
@@ -1636,7 +2013,11 @@ static unsigned graphics_request(const struct x_request *r)
     uint32_t id = req32(r, 4);
     struct x_drawable *d = drawable(c, id);
     unsigned depth = d ? d->depth : 24;
+    if (d && !depth && r->op != X_GET_GEOMETRY)
+        return r->op == X_CLEAR_AREA ? X_BAD_MATCH : X_BAD_DRAWABLE;
     switch (r->op) {
+    case X_GET_IMAGE:
+        return get_image(r, d);
     case X_GET_GEOMETRY: {
         if (r->length != 8)
             return X_BAD_LENGTH;
@@ -1657,7 +2038,8 @@ static unsigned graphics_request(const struct x_request *r)
         if (r->length != 16)
             return X_BAD_LENGTH;
         uint32_t reference = req32(r, 8);
-        if (reference != X_ROOT && !drawable(c, reference))
+        struct x_drawable *parent = drawable(c, reference);
+        if (reference != X_ROOT && (!parent || !parent->depth))
             return X_BAD_DRAWABLE;
         if (!new_id(c, id))
             return X_BAD_ID;
@@ -1683,7 +2065,7 @@ static unsigned graphics_request(const struct x_request *r)
         if (!new_id(c, id))
             return X_BAD_ID;
         d = drawable(c, reference);
-        if (reference != X_ROOT && !d)
+        if (reference != X_ROOT && (!d || !d->depth))
             return X_BAD_DRAWABLE;
         for (unsigned i = 0; i < X_GCS; ++i) {
             struct x_gc *gc = &c->gcs[i];
@@ -1758,7 +2140,7 @@ static unsigned graphics_request(const struct x_request *r)
         } else if (d->pixel_bands || d->uniform != d->background) {
             fill_rectangle(d, &gc, x, y, width, height);
         }
-        invalidate(c, d);
+        damage_region(c, d, clipped(d, x, y, width, height), false);
         if (backing_failed)
             return X_BAD_ALLOC;
         if (r->detail && mapped(c, d))
@@ -1772,7 +2154,7 @@ static unsigned graphics_request(const struct x_request *r)
         uint32_t plane = copy_plane ? req32(r, 28) : 0;
         struct x_drawable *dest = drawable(c, req32(r, 8));
         struct x_gc *gc = graphics_context(c, req32(r, 12));
-        if (!d || !dest)
+        if (!d || !dest || !dest->depth)
             return X_BAD_DRAWABLE;
         if (!gc)
             return X_BAD_GC;
@@ -1797,7 +2179,7 @@ static unsigned graphics_request(const struct x_request *r)
                 }
             }
         }
-        invalidate(c, dest);
+        damage_region(c, dest, rect, true);
         if (backing_failed)
             return X_BAD_ALLOC;
         if (gc->graphics_exposures) {
@@ -1818,21 +2200,16 @@ static unsigned graphics_request(const struct x_request *r)
             return X_BAD_GC;
         if (gc->depth != d->depth)
             return X_BAD_MATCH;
-        if (r->op == X_POLY_FILL_RECTANGLE) {
-            unsigned error = fill_rectangles(r, d, gc);
-            invalidate(c, d);
-            return error;
-        }
+        if (r->op == X_POLY_FILL_RECTANGLE)
+            return fill_rectangles(r, d, gc);
+        if (r->op == X_PUT_IMAGE)
+            return put_image(r, d, gc);
         if (r->op >= X_POLY_LINE && r->op <= X_POLY_RECTANGLE) {
             unsigned error = outlines(r, d, gc);
             if (error)
                 return error;
         } else if (r->op >= X_POLY_TEXT8 && r->op <= X_IMAGE_TEXT16) {
             unsigned error = text_request(r, d, gc);
-            if (error)
-                return error;
-        } else if (r->op == X_PUT_IMAGE) {
-            unsigned error = put_image(r, d, gc);
             if (error)
                 return error;
         } else {
@@ -1849,7 +2226,7 @@ static unsigned graphics_request(const struct x_request *r)
                 fill_ellipse(d, gc, x, y, width, height);
             }
         }
-        invalidate(c, d);
+        damage_region(c, d, drawable_bounds(d), true);
         return backing_failed ? X_BAD_ALLOC : 0;
     }
     default:
@@ -2047,6 +2424,12 @@ static unsigned server_request(const struct x_request *r)
     }
     case X_QUERY_KEYMAP: case X_GET_KEYBOARD_MAPPING: case X_GET_MODIFIER_MAPPING:
         return keymap_request(r);
+    case X_GRAB_SERVER:
+    case X_UNGRAB_SERVER:
+        if (r->length != 4)
+            return X_BAD_LENGTH;
+        server_grab = r->op == X_GRAB_SERVER ? c : NULL;
+        return 0;
     case X_NO_OPERATION:
         return 0;
     default:
@@ -2066,6 +2449,10 @@ static unsigned dispatch(const struct x_request *r)
         return create_window(r);
     if (r->op >= X_SET_SELECTION_OWNER && r->op <= X_SEND_EVENT)
         return selection_request(r, minimum_lengths[r->op]);
+    if (r->op == X_GRAB_POINTER || r->op == X_UNGRAB_POINTER ||
+        (r->op >= X_CHANGE_ACTIVE_POINTER_GRAB && r->op <= X_UNGRAB_KEYBOARD) ||
+        r->op == X_ALLOW_EVENTS)
+        return grab_input(r);
     if ((r->op >= X_CHANGE_WINDOW_ATTRIBUTES && r->op <= X_UNMAP_WINDOW) ||
         r->op == X_CONFIGURE_WINDOW ||
         r->op == X_QUERY_TREE || (r->op >= X_CHANGE_PROPERTY && r->op <= X_GET_PROPERTY) ||
@@ -2148,7 +2535,7 @@ static unsigned consume_setup(struct x_client *c)
     }
     c->big = p[0] == 'B';
     unsigned length = 12 + padded(read16(c, p + 6)) + padded(read16(c, p + 8));
-    if (length > sizeof(c->input)) {
+    if (length > X_WIRE_BYTES) {
         c->failed = true;
         return 0;
     }
@@ -2171,7 +2558,7 @@ static unsigned consume_setup(struct x_client *c)
     return length;
 }
 
-static void consume_requests(struct x_client *c)
+static bool consume_requests(struct x_client *c)
 {
     unsigned offset = c->setup ? 0 : consume_setup(c);
     for (unsigned n = 0; n < 48 && c->setup && !c->failed && !c->closing &&
@@ -2191,6 +2578,10 @@ static void consume_requests(struct x_client *c)
         ++c->sequence;
         struct x_request r = {c, p, p[0], p[1], length};
         unsigned error = dispatch(&r);
+        if (error == X_DEFER_REPLY) {
+            --c->sequence;
+            break;
+        }
         if (error)
             request_error(&r, error, length >= 8 ? req32(&r, 4) : 0);
         offset += length;
@@ -2199,17 +2590,23 @@ static void consume_requests(struct x_client *c)
         c->input_length -= offset;
         memmove(c->input, c->input + offset, c->input_length);
     }
+    return offset != 0;
 }
 
 static void compose_window(struct x_client *c, struct x_drawable *d, int x, int y,
-                           struct rectangle clip, unsigned stride, unsigned first_row)
+                           struct rectangle clip, unsigned *out, unsigned stride, unsigned first_row)
 {
     clip = intersect(clip, (struct rectangle){x, y, x + (int)d->width, y + (int)d->height});
     if (empty_rectangle(clip))
         return;
     for (int row = clip.top; row < clip.bottom; ++row) {
         const unsigned *source = pixel_row(d, row - y);
-        unsigned *destination = tile + (row - first_row) * stride;
+        unsigned *destination = out + (row - first_row) * stride;
+        if (source && !d->shape.count && !d->clip_shape.count) {
+            memcpy(destination + clip.left, source + (clip.left - x),
+                   (clip.right - clip.left) * sizeof(*tile));
+            continue;
+        }
         for (int col = clip.left; col < clip.right; ++col) {
             unsigned index = (row - y) * d->width + col - x;
             if (!d->shape.count || pixels[d->shape.first + index]) {
@@ -2223,7 +2620,8 @@ static void compose_window(struct x_client *c, struct x_drawable *d, int x, int 
         struct x_drawable *child = NULL;
         for (unsigned i = 0; i < X_DRAWABLES; ++i) {
             struct x_drawable *candidate = &c->drawables[i];
-            if (candidate->mapped && candidate->parent == d->id && candidate->order > previous &&
+            if (candidate->mapped && candidate->depth && candidate->parent == d->id &&
+                candidate->order > previous &&
                 (!child || candidate->order < child->order))
                 child = candidate;
         }
@@ -2235,41 +2633,135 @@ static void compose_window(struct x_client *c, struct x_drawable *d, int x, int 
                                       cy + (int)child->height + 2 * border};
             outer = intersect(clip, outer);
             for (int row = outer.top; row < outer.bottom; ++row) {
-                unsigned *destination = tile + (row - first_row) * stride;
+                unsigned *destination = out + (row - first_row) * stride;
                 for (int col = outer.left; col < outer.right; ++col)
                     if (col < cx + border || col >= cx + border + (int)child->width ||
                         row < cy + border || row >= cy + border + (int)child->height)
                         destination[col] = child->border_color;
             }
         }
-        compose_window(c, child, cx + border, cy + border, clip, stride, first_row);
+        compose_window(c, child, cx + border, cy + border, clip, out, stride, first_row);
         previous = child->order;
     }
 }
 
-static bool present(struct x_client *c, struct x_drawable *d)
+/* Sample between pixel centers so fitting a window preserves thin strokes. */
+static unsigned scaled_sample(unsigned position, unsigned source, unsigned target)
 {
+    return (2 * position + 1) * source * 128 / target - 128;
+}
+
+static unsigned mix_pixels(unsigned left, unsigned right, unsigned weight)
+{
+    if (left == SOLIN_WINDOW_TRANSPARENT || right == SOLIN_WINDOW_TRANSPARENT)
+        return weight < 128 ? left : right;
+    const unsigned rb = 0xff00ff, g = 0xff00;
+    unsigned red_blue = (left & rb) * (256 - weight) + (right & rb) * weight + 0x800080;
+    unsigned green = (left & g) * (256 - weight) + (right & g) * weight + 0x8000;
+    return ((red_blue >> 8) & rb) | ((green >> 8) & g);
+}
+
+static const unsigned *scaled_source_row(struct x_client *c, struct x_drawable *d,
+                                        unsigned y, unsigned cached[2])
+{
+    unsigned slot = y & 1;
+    unsigned *row = scaled_rows[slot];
+    if (cached[slot] != y) {
+        struct rectangle clip = {0, y, d->width, y + 1};
+        compose_window(c, d, 0, 0, clip, row, d->width, y);
+        if (d->shape.count) {
+            const unsigned *shape = pixels + d->shape.first + y * d->width;
+            for (unsigned x = 0; x < d->width; ++x)
+                if (!shape[x])
+                    row[x] = SOLIN_WINDOW_TRANSPARENT;
+        }
+        cached[slot] = y;
+    }
+    return row;
+}
+
+static bool present_scaled(struct x_client *c, struct x_drawable *d, struct rectangle damage)
+{
+    unsigned width = d->native_size.width, height = d->native_size.height;
+    /* Neighboring pixels can contribute to the resampled damage edges. */
+    damage = clipped(d, damage.left - 1, damage.top - 1,
+                     damage.right - damage.left + 2, damage.bottom - damage.top + 2);
+    unsigned left = damage.left * width / d->width;
+    unsigned right = (damage.right * width + d->width - 1) / d->width;
+    unsigned top = damage.top * height / d->height;
+    unsigned bottom = (damage.bottom * height + d->height - 1) / d->height;
+    unsigned row_limit = sizeof(tile) / sizeof(*tile) / width;
+    unsigned x_samples[SOLIN_DISPLAY_MAX_WIDTH], cached[2] = {UINT32_MAX, UINT32_MAX};
+    for (unsigned x = left; x < right; ++x)
+        x_samples[x] = scaled_sample(x, d->width, width);
+    for (unsigned y = top; y < bottom;) {
+        unsigned rows = bottom - y < row_limit ? bottom - y : row_limit;
+        for (unsigned i = 0; i < rows; ++i) {
+            unsigned sample = scaled_sample(y + i, d->height, height);
+            unsigned source = sample >> 8;
+            const unsigned *upper = scaled_source_row(c, d, source, cached);
+            const unsigned *lower = source + 1 < d->height && (sample & 255)
+                                  ? scaled_source_row(c, d, source + 1, cached) : upper;
+            for (unsigned x = left; x < right; ++x) {
+                unsigned col = x_samples[x] >> 8;
+                unsigned weight = x_samples[x] & 255;
+                unsigned next = weight && col + 1 < d->width ? col + 1 : col;
+                unsigned a = mix_pixels(upper[col], upper[next], weight);
+                unsigned b = mix_pixels(lower[col], lower[next], weight);
+                tile[i * width + x] = mix_pixels(a, b, sample & 255);
+            }
+        }
+        bool commit = y + rows == bottom;
+        if (window_present(d->native, left, y, right - left, rows, tile + left, width, commit) < 0)
+            return false;
+        y += rows;
+    }
+    return true;
+}
+
+static bool present(struct x_client *c, struct x_drawable *d, uint32_t now)
+{
+    struct rectangle damage = d->damage;
+    bool scaled = d->native_size.width &&
+                  (d->native_size.width != d->width || d->native_size.height != d->height);
+    if (scaled && !present_scaled(c, d, damage))
+        return false;
     unsigned tile_rows = sizeof(tile) / sizeof(*tile) / d->width;
     if (tile_rows > X_TILE_ROWS)
         tile_rows = X_TILE_ROWS;
-    for (unsigned y = 0; y < d->height; y += tile_rows) {
-        unsigned rows = d->height - y;
+    for (unsigned y = damage.top; !scaled && y < (unsigned)damage.bottom; y += tile_rows) {
+        unsigned rows = damage.bottom - y;
         if (rows > tile_rows)
             rows = tile_rows;
-        struct rectangle bounds = {0, y, d->width, y + rows};
-        compose_window(c, d, 0, 0, bounds, d->width, y);
+        struct rectangle bounds = {damage.left, y, damage.right, y + rows};
+        compose_window(c, d, 0, 0, bounds, tile, d->width, y);
         if (d->shape.count) {
             const unsigned *shape = pixels + d->shape.first + y * d->width;
-            for (unsigned i = 0; i < d->width * rows; ++i)
-                if (!shape[i])
-                    tile[i] = SOLIN_WINDOW_TRANSPARENT;
+            for (unsigned row = 0; row < rows; ++row)
+                for (int col = damage.left; col < damage.right; ++col) {
+                    unsigned i = row * d->width + col;
+                    if (!shape[i])
+                        tile[i] = SOLIN_WINDOW_TRANSPARENT;
+                }
         }
-        if (window_present(d->native, 0, y, d->width, rows, tile, d->width,
-                           y + rows == d->height) < 0)
+        if (window_present(d->native, damage.left, y, damage.right - damage.left, rows,
+                           tile + damage.left, d->width, y + rows == (unsigned)damage.bottom) < 0)
             return false;
     }
-    d->dirty = false;
+    d->damage = (struct rectangle){0};
+    d->presented_at = now;
+    d->presented = true;
     return true;
+}
+
+static bool frame_due(const struct x_drawable *d, uint32_t now)
+{
+    if (d->presented)
+        return now - d->presented_at >= X_PRESENT_INTERVAL_MS;
+    /* Core X11 has no end-of-frame request. Let startup painting settle, with a
+       deadline for windows that only expose a background or draw continuously. */
+    return (d->painted && now - d->painted_at >= X_FIRST_FRAME_QUIET_MS) ||
+           now - d->mapped_at >= X_FIRST_FRAME_LIMIT_MS;
 }
 
 static void close_event(struct x_client *c, struct x_drawable *d)
@@ -2279,7 +2771,7 @@ static void close_event(struct x_client *c, struct x_drawable *d)
     const struct x_property *p = property(c, d->id, protocols, false);
     if (delete_window && p && p->format == 32 && p->type == X_ATOM) {
         for (unsigned off = 0; off < p->length; off += 4) {
-            if (read32(c, p->bytes + off) != delete_window)
+            if (read32(c, property_bytes(p) + off) != delete_window)
                 continue;
             uint8_t *wire = event(c, X_CLIENT_MESSAGE | 0x80);
             if (wire) {
@@ -2322,16 +2814,88 @@ static void input_event(struct x_client *c, struct x_drawable *d, uint32_t child
         write16(c, p + 24, root_x - x);
         write16(c, p + 26, root_y - y);
         write16(c, p + 28, state);
-        p[30] = 1;
+        if (kind == X_ENTER_NOTIFY || kind == X_LEAVE_NOTIFY) {
+            p[30] = 0; /* NotifyNormal */
+            p[31] = 2 | (top_level(c, d) == window(c, desktop_focus));
+        } else {
+            p[30] = 1;
+        }
     }
+}
+
+static struct x_drawable *common_ancestor(struct x_client *c, struct x_drawable *a,
+                                          struct x_drawable *b)
+{
+    for (; a; a = window(c, a->parent))
+        for (struct x_drawable *w = b; w; w = window(c, w->parent))
+            if (a == w)
+                return a;
+    return NULL;
+}
+
+enum crossing_detail {
+    NOTIFY_ANCESTOR, NOTIFY_VIRTUAL, NOTIFY_INFERIOR, NOTIFY_NONLINEAR, NOTIFY_NONLINEAR_VIRTUAL,
+};
+
+struct crossing {
+    struct x_client *client;
+    struct x_drawable *ancestor, *from, *to;
+    int x, y;
+    unsigned state;
+    uint32_t timestamp;
+};
+
+static void enter_windows(const struct crossing *change, struct x_drawable *w, uint32_t child)
+{
+    if (!w || (w == change->ancestor && w != change->to))
+        return;
+    struct x_client *c = change->client;
+    if (w != change->ancestor)
+        enter_windows(change, window(c, w->parent), w->id);
+    if (!(w->event_mask & X_MASK_ENTER))
+        return;
+    unsigned detail = change->ancestor == change->to ? NOTIFY_INFERIOR :
+        change->ancestor == change->from ? (child ? NOTIFY_VIRTUAL : NOTIFY_ANCESTOR) :
+        child ? NOTIFY_NONLINEAR_VIRTUAL : NOTIFY_NONLINEAR;
+    input_event(c, w, child, X_ENTER_NOTIFY, detail, change->x, change->y,
+                change->state, change->timestamp);
+}
+
+static void pointer_crossing(struct x_client *c, struct x_drawable *to, int x, int y, unsigned state)
+{
+    uint32_t id = to ? to->id : 0;
+    if (c->pointer_window == id)
+        return;
+    struct x_drawable *from = window(c, c->pointer_window);
+    struct x_drawable *ancestor = common_ancestor(c, from, to);
+    struct crossing change = {c, ancestor, from, to, x, y, state, system_uptime_ms()};
+    uint32_t child = 0;
+    for (struct x_drawable *w = from; w; w = window(c, w->parent)) {
+        if (w == ancestor && w != from)
+            break;
+        if (w->event_mask & X_MASK_LEAVE) {
+            unsigned detail = ancestor == from ? NOTIFY_INFERIOR :
+                ancestor == to && to ? (child ? NOTIFY_VIRTUAL : NOTIFY_ANCESTOR) :
+                child ? NOTIFY_NONLINEAR_VIRTUAL : NOTIFY_NONLINEAR;
+            input_event(c, w, child, X_LEAVE_NOTIFY, detail, x, y, state, change.timestamp);
+        }
+        if (w == ancestor)
+            break;
+        child = w->id;
+    }
+    enter_windows(&change, to, 0);
+    c->pointer_window = id;
 }
 
 static void pointer_event(struct x_client *c, struct x_drawable *d, const solin_gui_event_t *input)
 {
+    if (pointer_owner && pointer_owner != c)
+        return;
     struct x_drawable *top = d;
     int x, y;
     position(c, d, &x, &y);
-    int root_x = x + input->x, root_y = y + input->y;
+    int root_x = x + scale_offset(input->x, d->native_size.width, d->width);
+    int root_y = y + scale_offset(input->y, d->native_size.height, d->height);
     unsigned select = X_MASK_POINTER_MOTION, kind = X_MOTION_NOTIFY, detail = 0;
     /* A queued drag can precede a release already visible through QueryPointer. */
     unsigned buttons = c->input_buttons;
@@ -2352,7 +2916,8 @@ static void pointer_event(struct x_client *c, struct x_drawable *d, const solin_
         select |= (1u << 13) | (buttons & 0x1f00);
     }
     d = descendant_at(c, d, root_x, root_y);
-    if (kind == X_BUTTON_PRESS && !c->active_grab.window) {
+    pointer_crossing(c, d, root_x, root_y, buttons | keyboard_modifiers);
+    if (kind == X_BUTTON_PRESS && !pointer_owner && !c->active_grab.window) {
         /* Passive grabs on an ancestor take precedence over a descendant's. */
         for (struct x_drawable *ancestor = d; ancestor; ancestor = window(c, ancestor->parent)) {
             for (unsigned i = 0; i < X_BUTTON_GRABS; ++i) {
@@ -2363,7 +2928,7 @@ static void pointer_event(struct x_client *c, struct x_drawable *d, const solin_
             }
         }
     }
-    struct x_button_grab grab = c->active_grab;
+    struct x_button_grab grab = pointer_owner == c ? c->pointer_grab : c->active_grab;
     if (kind == X_BUTTON_RELEASE && !(buttons & ~(1u << (7 + detail))))
         c->active_grab.window = 0;
     uint32_t child = 0;
@@ -2377,7 +2942,7 @@ static void pointer_event(struct x_client *c, struct x_drawable *d, const solin_
     }
     if (grab.window && (!d || !grab.owner_events)) {
         d = (grab.event_mask & select) ? window(c, grab.window) : NULL;
-        if (d && top_level(c, d) != top)
+        if (d && !pointer_owner && top_level(c, d) != top)
             d = NULL;
         child = 0;
         if (d) {
@@ -2394,6 +2959,8 @@ static void pointer_event(struct x_client *c, struct x_drawable *d, const solin_
 static void keyboard_event(struct x_client *c, struct x_drawable *top,
                            const solin_gui_event_t *input)
 {
+    if (keyboard_owner && keyboard_owner != c)
+        return;
     unsigned keycode = input->x + X_KEY_MIN;
     if (keycode <= X_KEY_MIN || keycode > X_KEY_MAX)
         return;
@@ -2414,14 +2981,22 @@ static void keyboard_event(struct x_client *c, struct x_drawable *top,
     for (unsigned kind = first;; kind = last) {
         unsigned select = kind == X_KEY_PRESS ? X_MASK_KEY_PRESS : X_MASK_KEY_RELEASE;
         uint32_t child = 0;
-        for (struct x_drawable *d = start; d; d = window(c, d->parent)) {
+        bool sent = false;
+        struct x_drawable *d = !keyboard_owner || c->keyboard_owner_events ? start : NULL;
+        for (; d; d = window(c, d->parent)) {
             if (d->event_mask & select) {
                 input_event(c, d, child, kind, keycode, pointer_x, pointer_y, state, timestamp);
+                sent = true;
                 break;
             }
             if (d == focus || (d->no_propagate & select))
                 break;
             child = d->id;
+        }
+        if (!sent && keyboard_owner) {
+            d = window(c, c->keyboard_grab);
+            if (d)
+                input_event(c, d, 0, kind, keycode, pointer_x, pointer_y, state, timestamp);
         }
         if (kind == last)
             break;
@@ -2430,6 +3005,14 @@ static void keyboard_event(struct x_client *c, struct x_drawable *top,
 
 static void desktop_event(struct x_client *c, struct x_drawable *d, const solin_gui_event_t *input)
 {
+    if (input->type == SOLIN_WINDOW_POINTER_LEAVE &&
+        top_level(c, window(c, c->pointer_window)) == d) {
+        int x, y;
+        position(c, d, &x, &y);
+        x += scale_offset(input->x, d->native_size.width, d->width);
+        y += scale_offset(input->y, d->native_size.height, d->height);
+        pointer_crossing(c, NULL, x, y, c->input_buttons | keyboard_modifiers);
+    }
     if (input->type == SOLIN_WINDOW_CLOSE)
         close_event(c, d);
     if (input->type == SOLIN_GUI_MOTION || input->type == SOLIN_GUI_BUTTON)
@@ -2451,6 +3034,7 @@ static void desktop_event(struct x_client *c, struct x_drawable *d, const solin_
             focus_event(c, focus, kind, 4); /* NotifyNonlinearVirtual */
     }
     if (input->type == SOLIN_WINDOW_RESIZE) {
+        d->native_size = (struct solin_display_size){input->x, input->y};
         configure_size(c, d, input->x, input->y);
         int x, y;
         position(c, d, &x, &y);
@@ -2461,12 +3045,14 @@ static void desktop_event(struct x_client *c, struct x_drawable *d, const solin_
     }
 }
 
-static void update_windows(struct x_client *c)
+static bool update_windows(struct x_client *c)
 {
+    bool has_window = false;
     for (unsigned i = 0; i < X_DRAWABLES && !c->failed; ++i) {
         struct x_drawable *d = &c->drawables[i];
         if (!d->native)
             continue;
+        has_window = true;
         for (unsigned count = 0; count < 16; ++count) {
             solin_gui_event_t input;
             long result = window_event_read(d->native, &input, false);
@@ -2476,13 +3062,23 @@ static void update_windows(struct x_client *c)
                 break;
             desktop_event(c, d, &input);
         }
-        if (!c->failed && d->dirty)
-            present(c, d);
+        if (!c->failed && !empty_rectangle(d->damage)) {
+            uint32_t now = system_uptime_ms();
+            if (frame_due(d, now))
+                present(c, d, now);
+        }
     }
+    return has_window;
 }
 
 static void disconnect(struct x_client *c)
 {
+    if (server_grab == c)
+        server_grab = NULL;
+    if (pointer_owner == c)
+        pointer_owner = NULL;
+    if (keyboard_owner == c)
+        keyboard_owner = NULL;
     release_selections(c, 0);
     if ((desktop_focus & ~X_RESOURCE_MASK) == c->base)
         desktop_focus = 0;
@@ -2494,32 +3090,36 @@ static void disconnect(struct x_client *c)
     c->fd = -1;
 }
 
-static void update_client(struct x_client *c)
+static bool update_client(struct x_client *c, bool *has_window)
 {
-    if (!c->closing && c->input_length < sizeof(c->input)) {
-        long count = fd_read(c->fd, c->input + c->input_length, sizeof(c->input) - c->input_length);
+    if (!c->closing && c->input_length < X_WIRE_BYTES) {
+        long count = fd_read(c->fd, c->input + c->input_length, X_WIRE_BYTES - c->input_length);
         if (count > 0)
             c->input_length += count;
         else if (count != SOLIN_FD_WOULD_BLOCK) {
             disconnect(c);
-            return;
+            return true;
         }
     }
+    bool progress = false;
     if (!c->closing) {
-        consume_requests(c);
-        update_windows(c);
+        if (!server_grab || server_grab == c)
+            progress = consume_requests(c);
+        *has_window |= update_windows(c);
     }
     if (c->output_length && !c->failed) {
         long count = fd_write(c->fd, c->output, c->output_length);
         if (count > 0) {
             c->output_length -= count;
             memmove(c->output, c->output + count, c->output_length);
+            progress = true;
         } else if (count != SOLIN_FD_WOULD_BLOCK) {
             c->failed = true;
         }
     }
     if (c->failed || (c->closing && !c->output_length))
         disconnect(c);
+    return progress;
 }
 
 int main(void)
@@ -2527,12 +3127,24 @@ int main(void)
     if (display_size(&screen) < 0 || !screen.width || !screen.height ||
         screen.width > SOLIN_DISPLAY_MAX_WIDTH || screen.height > SOLIN_DISPLAY_MAX_HEIGHT)
         return 1;
-    backing_bands = (screen.height + X_PIXEL_ROWS - 1) / X_PIXEL_ROWS;
+    backing_bands = X_PIXEL_BANDS;
     unsigned backing_bytes = X_BACKING_SLOTS * backing_bands * sizeof(*backing);
-    pixel_capacity = (SOLIN_HEAP_SIZE - backing_bytes) / sizeof(*pixels);
+    unsigned input_bytes = X_CLIENTS * X_WIRE_BYTES;
+    uint8_t *inputs = user_alloc(input_bytes);
     backing = user_alloc(backing_bytes);
-    pixels = user_alloc(pixel_capacity * sizeof(*pixels));
-    if (!backing || !pixels)
+    pixels = user_alloc_arena(SOLIN_USER_ARENA_SIZE);
+    if ((uintptr_t)pixels == SOLIN_USER_ARENA) {
+        pixel_capacity = SOLIN_USER_ARENA_SIZE / sizeof(*pixels);
+    } else {
+        pixel_capacity = (SOLIN_HEAP_SIZE - backing_bytes - input_bytes) / sizeof(*pixels);
+        pixels = user_alloc(pixel_capacity * sizeof(*pixels));
+        if (!pixels) {
+            /* Older kernels have a smaller heap and no separate arena. */
+            pixel_capacity = (0x00100000 - backing_bytes - input_bytes) / sizeof(*pixels);
+            pixels = user_alloc(pixel_capacity * sizeof(*pixels));
+        }
+    }
+    if (!inputs || !backing || !pixels)
         return 1;
     const struct solin_sockaddr_in local = {SOLIN_AF_INET, X_PORT, X_LOOPBACK};
     long listener = socket(SOLIN_AF_INET, SOLIN_SOCK_STREAM, SOLIN_IPPROTO_TCP);
@@ -2545,23 +3157,43 @@ int main(void)
         clients[i].fd = -1;
     for (;;) {
         poll_selections();
-        bool active = false;
+        bool has_window = false, progress = false, available = false;
+        unsigned reads = 0, writes = 0;
         for (unsigned i = 0; i < X_CLIENTS; ++i) {
             struct x_client *c = &clients[i];
             if (c->fd < 0) {
                 long fd = accept(listener, NULL);
-                if (fd < 0)
+                if (fd < 0) {
+                    available = true;
                     continue;
+                }
                 if (fd_nonblock(fd, 1) < 0) {
                     fd_close(fd);
                     continue;
                 }
                 c->fd = fd;
                 c->base = (i + 1) << X_RESOURCE_BITS;
+                c->input = inputs + i * X_WIRE_BYTES;
             }
-            update_client(c);
-            active |= c->fd >= 0;
+            progress |= update_client(c, &has_window);
+            if (c->fd < 0) {
+                available = true;
+                continue;
+            }
+            if (!c->closing && c->input_length < X_WIRE_BYTES)
+                reads |= 1u << c->fd;
+            if (c->output_length)
+                writes |= 1u << c->fd;
         }
-        process_delay(active ? 8 : 32);
+        if (progress)
+            continue;
+        if (available)
+            reads |= 1u << listener;
+        /* Sockets wake the server directly. Poll more frequently when there
+           is a window or an external selection to service as well. */
+        unsigned timeout = has_window || selections[X_PRIMARY].client ||
+                           selections[X_CLIPBOARD].client ? 8 : 32;
+        if (fd_wait(reads, writes, timeout) < 0)
+            process_delay(timeout);
     }
 }

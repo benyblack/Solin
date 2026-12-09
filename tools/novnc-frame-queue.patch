@@ -57,3 +57,44 @@
              }
 
              this._damageBounds.left = this._damageBounds.top = 65535;
+--- a/core/rfb.js
++++ b/core/rfb.js
+@@ -44,5 +44,5 @@
+
+ // Minimum wait (ms) between two mouse moves
+-const MOUSE_MOVE_DELAY = 17;
++const MOUSE_MOVE_DELAY = 8;
+
+ // Wheel thresholds
+--- a/app/ui.js
++++ b/app/ui.js
+@@ -1097,6 +1097,5 @@
+         UI.rfb.addEventListener("desktopname", UI.updateDesktopName);
+         UI.rfb.clipViewport = UI.getSetting('view_clip');
+-        UI.rfb.scaleViewport = UI.getSetting('resize') === 'scale';
+-        UI.rfb.resizeSession = UI.getSetting('resize') === 'remote';
++        UI.applyResizeMode();
+         UI.rfb.qualityLevel = parseInt(UI.getSetting('quality'));
+         UI.rfb.compressionLevel = parseInt(UI.getSetting('compression'));
+@@ -1349,6 +1348,8 @@
+     applyResizeMode() {
+         if (!UI.rfb) return;
+
+-        UI.rfb.scaleViewport = UI.getSetting('resize') === 'scale';
+-        UI.rfb.resizeSession = UI.getSetting('resize') === 'remote';
++        const mode = UI.getSetting('resize');
++        document.getElementById('noVNC_container').classList.toggle('solin-native-pixels', mode === 'off');
++        UI.rfb.scaleViewport = mode === 'scale';
++        UI.rfb.resizeSession = mode === 'remote';
+     },
+--- a/app/styles/base.css
++++ b/app/styles/base.css
+@@ -868,4 +868,8 @@
+ }
+
++#noVNC_container.solin-native-pixels canvas {
++    image-rendering: pixelated;
++}
++
+ #noVNC_keyboardinput {
+     width: 1px;

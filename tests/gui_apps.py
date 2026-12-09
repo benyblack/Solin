@@ -59,14 +59,17 @@ def frame_text(v, origin=TERM, rows=24, columns=80, size="compact"):
 
 
 def running(sh):
-    # An Xlib warning can split the serial command echo between its two letters.
-    # Validate the table that ps produced after the echo.
+    # Background X clients can write warnings during the echo or after the table.
     sh.send(b"ps\n")
     output = sh.until()
     _, header, table = output.partition("PID  STATE       COMMAND\n")
     assert header, output
-    processes = {int(pid): name for pid, state, name in
-                 (line.split() for line in table.splitlines()) if state != "exited"}
+    processes = {}
+    for line in table.splitlines():
+        fields = line.split()
+        if len(fields) == 3 and fields[0].isdigit() and fields[1] != "exited":
+            pid, _, name = fields
+            processes[int(pid)] = name
     assert "ps" in processes.values(), output
     return processes
 

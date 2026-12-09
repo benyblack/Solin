@@ -3,6 +3,7 @@
 
 #define SOLIN_SYS_WINDOW 84
 #define SOLIN_WINDOW_MAX 6
+#define SOLIN_WINDOW_POPUP_MAX 2
 #define SOLIN_WINDOW_TITLE_MAX 32
 #define SOLIN_CLIPBOARD_TEXT_MAX 3072
 /* This pixel leaves the covered pixels visible. All other pixels are XRGB8888. */
@@ -48,6 +49,10 @@ enum solin_window_operation {
     SOLIN_WINDOW_MANAGER_OWNER,    /* a0=0 returns PID, a0=1 returns X11 class; ID zero probes. */
     SOLIN_WINDOW_MANAGER_COMMAND,  /* a0 is a solin_window_command, returns the full argv byte count. */
     SOLIN_WINDOW_FILES,            /* a0 is a solin_window_files_operation. */
+    SOLIN_WINDOW_OPEN_POPUP,       /* Parent ID, window request and solin_window_popup. */
+    SOLIN_WINDOW_POPUP_GEOMETRY,   /* Popup ID and solin_window_geometry. */
+    SOLIN_WINDOW_OPEN_STAGED,      /* Like OPEN, visible on the first committed frame. */
+    SOLIN_WINDOW_CONFIGURE,        /* Owner requests a new window content size. */
 };
 
 struct solin_window_command {
@@ -79,6 +84,7 @@ enum solin_window_event_type {
     SOLIN_WINDOW_FILES_CHANGED,
     SOLIN_WINDOW_FILES_NEW_FAILED,
     SOLIN_WINDOW_TEXT_SIZE, /* Desktop preference changed; value is the selected size. */
+    SOLIN_WINDOW_POINTER_LEAVE, /* Pointer left the content area. */
 };
 
 enum solin_window_text_size {
@@ -129,6 +135,8 @@ enum solin_window_manager_event_type {
     SOLIN_WINDOW_MANAGER_GPU_LOST,
     SOLIN_WINDOW_FILES_NEW_REQUEST,
     SOLIN_WINDOW_FILES_DROP_NOTIFY,
+    SOLIN_WINDOW_POPUP, /* A popup was opened or its geometry changed. */
+    SOLIN_WINDOW_CONFIGURED, /* The owner changed the content size. */
 };
 
 struct solin_window_open {
@@ -144,6 +152,18 @@ struct solin_window_geometry {
     struct solin_window_position position;
     struct solin_display_size size;
 };
+
+struct solin_window_configuration {
+    struct solin_display_size size, minimum;
+};
+
+struct solin_window_popup {
+    unsigned parent;
+    struct solin_window_position position;
+    unsigned flags;
+};
+
+#define SOLIN_POPUP_POINTER_PASSTHROUGH 1u
 
 struct solin_window_pointer {
     int x, y;
@@ -183,6 +203,7 @@ struct solin_window_manager_event {
         struct solin_window_rect damage;
         /* Minimum content size on SOLIN_WINDOW_ADDED. Zero means fixed size. */
         struct solin_display_size minimum;
+        struct solin_window_popup popup;
     };
     solin_gui_event_t input;
 };

@@ -1,6 +1,20 @@
 #!/bin/sh
 # Docker assigns unused host ports and keeps the QEMU serial console attached.
 set -eu
+case ${SOLIN_ACCEL:-auto} in
+    auto)
+        if [ "$(uname -s)-$(uname -m)" = Darwin-arm64 ] &&
+           [ -z "${SOLIN_FILM:-}${SOLIN_SSH_PORT:-}${SOLIN_PEER:-}" ] &&
+           [ "${SOLIN_GPU:-off}" = off ]; then
+            case ${SOLIN_VOLUME:-} in
+                ''|/*) exec sh tools/gui-hvf.sh auto ;;
+            esac
+        fi
+        ;;
+    hvf) exec sh tools/gui-hvf.sh ;;
+    tcg) ;;
+    *) echo "Use SOLIN_ACCEL=auto, SOLIN_ACCEL=tcg, or SOLIN_ACCEL=hvf." >&2; exit 1 ;;
+esac
 set --
 vm=
 metal_dir=
@@ -74,7 +88,9 @@ show_viewer() {
         sleep 0.1
     done
     raw=$(docker port "$vm" 5900/tcp) || return 0
-    url="http://$web/vnc.html?autoconnect=1&resize=scale"
+    viewer_resize=scale
+    if [ "${SOLIN_RESOLUTION:-}" = 1024x768 ]; then viewer_resize=off; fi
+    url="http://$web/vnc.html?autoconnect=1&resize=$viewer_resize"
     printf '\nSolin desktop: %s\nVNC: %s\n\n' "$url" "$raw"
     [ "${SOLIN_GUI_OPEN:-1}" = 1 ] || return 0
     # Open only after the web assets and QEMU's display are both accepting connections.

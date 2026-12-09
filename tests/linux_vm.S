@@ -123,6 +123,34 @@ _start:
     ldr x9, [x19]
     cbnz x9, fail
 
+    // An unhinted allocation must reuse an unmapped hole below live mappings.
+    mov x25, #8
+    mov x0, #0
+    mov x1, #4096
+    mov x2, #3
+    mov x3, #34
+    mov x4, #-1
+    mov x5, #0
+    mov x8, #222
+    svc #0
+    cmp x0, x19
+    b.le fail
+    mov x0, x19
+    mov x1, #4096
+    mov x8, #215
+    svc #0
+    cbnz x0, fail
+    mov x0, #0
+    mov x1, #4096
+    mov x2, #3
+    mov x3, #34
+    mov x4, #-1
+    mov x5, #0
+    mov x8, #222
+    svc #0
+    cmp x0, x19
+    b.ne fail
+
     // Fork preserves all vector and FP status state. A scheduled child can
     // change that state without changing the state the parent resumes with.
     mov x25, #7

@@ -1,8 +1,13 @@
+# Keep an omitted GUI volume distinct from an explicitly selected Docker volume.
+ifneq ($(origin SOLIN_VOLUME),undefined)
+GUI_VOLUME = $(SOLIN_VOLUME)
+endif
 SOLIN_VOLUME ?= solin-data
 SSH_PUBLIC_KEY ?= $(HOME)/.ssh/id_ed25519.pub
 export SOLIN_SSH_PORT SSH_PUBLIC_KEY DEV_SSH_PUBLIC_KEY
 export SOLIN_PEER SOLIN_PEER_LINK
 export SOLIN_VOLUME SOLIN_VNC_PORT SOLIN_WEB_PORT SOLIN_GUI_OPEN SOLIN_FILM SOLIN_GPU SOLIN_GPU_LOG SOLIN_GPU_WINDOWS SOLIN_RESOLUTION
+export SOLIN_ACCEL SOLIN_QEMU SOLIN_IMPORT_VOLUME
 
 NAME ?= hello
 PROGRAM ?=
@@ -13,10 +18,13 @@ PROGRAM_MOUNT = --mount "type=bind,source=$$(realpath "$$PROGRAM"),target=/input
 PROGRAM_INPUT = /input.elf
 endif
 
-.PHONY: build run gui install peer-a peer-b
+.PHONY: build build-hvf run gui install peer-a peer-b
 
 build:
 	docker build --platform linux/arm64 -t solin-vm .
+
+build-hvf:
+	@sh tools/build-hvf.sh
 
 run: build
 	docker run --rm -it --platform linux/arm64 --network none -v "$(SOLIN_VOLUME):/data" solin-vm
@@ -36,7 +44,7 @@ install-film: $(GUI_BUILD)
 			--mount "type=bind,source=$$files,target=/film-assets,readonly" "$${SOLIN_TEST_IMAGE:-solin-vm}" install-film
 
 gui: $(GUI_BUILD)
-	@sh tools/gui.sh
+	@SOLIN_VOLUME="$(GUI_VOLUME)" sh tools/gui.sh
 
 peer-a peer-b: build
 	docker run --rm -it --platform linux/arm64 --network none \
@@ -118,6 +126,13 @@ install-xeyes: $(GUI_BUILD)
 		docker build --platform linux/arm64 -f tools/linux-xeyes.Dockerfile --output "type=local,dest=$$files" tools; \
 		docker run --rm --platform linux/arm64 --network none -v "$(SOLIN_VOLUME):/data" \
 			--mount "type=bind,source=$$files,target=/linux-xeyes,readonly" "$${SOLIN_TEST_IMAGE:-solin-vm}" $@
+
+.PHONY: install-galculator
+install-galculator: $(GUI_BUILD)
+	@set -eu; files=$$(mktemp -d); trap 'rm -rf "$$files"' EXIT; \
+		docker build --platform linux/arm64 -f tools/linux-gtk.Dockerfile --output "type=local,dest=$$files" tools; \
+		docker run --rm --platform linux/arm64 --network none -v "$(SOLIN_VOLUME):/data" \
+			--mount "type=bind,source=$$files,target=/linux-gtk,readonly" "$${SOLIN_TEST_IMAGE:-solin-vm}" $@
 
 .PHONY: install-xmessage install-xterm install-xedit install-xapps
 install-xmessage install-xterm: XAPPS_STAGE=terminals

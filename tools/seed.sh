@@ -43,14 +43,20 @@ upgrade_stock() (
         [ "${new%% *}" != "$hash" ] || return 0
         if disktool extract "$disk" "$path" > "$old"; then
             actual=$(sha256sum "$old")
-            if [ "${actual%% *}" != "$hash" ]; then
+            if ! printf '%s\n' "$stock" | awk -v path="$input" -v hash="${actual%% *}" '
+                $2 == path && $1 == hash { found = 1; exit }
+                END { exit !found }
+            '; then
                 # Factory GCC builds can differ only in a temporary object filename
                 # in the ELF symbol table. The optional third column recognizes them.
-                canonical=$(printf '%s\n' "$stock" | awk -v path="$input" '$2 == path {print $3; exit}')
+                canonical=$(printf '%s\n' "$stock" | awk -v path="$input" '$2 == path && NF >= 3 {print $3; exit}')
                 [ -n "$canonical" ] || return 0
                 LC_ALL=C sed -zE 's/^cc[[:alnum:]]{6}\.o$/ccXXXXXX.o/' "$old" > "$old.normalized"
                 actual=$(sha256sum "$old.normalized")
-                [ "${actual%% *}" = "$canonical" ] || return 0
+                printf '%s\n' "$stock" | awk -v path="$input" -v hash="${actual%% *}" '
+                    $2 == path && $3 == hash { found = 1; exit }
+                    END { exit !found }
+                ' || return 0
             fi
             disktool "$op" "$disk" "$path" "$files/$input"
         else
@@ -111,7 +117,7 @@ else
     register_app triangle
     register_app checker
     register_app breakout
-    for app in xeyes xmessage xterm xedit; do
+    for app in xeyes xmessage xterm xedit galculator; do
         if disktool extract "$disk" "/bin/$app" >/dev/null; then
             register_app "$app"
         else
@@ -128,7 +134,7 @@ else
     disktool source "$disk" /movies/demo.mpg "$files/demo.mpg"
 fi
 case "$mode" in
-stock-v[3-9]|stock-v1[0-9]|stock-v2[0-9]|stock-v30|stock-v31|stock-v32|stock-v33|stock-v34)
+stock-v[3-9]|stock-v1[0-9]|stock-v2[0-9]|stock-v3[0-9]|stock-v40|stock-v41|stock-v42|stock-v43)
     upgrade_stock
     # Release 3 had core.elf but did not yet expose its release-install alias.
     if [ "$mode" = stock-v3 ]; then

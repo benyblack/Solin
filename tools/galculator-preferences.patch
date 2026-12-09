@@ -1,0 +1,73 @@
+--- a/src/ui.c
++++ b/src/ui.c
+@@ -968,6 +968,14 @@
+ 	return menu;
+ }
+ 
++/* Keep the builder alive while callbacks use the dialog's named widgets. */
++static void prefs_dialog_destroyed (GtkWidget *dialog, gpointer data)
++{
++	(void)dialog;
++	(void)data;
++	g_clear_object (&prefs_xml);
++}
++
+ GtkWidget *ui_pref_dialog_create ()
+ {
+ 	int			counter=0;
+@@ -980,6 +988,12 @@
+ 	GtkSizeGroup		*sgroup;
+ 	s_prefs_entry		*prefs_list;
+ 	
++	if (prefs_xml) {
++		prefs_dialog = GTK_WIDGET (gtk_builder_get_object (prefs_xml, "prefs_dialog"));
++		gtk_window_present (GTK_WINDOW (prefs_dialog));
++		return prefs_dialog;
++	}
++
+ 	prefs_xml = gtk_builder_file_open (PREFS_GLADE_FILE, FALSE);
+ 	gtk_builder_connect_signals(prefs_xml, NULL);
+ 	
+@@ -1042,6 +1056,7 @@
+     tree_view = GTK_WIDGET(gtk_builder_get_object (prefs_xml, "constant_treeview"));
+ 	gtk_tree_view_set_model ((GtkTreeView *) tree_view, 
+ 		GTK_TREE_MODEL (prefs_constant_store));
++	g_object_unref (prefs_constant_store);
+ 	renderer = gtk_cell_renderer_text_new ();
+ 	column = gtk_tree_view_column_new_with_attributes (_("Name"), renderer, 
+ 		"text", CONST_NAME_COLUMN, NULL);
+@@ -1074,6 +1089,7 @@
+     tree_view = GTK_WIDGET(gtk_builder_get_object (prefs_xml, "user_function_treeview"));
+ 	gtk_tree_view_set_model ((GtkTreeView *) tree_view, 
+ 		GTK_TREE_MODEL (prefs_user_function_store));
++	g_object_unref (prefs_user_function_store);
+ 	renderer = gtk_cell_renderer_text_new ();
+ 	column = gtk_tree_view_column_new_with_attributes (_("Name"), renderer, 
+ 		"text", UFUNC_NAME_COLUMN, NULL);
+@@ -1099,6 +1115,7 @@
+         gtk_builder_get_object (prefs_xml, "prefs_button_width_label")));
+     gtk_size_group_add_widget (sgroup, GTK_WIDGET(
+         gtk_builder_get_object (prefs_xml, "prefs_button_height_label")));
++	g_object_unref (sgroup);
+ 	
+ 	sgroup = gtk_size_group_new (GTK_SIZE_GROUP_HORIZONTAL);
+     gtk_size_group_add_widget (sgroup, GTK_WIDGET(
+@@ -1109,6 +1126,7 @@
+         gtk_builder_get_object (prefs_xml, "prefs_const_delete_button")));
+     gtk_size_group_add_widget (sgroup, GTK_WIDGET(
+         gtk_builder_get_object (prefs_xml, "prefs_const_clear_button")));
++	g_object_unref (sgroup);
+ 	
+ 	sgroup = gtk_size_group_new (GTK_SIZE_GROUP_HORIZONTAL);
+     gtk_size_group_add_widget (sgroup, GTK_WIDGET(
+@@ -1119,7 +1137,9 @@
+         gtk_builder_get_object (prefs_xml, "prefs_func_delete_button")));
+     gtk_size_group_add_widget (sgroup, GTK_WIDGET(
+         gtk_builder_get_object (prefs_xml, "prefs_func_clear_button")));
+-
++	g_object_unref (sgroup);
++
++	g_signal_connect_after (prefs_dialog, "destroy", G_CALLBACK (prefs_dialog_destroyed), NULL);
+ 	gtk_widget_show (prefs_dialog);
+ 	return prefs_dialog;
+ }

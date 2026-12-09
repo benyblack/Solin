@@ -28,6 +28,8 @@ long process_alarm(unsigned milliseconds);
 long process_delay(unsigned milliseconds);
 long process_service_listens(unsigned long root_pid, unsigned port, unsigned wait_for_listener);
 void *user_alloc(unsigned long bytes);
+/* Reserve the desktop's optional native backing arena until exit. */
+void *user_alloc_arena(unsigned long bytes);
 
 /* Spawn copies argv and the three selected standard descriptors into the child.
    A successful wait consumes the exit status of one child. */
@@ -112,6 +114,8 @@ long fd_isatty(int fd);
 long fd_size(int fd);
 /* Read, write, and accept return SOLIN_FD_WOULD_BLOCK instead of waiting. */
 long fd_nonblock(int fd, unsigned enabled);
+/* Wait for any selected descriptor or the timeout. Each bit selects an fd. */
+long fd_wait(unsigned read_mask, unsigned write_mask, unsigned milliseconds);
 
 /* File calls return byte counts, or a negative solin_file_error. Reads return
    the entire file without a terminator. Writes take data (0) or an ELF (1). */

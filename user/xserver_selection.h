@@ -228,32 +228,36 @@ static bool native_property(struct x_client *dest, uint32_t requestor, uint32_t 
     struct x_property *p = property(dest, requestor, name, true);
     if (!p)
         return false;
+    uint8_t bytes[SOLIN_CLIPBOARD_TEXT_MAX];
     unsigned type, format, length;
     if (target == X_TARGETS) {
         const uint32_t targets[] = {
             X_TARGETS, X_TIMESTAMP, X_MULTIPLE, X_UTF8_STRING, X_STRING, X_TEXT,
         };
         for (unsigned i = 0; i < sizeof(targets) / sizeof(*targets); ++i)
-            write32(dest, p->bytes + i * 4, targets[i]);
+            write32(dest, bytes + i * 4, targets[i]);
         type = X_ATOM;
         format = 32;
         length = sizeof(targets);
     } else if (target == X_TIMESTAMP) {
-        write32(dest, p->bytes, time);
+        write32(dest, bytes, time);
         type = X_INTEGER;
         format = 32;
         length = 4;
     } else if (target == X_UTF8_STRING || target == X_STRING || target == X_TEXT) {
         unsigned channel = atom == X_PRIMARY ? SOLIN_CLIPBOARD_PRIMARY : SOLIN_CLIPBOARD_TEXT;
-        long size = window_clipboard_paste(0, channel, (char *)p->bytes, sizeof(p->bytes), 0);
+        long size = window_clipboard_paste(0, channel, (char *)bytes, sizeof(bytes), 0);
         if (size < 0)
             return false;
         type = target == X_STRING ? X_STRING : X_UTF8_STRING;
         format = 8;
-        length = target == X_STRING ? utf8_to_latin1(p->bytes, size) : (unsigned)size;
+        length = target == X_STRING ? utf8_to_latin1(bytes, size) : (unsigned)size;
     } else {
         return false;
     }
+    if (!reserve_property(p, length, 0))
+        return false;
+    memcpy(property_bytes(p), bytes, length);
     p->window = requestor;
     p->name = name;
     p->type = type;
@@ -270,11 +274,11 @@ static bool native_multiple(struct x_client *dest, uint32_t requestor, uint32_t 
     if (!pairs || pairs->type != X_ATOM_PAIR || pairs->format != 32 || pairs->length % 8)
         return false;
     for (unsigned i = 0; i < pairs->length; i += 8) {
-        uint32_t target = read32(dest, pairs->bytes + i);
-        uint32_t output = read32(dest, pairs->bytes + i + 4);
+        uint32_t target = read32(dest, property_bytes(pairs) + i);
+        uint32_t output = read32(dest, property_bytes(pairs) + i + 4);
         if (output == name || !atom_name(output) ||
             !native_property(dest, requestor, atom, target, output, time))
-            write32(dest, pairs->bytes + i + 4, 0);
+            write32(dest, property_bytes(pairs) + i + 4, 0);
     }
     property_event(dest, window(dest, requestor), name, 0);
     return true;
@@ -348,8 +352,6 @@ static unsigned send_selection_event(const struct x_request *r)
 {
     uint32_t id = req32(r, 4), time = req32(r, 16), requestor = req32(r, 20);
     uint32_t atom = req32(r, 24), target = req32(r, 28), name = req32(r, 32);
-    if (r->bytes[12] != X_SELECTION_NOTIFY || r->detail > 1)
-        return X_BAD_VALUE;
     if (id == X_SELECTION_WINDOW) {
         for (unsigned channel = 0; channel < SOLIN_CLIPBOARD_COUNT; ++channel) {
             struct x_transfer *transfer = &transfers[channel];
@@ -374,6 +376,40 @@ static unsigned send_selection_event(const struct x_request *r)
     return 0;
 }
 
+static unsigned send_window_event(const struct x_request *r)
+{
+    uint32_t id = req32(r, 4), mask = req32(r, 8);
+    unsigned kind = r->bytes[12], format = r->bytes[13];
+    if (kind == X_CLIENT_MESSAGE && format != 8 && format != 16 && format != 32)
+        return X_BAD_VALUE;
+    /* The native desktop manages the root. No X client owns or selects it. */
+    if (id == X_ROOT)
+        return 0;
+    struct x_client *dest = client_for_window(id);
+    if (!dest)
+        return X_BAD_WINDOW;
+    struct x_drawable *d = window(dest, id);
+    while (d && mask && !(d->event_mask & mask)) {
+        if (!r->detail || (d->no_propagate & mask))
+            return 0;
+        d = window(dest, d->parent);
+    }
+    if (d) {
+        uint8_t *wire = event(dest, kind | 0x80);
+        if (wire) {
+            write32(dest, wire + 4, req32(r, 16));
+            write32(dest, wire + 8, req32(r, 20));
+            if (kind == X_CLIENT_MESSAGE) {
+                wire[1] = format;
+                change_byte_order(dest, wire + 12, r->client, r->bytes + 24, format, 20);
+            } else {
+                wire[12] = r->bytes[24]; /* UnmapNotify from-configure */
+            }
+        }
+    }
+    return 0;
+}
+
 static unsigned selection_request(const struct x_request *r, unsigned length)
 {
     if (r->length != length)
@@ -394,7 +430,13 @@ static unsigned selection_request(const struct x_request *r, unsigned length)
     case X_CONVERT_SELECTION:
         return convert_selection(r);
     case X_SEND_EVENT:
-        return send_selection_event(r);
+        if (r->detail <= 1) {
+            if (r->bytes[12] == X_SELECTION_NOTIFY)
+                return send_selection_event(r);
+            if (r->bytes[12] == X_CLIENT_MESSAGE || r->bytes[12] == X_UNMAP_NOTIFY)
+                return send_window_event(r);
+        }
+        return X_BAD_VALUE;
     default:
         return X_BAD_REQUEST;
     }

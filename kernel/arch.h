@@ -15,6 +15,7 @@ void arch_switch_tables(const void *root);
 uint64_t arch_configure_translation(const void *vectors, uint64_t mair, uint64_t tcr);
 void arch_enable_translation(uint64_t control);
 void arch_sync_instructions(void);
+void arch_clean_code(uintptr_t start, uint64_t bytes);
 uint64_t arch_exception_syndrome(void);
 
 #endif

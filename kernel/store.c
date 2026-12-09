@@ -108,6 +108,8 @@ static _Alignas(SECTOR_BYTES) struct block_map pending_map, source_map, check_ma
 static _Alignas(SECTOR_BYTES) struct map_leaf leaf_io;
 static _Alignas(SECTOR_BYTES) struct map_root root_io;
 static _Alignas(SECTOR_BYTES) uint8_t transfer_page[BLOCK_BYTES];
+enum { READ_BATCH_PAGES = 32 };
+static _Alignas(SECTOR_BYTES) uint8_t read_batch[READ_BATCH_PAGES * BLOCK_BYTES];
 static uint8_t ownership[2][BLOCK_BITMAP_BYTES], scratch_ownership[BLOCK_BITMAP_BYTES];
 static uint8_t reserved[BLOCK_BITMAP_BYTES];
 /* Keep the empty fallback in zero-filled BSS. Readers get a const pointer. */
@@ -288,13 +290,46 @@ static bool read_page(const struct block_map *map, unsigned chunk)
     return true;
 }
 
+static int read_payload(const struct block_map *map, void *buffer, unsigned offset, unsigned count)
+{
+    /* A null destination validates blocks without copying their contents. */
+    uint8_t *output = buffer;
+    for (unsigned done = 0; done < count;) {
+        unsigned position = offset + done;
+        unsigned chunk = position / BLOCK_BYTES;
+        unsigned skip = position % BLOCK_BYTES;
+        unsigned first = map->blocks[chunk], pages = 1;
+        if (!skip && first) {
+            unsigned limit = smaller((count - done) / BLOCK_BYTES, READ_BATCH_PAGES);
+            while (pages < limit && map->blocks[chunk + pages] == first + pages)
+                ++pages;
+        }
+        /* This guest-owned buffer is safe for DMA even when output is virtual.
+           Verify each block before returning its bytes, as for a single page. */
+        if (pages > 1 && transfer_block(false, first, read_batch, pages * BLOCK_BYTES)) {
+            for (unsigned i = 0; i < pages; ++i) {
+                const uint8_t *page = read_batch + i * BLOCK_BYTES;
+                if (hash_bytes(page, BLOCK_BYTES) != map->checksums[chunk + i])
+                    return done ? (int)done : -1;
+                if (output)
+                    memcpy(output + done, page, BLOCK_BYTES);
+                done += BLOCK_BYTES;
+            }
+            continue;
+        }
+        unsigned bytes = smaller(count - done, BLOCK_BYTES - skip);
+        if ((first || output) && !read_page(map, chunk))
+            return done ? (int)done : -1;
+        if (output)
+            memcpy(output + done, transfer_page + skip, bytes);
+        done += bytes;
+    }
+    return count;
+}
+
 static bool verify_payload(struct extent e, const struct block_map *map)
 {
-    unsigned blocks = (e.size + BLOCK_BYTES - 1) / BLOCK_BYTES;
-    for (unsigned i = 0; i < blocks; ++i)
-        if (map->blocks[i] && !read_page(map, i))
-            return false;
-    return true;
+    return read_payload(map, NULL, 0, e.size) == (int)e.size;
 }
 
 static bool read_index(unsigned block, uint32_t checksum, void *data, size_t bytes)
@@ -1177,20 +1212,6 @@ unsigned store_file_size(unsigned slot)
         return 0;
     unsigned size = namespaces[active].extents[slot].size;
     return size ? size : strlen(store_files()[slot].text);
-}
-
-static int read_payload(const struct block_map *map, void *buffer, unsigned offset, unsigned count)
-{
-    for (unsigned done = 0; done < count;) {
-        unsigned position = offset + done;
-        unsigned skip = position % BLOCK_BYTES;
-        unsigned bytes = smaller(count - done, BLOCK_BYTES - skip);
-        if (!read_page(map, position / BLOCK_BYTES))
-            return done ? (int)done : -1;
-        memcpy((uint8_t *)buffer + done, transfer_page + skip, bytes);
-        done += bytes;
-    }
-    return count;
 }
 
 int store_read_file_range(unsigned slot, void *buffer, unsigned offset, unsigned count)

@@ -27,7 +27,7 @@
 #include "user_abi.h"
 #include <string.h>
 
-/* ARM64 stage 1 descriptors, using Normal Non-cacheable RAM for both
+/* ARM64 stage 1 descriptors, using Normal write-back RAM for both
    aliases of process memory. Only the current process's alias grants EL0 access. */
 #define TABLE_OR_PAGE 3ul
 #define BLOCK 1ul
@@ -47,17 +47,22 @@ enum {
     EXEC_ARG_MAX = SOLIN_ARG_MAX + 2 * SCRIPT_DEPTH_MAX,
     LINUX_GROUPS_MAX = 32,
 };
-#if SOLIN_RAM_MIB >= 384
+#if SOLIN_RAM_MIB >= 768
+#define LINUX_WINDOW_SIZE (32 * BLOCK_SIZE)
+#define TABLES_SIZE (2 * BLOCK_SIZE)
+#elif SOLIN_RAM_MIB >= 384
 #define LINUX_WINDOW_SIZE (16 * BLOCK_SIZE)
+#define TABLES_SIZE BLOCK_SIZE
 #else
 #define LINUX_WINDOW_SIZE (4 * BLOCK_SIZE)
+#define TABLES_SIZE BLOCK_SIZE
 #endif
 #define LINUX_MMAP_OFFSET (2 * BLOCK_SIZE)
 #define RAM_BASE 0x40000000ul
 #define TABLES_BASE 0x40800000ul
-#define POOL_BASE (TABLES_BASE + BLOCK_SIZE)
-/* Keep the existing RAM budget. On the normal build, divide the last
-   process window between small native images and the compositor. */
+#define POOL_BASE (TABLES_BASE + TABLES_SIZE)
+/* On desktop builds, use the last pool window for compact native images
+   and compositor staging. */
 #define PROCESS_POOL_SIZE (11 * LINUX_WINDOW_SIZE)
 #if SOLIN_RAM_MIB >= 384
 #define FULL_BACKINGS 10
@@ -69,6 +74,10 @@ enum {
 #define NATIVE_POOL_BASE (POOL_BASE + FULL_BACKINGS * LINUX_WINDOW_SIZE)
 #define PROCESS_BACKING_END (NATIVE_POOL_BASE + NATIVE_BACKINGS * BLOCK_SIZE)
 #define IMAGE_STAGING_BASE (POOL_BASE + PROCESS_POOL_SIZE)
+#if SOLIN_RAM_MIB >= 384
+#define WINDOW_STAGING_BASE (PROCESS_BACKING_END + SOLIN_USER_ARENA_SIZE)
+_Static_assert(WINDOW_STAGING_BASE <= IMAGE_STAGING_BASE, "desktop arena fits in the process pool");
+#endif
 #define IMAGE_STAGING_SIZE (2 * FILE_MAX)
 #define DISPLAY_BASE (IMAGE_STAGING_BASE + IMAGE_STAGING_SIZE)
 #define RAM_END (RAM_BASE + SOLIN_RAM_MIB * 1024ul * 1024)
@@ -162,7 +171,7 @@ struct process {
     uintptr_t argv_start;
     size_t argv_size;
     size_t heap_used, heap_mapped, legacy_written;
-    uintptr_t linux_brk_start, linux_brk, linux_mmap_start;
+    uintptr_t linux_brk_start, linux_brk, linux_mmap_start, linux_mmap_scan;
     struct ipv4_ping_state ping;
     uint64_t socket_deadline, alarm_deadline, alarm_interval, delay_deadline;
     uint64_t service_root, service_deadline;
@@ -191,12 +200,17 @@ static _Alignas(SOLIN_PAGE_SIZE) struct {
 } kernel_tables;
 /* The bootloader relinquishes this RAM before the kernel sets up its MMU. */
 static struct address_space *const process_tables = (void *)TABLES_BASE;
-/* File and kernel-install scratch occupy the unused end of the page-table block. */
+/* File and kernel-install scratch occupy the end of the page-table region. */
 static uint8_t *const image = (void *)(POOL_BASE - PROGRAM_MAX);
-_Static_assert(SOLIN_PROCESS_MAX * sizeof(struct address_space) + PROGRAM_MAX <= BLOCK_SIZE,
+_Static_assert(SOLIN_PROCESS_MAX * sizeof(struct address_space) + PROGRAM_MAX <= TABLES_SIZE,
                "page tables and file scratch fit below process memory");
 static struct process processes[SOLIN_PROCESS_MAX];
 static struct process *current;
+static struct process *arena_owner;
+static size_t arena_bytes;
+#if SOLIN_RAM_MIB >= 384
+static _Alignas(SOLIN_PAGE_SIZE) uint64_t arena_table[512];
+#endif
 static unsigned scheduler_next;
 static uint64_t next_pid = 1, foreground_group, foreground_owner;
 static uint64_t cpu_user_ticks, cpu_idle_ticks, user_resumed_at, boot_time;
@@ -234,12 +248,12 @@ void user_init(void)
     for (unsigned i = 0; i < SOLIN_PROCESS_MAX; ++i)
         processes[i].tables = &process_tables[i];
 
-    /* 39-bit TTBR0, 4 KiB granule, TTBR1 walks disabled.
-       MAIR identifies Device-nGnRnE and Normal Non-cacheable. */
-    uint64_t tcr = 25ul | (3ul << 12) | (1ul << 23);
-    uint64_t control = arch_configure_translation(exception_vectors, 0x4400ul, tcr);
+    /* 39-bit TTBR0, 4 KiB granule, TTBR1 walks disabled. The table walks
+       and both RAM aliases are cacheable. MMIO stays Device-nGnRnE. */
+    uint64_t tcr = 25ul | (1ul << 8) | (1ul << 10) | (3ul << 12) | (1ul << 23);
+    uint64_t control = arch_configure_translation(exception_vectors, 0xff00ul, tcr);
     arch_switch_tables(kernel_tables.root);
-    arch_enable_translation(control | 1);
+    arch_enable_translation(control | (1ul << 12) | (1ul << 2) | 1ul);
 }
 
 void *user_display_backing(size_t bytes)
@@ -261,8 +275,8 @@ void *user_window_staging(size_t *bytes)
     if (!current || current->abi == PROGRAM_LINUX)
         return NULL;
 #if SOLIN_RAM_MIB >= 384
-    *bytes = IMAGE_STAGING_BASE - PROCESS_BACKING_END;
-    return (void *)PROCESS_BACKING_END;
+    *bytes = IMAGE_STAGING_BASE - WINDOW_STAGING_BASE;
+    return (void *)WINDOW_STAGING_BASE;
 #else
     *bytes = LINUX_WINDOW_SIZE - BLOCK_SIZE;
     return (void *)(current->backing + BLOCK_SIZE);
@@ -280,7 +294,7 @@ static size_t process_backing_bytes(void)
 
 size_t process_memory_reserved(void)
 {
-    return BLOCK_SIZE + process_backing_bytes() + IMAGE_STAGING_SIZE +
+    return TABLES_SIZE + process_backing_bytes() + IMAGE_STAGING_SIZE + arena_bytes +
            display_backing_size + window_memory_reserved() +
            gpu_stream_reserved();
 }
@@ -403,6 +417,9 @@ static void reset_process_tables(struct process *process, enum program_abi abi, 
 
 static void *backing_address(const struct process *process, uintptr_t address)
 {
+    if (process == arena_owner && address >= SOLIN_USER_ARENA &&
+        address - SOLIN_USER_ARENA < arena_bytes)
+        return (void *)(PROCESS_BACKING_END + (address - SOLIN_USER_ARENA));
     return (void *)(process->backing + (address - process->memory_base));
 }
 
@@ -446,6 +463,7 @@ static void copy_process_memory(struct process *child, const struct process *par
     child->linux_brk_start = parent->linux_brk_start;
     child->linux_brk = parent->linux_brk;
     child->linux_mmap_start = parent->linux_mmap_start;
+    child->linux_mmap_scan = parent->linux_mmap_scan;
     const uint64_t attributes = (SOLIN_PAGE_SIZE - 1ul) | PRIV_XN | USER_XN;
     uintptr_t address = parent->memory_base;
     size_t bytes = parent->abi == PROGRAM_LINUX ? LINUX_WINDOW_SIZE : BLOCK_SIZE;
@@ -453,9 +471,11 @@ static void copy_process_memory(struct process *child, const struct process *par
         uintptr_t va = address + offset;
         uint64_t descriptor = *page_descriptor(parent, va);
         if (descriptor) {
-            memcpy(backing_address(child, va), backing_address(parent, va), SOLIN_PAGE_SIZE);
-            *page_descriptor(child, va) = (uintptr_t)backing_address(child, va) |
-                                          (descriptor & attributes);
+            uintptr_t backing = (uintptr_t)backing_address(child, va);
+            memcpy((void *)backing, backing_address(parent, va), SOLIN_PAGE_SIZE);
+            if (!(descriptor & USER_XN))
+                arch_clean_code(backing, SOLIN_PAGE_SIZE);
+            *page_descriptor(child, va) = backing | (descriptor & attributes);
         }
     }
     arch_sync_instructions();
@@ -468,13 +488,19 @@ static bool process_user_range(const struct process *task, uintptr_t address, si
         return true;
     uintptr_t base = task->memory_base;
     size_t limit = task->abi == PROGRAM_LINUX ? LINUX_WINDOW_SIZE : BLOCK_SIZE;
+    size_t page_offset = 0;
+    if (task == arena_owner && address >= SOLIN_USER_ARENA) {
+        base = SOLIN_USER_ARENA;
+        limit = arena_bytes;
+        page_offset = BLOCK_SIZE / SOLIN_PAGE_SIZE;
+    }
     if (address < base || address - base >= limit || bytes > limit - (address - base))
         return false;
 
     size_t first = (address - base) / SOLIN_PAGE_SIZE;
     size_t last = (address - base + bytes - 1) / SOLIN_PAGE_SIZE;
     for (size_t page = first; page <= last; ++page) {
-        uint64_t descriptor = task->tables->app[page];
+        uint64_t descriptor = task->tables->app[page_offset + page];
         if ((descriptor & (TABLE_OR_PAGE | USER)) != (TABLE_OR_PAGE | USER) ||
             (writable && (descriptor & READ_ONLY)))
             return false;
@@ -506,6 +532,40 @@ static uintptr_t user_allocate(size_t bytes)
         arch_invalidate_translations();
     }
     return address;
+}
+
+static uintptr_t user_allocate_arena(size_t bytes)
+{
+#if SOLIN_RAM_MIB >= 384
+    if (!bytes || bytes > SOLIN_USER_ARENA_SIZE || arena_owner)
+        return 0;
+    arena_bytes = round_pages(bytes);
+    /* A native image uses only the first 2 MiB of its page table. */
+    uint64_t *entries = current->tables->app + BLOCK_SIZE / SOLIN_PAGE_SIZE;
+    const uint64_t flags = TABLE_OR_PAGE | NORMAL | INNER_SHAREABLE | ACCESSED | USER | PRIV_XN | USER_XN;
+    memset((void *)PROCESS_BACKING_END, 0, arena_bytes);
+    memset(arena_table, 0, sizeof(arena_table));
+    for (size_t offset = 0; offset < arena_bytes; offset += SOLIN_PAGE_SIZE)
+        entries[offset / SOLIN_PAGE_SIZE] = (PROCESS_BACKING_END + offset) | flags;
+    for (size_t offset = 0; offset < arena_bytes; offset += BLOCK_SIZE)
+        arena_table[offset / BLOCK_SIZE] = (uintptr_t)(entries + offset / SOLIN_PAGE_SIZE) | TABLE_OR_PAGE;
+    arena_owner = current;
+    current->tables->root[SOLIN_USER_ARENA >> 30] = (uintptr_t)arena_table | TABLE_OR_PAGE;
+    arch_invalidate_translations();
+    return SOLIN_USER_ARENA;
+#else
+    (void)bytes;
+    return 0;
+#endif
+}
+
+static void release_arena(struct process *process)
+{
+    if (arena_owner != process)
+        return;
+    process->tables->root[SOLIN_USER_ARENA >> 30] = 0;
+    arena_owner = NULL;
+    arena_bytes = 0;
 }
 
 static struct process *find_process(uint64_t pid)
@@ -694,6 +754,7 @@ static void clear_linux_tid(struct process *task)
 
 static void finish_process(struct process *process, int status)
 {
+    release_arena(process);
     gpu_stream_release(process - processes);
     window_process_exit(process->pid);
     audio_reset(process->pid);
@@ -1640,6 +1701,8 @@ static void load_segment(struct process *process, const struct program_segment *
             memcpy(backing_address(process, segment->address - prefix),
                    segment->data - prefix, segment->file_size + prefix);
         }
+        if (segment->flags & PF_X)
+            arch_clean_code((uintptr_t)backing_address(process, start), end - start);
     }
 }
 
@@ -1761,12 +1824,17 @@ static long load_process_image(struct process *process, unsigned slot, unsigned 
 
     if (program.abi == PROGRAM_SOLIN)
         envc = 0;
-    const char *default_environment[] = {"PATH=/bin:/usr/bin", "TERM=xterm", "HOME=/", "DISPLAY=127.0.0.1:0"};
+    const char *default_environment[] = {
+        "PATH=/bin:/usr/bin", "TERM=xterm", "HOME=/",
+        /* Our X11 display has no RENDER extension. GTK can composite into
+           image buffers locally and send the completed pixels to the server. */
+        "DISPLAY=127.0.0.1:0", "GDK_RENDERING=image",
+    };
     if (!from_linux_exec && (program.interpreter || depth)) {
         envc = sizeof(default_environment) / sizeof(*default_environment);
         struct solin_display_size display;
         if (display_dimensions(&display) < 0)
-            --envc;
+            envc -= 2;
         else
             default_environment[0] = "PATH=/usr/bin:/bin";
         envp = default_environment;
@@ -1811,6 +1879,7 @@ static long load_process_image(struct process *process, unsigned slot, unsigned 
         return SOLIN_PROCESS_FULL;
     release_vfork_memory(process);
     process->backing = backing;
+    release_arena(process);
     reset_process_tables(process, program.abi, program.base);
     process->context = (struct user_context){
         .pc = interpreter.entry ? interpreter.entry : program.entry,
@@ -1832,6 +1901,7 @@ static long load_process_image(struct process *process, unsigned slot, unsigned 
     process->linux_brk_start = program.image_end;
     process->linux_brk = program.image_end;
     process->linux_mmap_start = mmap_start;
+    process->linux_mmap_scan = mmap_start;
     process->heap_used = 0;
     process->heap_mapped = 0;
     arch_sync_instructions();
@@ -2033,6 +2103,21 @@ static long process_pty_read(int fd, uintptr_t address, size_t count, unsigned l
     }
     current->pty_deadline = 0;
     return result;
+}
+
+static bool native_fd_ready(struct process *p, unsigned reads, unsigned writes)
+{
+    unsigned requested = reads | writes;
+    bool console_input = process_terminal_input(p);
+    for (unsigned fd = 0; requested; ++fd, requested >>= 1) {
+        if (!(requested & 1u))
+            continue;
+        unsigned bit = 1u << fd;
+        unsigned events = (reads & bit ? LINUX_POLLIN : 0) | (writes & bit ? LINUX_POLLOUT : 0);
+        if (fd_linux_poll(&p->descriptors, fd, events, console_input))
+            return true;
+    }
+    return false;
 }
 
 static long linux_clone(const struct user_context *frame)
@@ -2314,6 +2399,9 @@ static bool linux_pages_all(uintptr_t start, size_t bytes, bool mapped)
 static void linux_clear_pages(uintptr_t start, size_t bytes)
 {
     memset(page_descriptor(current, start), 0, bytes / SOLIN_PAGE_SIZE * sizeof(uint64_t));
+    struct process *owner = linux_memory_process(current);
+    if (start < owner->linux_mmap_scan && start + bytes > owner->linux_mmap_start)
+        owner->linux_mmap_scan = start < owner->linux_mmap_start ? owner->linux_mmap_start : start;
     arch_invalidate_translations();
 }
 
@@ -2321,21 +2409,27 @@ static void linux_protect_pages(uintptr_t start, size_t bytes, unsigned prot)
 {
     protect_pages(current, start, bytes, prot != 0, prot & LINUX_PROT_WRITE, prot & LINUX_PROT_EXEC);
     arch_invalidate_translations();
-    if (prot & LINUX_PROT_EXEC)
+    if (prot & LINUX_PROT_EXEC) {
+        arch_clean_code((uintptr_t)backing_address(current, start), bytes);
         arch_sync_instructions();
+    }
 }
 
 static uintptr_t linux_available_mapping(uintptr_t hint, size_t bytes, uintptr_t limit)
 {
-    uintptr_t begin = linux_memory_process(current)->linux_mmap_start;
+    struct process *owner = linux_memory_process(current);
     hint = program_page_start(hint);
-    if (hint >= begin && linux_memory_range(hint, bytes, limit) &&
+    if (hint >= owner->linux_mmap_start && linux_memory_range(hint, bytes, limit) &&
         linux_pages_all(hint, bytes, false))
         return hint;
 
+    /* Skip a prefix that contains only mapped pages. Unmapping moves the cursor
+       back, so unhinted allocations still find the first usable hole. */
     size_t available = 0;
-    for (uintptr_t end = begin; end < limit; end += SOLIN_PAGE_SIZE) {
+    for (uintptr_t end = owner->linux_mmap_scan; end < limit; end += SOLIN_PAGE_SIZE) {
         if (*page_descriptor(current, end)) {
+            if (end == owner->linux_mmap_scan)
+                owner->linux_mmap_scan += SOLIN_PAGE_SIZE;
             available = 0;
         } else {
             available += SOLIN_PAGE_SIZE;
@@ -2382,11 +2476,15 @@ static long linux_mmap(uintptr_t address, size_t length, unsigned prot, unsigned
             return linux_file_result(file_bytes);
     }
 
-    void *backing = backing_address(current, address);
-    memset(backing, 0, bytes);
+    uint8_t *backing = backing_address(current, address);
     if (file_bytes)
         memcpy(backing, staging, file_bytes);
+    if ((size_t)file_bytes < bytes)
+        memset(backing + file_bytes, 0, bytes - file_bytes);
     linux_protect_pages(address, bytes, prot);
+    struct process *owner = linux_memory_process(current);
+    if (address <= owner->linux_mmap_scan && address + bytes > owner->linux_mmap_scan)
+        owner->linux_mmap_scan = address + bytes;
     return address;
 }
 
@@ -3905,8 +4003,23 @@ static long dispatch(struct user_context *frame)
         current->delay_deadline = 0;
         return 0;
     }
+    case SOLIN_SYS_FD_WAIT: {
+        unsigned reads = a0, writes = a1, timeout = a2;
+        if ((reads | writes) >> SOLIN_FD_MAX)
+            return SOLIN_FILE_INVALID;
+        uint64_t now = uptime_millis();
+        if (!current->delay_deadline)
+            current->delay_deadline = now + timeout;
+        bool ready = native_fd_ready(current, reads, writes);
+        if (!ready && now < current->delay_deadline)
+            return SOLIN_FD_BLOCKED;
+        current->delay_deadline = 0;
+        return ready;
+    }
     case SOLIN_SYS_ALLOC:
         return user_allocate(a0);
+    case SOLIN_SYS_ALLOC_ARENA:
+        return user_allocate_arena(a0);
     case SOLIN_SYS_FILE_READ:
     case SOLIN_SYS_FILE_WRITE:
     case SOLIN_SYS_FILE_COPY:
@@ -4108,6 +4221,9 @@ static bool blocked_ready(struct process *p)
     switch (p->context.x[8]) {
     case SOLIN_SYS_PROCESS_DELAY:
         return uptime_millis() >= p->delay_deadline;
+    case SOLIN_SYS_FD_WAIT:
+        return uptime_millis() >= p->delay_deadline ||
+               native_fd_ready(p, p->context.x[0], p->context.x[1]);
     case SOLIN_SYS_WINDOW:
         return window_ready(p->pid, p->context.x[0], p->context.x[1]);
     case SOLIN_SYS_GUI_INPUT:
@@ -4267,7 +4383,7 @@ static bool timed_process_pending(void)
         }
         unsigned long call = p->context.x[8];
         if (call == SOLIN_SYS_WINDOW || call == SOLIN_SYS_GUI_INPUT || call == SOLIN_SYS_RECVFROM_TIMEOUT ||
-            call == SOLIN_SYS_PROCESS_DELAY || call == SOLIN_SYS_PTY_READ ||
+            call == SOLIN_SYS_PROCESS_DELAY || call == SOLIN_SYS_FD_WAIT || call == SOLIN_SYS_PTY_READ ||
             call == SOLIN_SYS_SERVICE_CALL)
             return true;
         if (call == SOLIN_SYS_SERVICE_CONTROL &&

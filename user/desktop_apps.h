@@ -69,7 +69,11 @@ static inline bool desktop_app_read(const char *entry, struct desktop_app *app)
         return false;
     app->argc = 0;
     app->argv[app->argc++] = lines[2];
-    if (app->x11) {
+    bool explicit_display = false;
+    for (unsigned i = 3; app->x11 && i < count; ++i)
+        if (!strcmp(lines[i], "-display") || !strcmp(lines[i], "--display"))
+            explicit_display = true;
+    if (app->x11 && !explicit_display) {
         app->argv[app->argc++] = "-display";
         app->argv[app->argc++] = "127.0.0.1:0";
     }

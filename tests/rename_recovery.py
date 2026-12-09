@@ -85,12 +85,16 @@ def read_roots(volume):
 
 
 def check_payload_corruption(volume):
-    # Locate a unique guest-written string on this disposable disk, then flip
-    # a byte in its allocated data block without changing the saved checksum.
+    # Corrupt an interior block so the filesystem has to check every block in
+    # a batched read, including the ones after its first successful block.
     marker = "solin-fsck-data-" + uuid.uuid4().hex
-    with boot(volume) as sh:
-        assert sh("write integrity " + marker) == ""
     command = ["docker", "run", "--rm", "-i", "-v", volume + ":/data", "--entrypoint"]
+    with tempfile.TemporaryDirectory() as temp:
+        fixture = Path(temp).resolve() / "integrity"
+        fixture.write_bytes(b"A" * (5 * 4096) + marker.encode() + b"B" * (5 * 4096))
+        subprocess.run(["docker", "run", "--rm", "-v", volume + ":/data",
+                        "-v", str(fixture) + ":/fixture:ro", "--entrypoint", "disktool", IMAGE,
+                        "install-file", "/data/solin.img", "/integrity", "/fixture"], check=True)
     output = subprocess.check_output(command + ["grep", IMAGE, "-aboF", marker, "/data/solin.img"])
     offsets = {int(line.split(b":", 1)[0]) for line in output.splitlines()}
     assert len(offsets) == 1, offsets
@@ -98,6 +102,8 @@ def check_payload_corruption(volume):
                    ["dd", IMAGE, "of=/data/solin.img", "bs=1", f"seek={offsets.pop()}",
                     "conv=notrunc,fsync", "status=none"], input=b"X", check=True)
     with boot(volume) as sh:
+        result = sh("cat integrity")
+        assert "I/O failed. Check the disk." in result and "AAAA" not in result, result
         assert "Filesystem check failed" in sh("fsck")
     checked = subprocess.run(command + ["disktool", IMAGE, "check", "/data/solin.img"],
                              capture_output=True)

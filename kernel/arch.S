@@ -72,6 +72,26 @@ arch_enable_translation:
     isb
     ret
 
+.global arch_clean_code
+arch_clean_code:
+    cbz x1, 2f
+    .inst 0xd53b0022  // mrs x2, ctr_el0
+    and x4, x2, #0x10000000  // IDC: instruction fetch is coherent with the data cache.
+    cbnz x4, 2f
+    .inst 0xd3504c42  // ubfx x2, x2, #16, #4 (DminLine)
+    mov x3, #4
+    .inst 0x9ac22063  // lsl x3, x3, x2
+    add x1, x0, x1
+    sub x2, x3, #1
+    .inst 0x8a220000  // bic x0, x0, x2
+1:
+    .inst 0xd50b7b20  // dc cvau, x0
+    add x0, x0, x3
+    cmp x0, x1
+    b.lo 1b
+2:
+    ret
+
 .global arch_sync_instructions
 arch_sync_instructions:
     dsb ish

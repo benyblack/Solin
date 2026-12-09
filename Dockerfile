@@ -1,4 +1,4 @@
-ARG SOLIN_RAM_MIB=400
+ARG SOLIN_RAM_MIB=768
 FROM debian:trixie-slim AS build
 RUN apt-get update && apt-get install -y --no-install-recommends gcc binutils libc6-dev && rm -rf /var/lib/apt/lists/*
 WORKDIR /src
@@ -12,8 +12,9 @@ COPY kernel/ kernel/
 COPY boot/ boot/
 # The loader publishes filesystem checkpoints before enabling the MMU. Its
 # memory accesses must respect the alignment of the on-disk fields.
-RUN gcc $CFLAGS -DSOLIN_RAM_MIB=$SOLIN_RAM_MIB -Ikernel -Iboot $LDFLAGS -Wl,-T,kernel/link.ld $(cat kernel/units) -o /solin.elf && \
-    gcc $CFLAGS -mstrict-align -ffunction-sections -fdata-sections -Ikernel -Iboot $LDFLAGS -Wl,--gc-sections,-T,boot/link.ld boot/start.S boot/loader.c boot/kernel_image.c boot/slots.c boot/watchdog.c kernel/block.c kernel/store.c kernel/memory.c kernel/arch.S -o /boot.elf
+# HVF can emulate MMIO loads and stores that have an instruction syndrome.
+RUN gcc $CFLAGS -fno-auto-inc-dec -DSOLIN_RAM_MIB=$SOLIN_RAM_MIB -Ikernel -Iboot $LDFLAGS -Wl,-T,kernel/link.ld $(cat kernel/units) -o /solin.elf && \
+    gcc $CFLAGS -fno-auto-inc-dec -mstrict-align -ffunction-sections -fdata-sections -Ikernel -Iboot $LDFLAGS -Wl,--gc-sections,-T,boot/link.ld boot/start.S boot/loader.c boot/kernel_image.c boot/slots.c boot/watchdog.c kernel/block.c kernel/store.c kernel/memory.c kernel/arch.S -o /boot.elf
 
 FROM build AS user
 RUN apt-get update && apt-get install -y --no-install-recommends musl-dev && rm -rf /var/lib/apt/lists/*
@@ -82,6 +83,39 @@ RUN /src/configure --target-list=aarch64-softmmu --without-default-features --di
 COPY tools/qemu-vnc-refresh.patch /build/vnc.patch
 RUN patch --directory=/src --strip=1 < /build/vnc.patch && ninja -j 12 qemu-system-aarch64 && strip qemu-system-aarch64
 
+FROM alpine:3.22@sha256:49340b346798875b5592e5d420241f2f9cfba5f47e62ebb1446a1b34734e898f AS gtk-support
+# GIO reads the text MIME database when it cannot map mime.cache.
+RUN apk add --no-cache galculator=2.1.4-r4 librsvg=2.60.0-r0 && \
+    pixbuf=/usr/lib/gdk-pixbuf-2.0/2.10.0 && \
+    svg="$pixbuf/loaders/libpixbufloader_svg.so" && \
+    mkdir -p /support/usr/share/mime /support/usr/share/icons/hicolor/48x48/apps \
+        "/support$pixbuf/loaders" /support/lib && \
+    cp /usr/share/mime/aliases /usr/share/mime/globs2 /usr/share/mime/magic \
+       /usr/share/mime/subclasses /support/usr/share/mime/ && \
+    cp /usr/share/icons/hicolor/index.theme /support/usr/share/icons/hicolor/ && \
+    cp /usr/share/icons/hicolor/48x48/apps/galculator.png /support/usr/share/icons/hicolor/48x48/apps/ && \
+    cp "$svg" "/support$svg" && \
+    gdk-pixbuf-query-loaders "$svg" > "/support$pixbuf/loaders.cache" && \
+    grep -q '^"svg"' "/support$pixbuf/loaders.cache" && \
+    ldd /usr/bin/galculator > /tmp/galculator.ldd && ldd "$svg" > /tmp/svg.ldd && \
+    for app in galculator svg; do \
+        awk '$2 == "=>" && $3 ~ /^\// {print $3}' "/tmp/$app.ldd" | sort -u > "/tmp/$app.libs"; \
+    done && \
+    comm -13 /tmp/galculator.libs /tmp/svg.libs > /tmp/svg-extra.libs && \
+    while IFS= read -r lib; do cp -L "$lib" /support/lib/ || exit 1; done < /tmp/svg-extra.libs
+
+FROM gtk-support AS galculator-build
+RUN apk add --no-cache build-base gtk+3.0-dev flex bison intltool automake
+ADD --checksum=sha256:01cfafe6606e7ec45facb708ef85efd6c1e8bb41001a999d28212a825ef778ae \
+    https://distfiles.alpinelinux.org/distfiles/v3.22/galculator-2.1.4.tar.bz2 /src/galculator-2.1.4.tar.bz2
+COPY tools/galculator-preferences.patch /src/galculator-preferences.patch
+WORKDIR /src
+RUN tar -xf galculator-2.1.4.tar.bz2 && cd galculator-2.1.4 && \
+    patch -p1 < ../galculator-preferences.patch && \
+    cp /usr/share/automake-*/config.guess /usr/share/automake-*/config.sub . && \
+    ./configure --prefix=/usr CFLAGS='-Os -fcommon' && \
+    make -C src -j 4 && strip src/galculator
+
 FROM debian:trixie-slim
 ARG SOLIN_RAM_MIB
 RUN apt-get update && apt-get install -y --no-install-recommends qemu-system-arm novnc python3-aiohttp openssh-client && rm -rf /var/lib/apt/lists/*
@@ -92,6 +126,9 @@ COPY user/tinycc/COPYING /usr/share/doc/solin/TinyCC-COPYING
 COPY --from=image /usr/local/bin/ /usr/local/bin/
 COPY --from=image /solin.img /data/solin.img
 COPY --from=image /usr/share/solin/ /usr/share/solin/
+COPY --from=gtk-support /support/ /usr/share/solin/gtk-support/
+COPY --from=galculator-build /src/galculator-2.1.4/src/galculator /usr/share/solin/galculator.elf
+COPY --from=galculator-build /src/galculator-2.1.4.tar.bz2 /src/galculator-preferences.patch /usr/share/doc/solin/
 COPY --from=kernel /solin.elf /solin.elf
 COPY --from=kernel /boot.elf /boot.elf
 RUN echo "$SOLIN_RAM_MIB" > /usr/share/solin/ram-mib

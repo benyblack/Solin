@@ -61,7 +61,7 @@ struct window_launch {
 };
 
 struct window {
-    unsigned id;
+    unsigned id, popup_parent, popup_flags;
     int width;
     struct solin_display_size minimum;
     struct rect frame, restore_frame, normal_frame;
@@ -81,7 +81,9 @@ static struct desktop {
     bool toolbar_open, toolbar_uploaded, menu_uploaded, atomic_scanout;
     struct rect clip;
     struct window windows[SOLIN_WINDOW_MAX];
+    struct window popups[SOLIN_WINDOW_POPUP_MAX];
     unsigned count, focused, dragged, capture, capture_buttons;
+    unsigned hovered;
     unsigned resize_edges;
     bool xeyes_available;
     enum desktop_text_size text_size;
@@ -155,7 +157,7 @@ static struct rect maximize_button(struct rect frame)
 static struct rect content(const struct window *w)
 {
     struct rect frame = w->frame;
-    if (w->fullscreen)
+    if (w->fullscreen || w->popup_parent)
         return frame;
     return (struct rect){frame.x + 1, frame.y + TITLE_HEIGHT, w->width,
                          frame.h - TITLE_HEIGHT - 1};
@@ -167,6 +169,30 @@ static struct window *lookup(struct desktop *d, unsigned id)
         if (d->windows[i].id == id)
             return &d->windows[i];
     return NULL;
+}
+
+static struct window *find_popup(struct desktop *d, unsigned id)
+{
+    for (unsigned i = 0; id && i < SOLIN_WINDOW_POPUP_MAX; ++i)
+        if (d->popups[i].id == id)
+            return &d->popups[i];
+    return NULL;
+}
+
+static bool popup_visible(const struct desktop *d, const struct window *w)
+{
+    return w->id && w->popup_parent == d->focused;
+}
+
+static unsigned pointer_popup(const struct desktop *d)
+{
+    unsigned id = 0;
+    for (unsigned i = 0; i < SOLIN_WINDOW_POPUP_MAX; ++i) {
+        const struct window *w = &d->popups[i];
+        if (popup_visible(d, w) && !(w->popup_flags & SOLIN_POPUP_POINTER_PASSTHROUGH) && w->id > id)
+            id = w->id;
+    }
+    return id;
 }
 
 static const struct window *front_window(const struct desktop *d)
@@ -338,6 +364,16 @@ static void draw_window(struct desktop *d, const struct window *w)
     read_surface(d, w, area, clipped, 0);
 }
 
+static void draw_popups(struct desktop *d)
+{
+    for (unsigned i = 0; i < SOLIN_WINDOW_POPUP_MAX; ++i) {
+        const struct window *w = &d->popups[i];
+        struct rect clipped = intersect(w->frame, d->clip);
+        if (popup_visible(d, w) && clipped.w && clipped.h)
+            read_surface(d, w, w->frame, clipped, 0);
+    }
+}
+
 static int menu_width(const struct desktop *d)
 {
     return d->text_size == DESKTOP_TEXT_LARGE ? 306 : 252;
@@ -460,6 +496,7 @@ static void draw(struct desktop *d)
             fill(d, d->clip, 0);
             read_surface(d, front, area, d->clip, 0);
         }
+        draw_popups(d);
         return;
     }
     /* Most movie updates fit inside the front window. An opaque band already
@@ -470,6 +507,7 @@ static void draw(struct desktop *d)
         struct rect visible = intersect(area, d->clip);
         if (visible.w == d->clip.w && visible.h == d->clip.h &&
             read_surface(d, front, area, visible, SOLIN_WINDOW_READ_OPAQUE) == 1) {
+            draw_popups(d);
             draw_menu(d);
             draw_pointer(d);
             return;
@@ -480,6 +518,7 @@ static void draw(struct desktop *d)
     for (unsigned i = 0; i < d->count; ++i)
         if (!d->windows[i].minimized)
             draw_window(d, &d->windows[i]);
+    draw_popups(d);
     draw_menu(d);
     draw_pointer(d);
 }
@@ -559,7 +598,7 @@ static bool gpu_window_surface(const struct window *w, struct solin_window_gpu_s
 static int gpu_window(struct desktop *d, struct gpu_scene *scene, struct window *w)
 {
     struct rect area = content(w);
-    if (visible(w->frame, scene->region)) {
+    if (!w->popup_parent && visible(w->frame, scene->region)) {
         struct rect title = titlebar(w->frame);
         unsigned texture = GPU_TITLE_BASE + w->texture_slot;
         if (visible(title, scene->region) &&
@@ -627,6 +666,9 @@ static int gpu_draw_scene(struct desktop *d, struct rect region,
     gpu_layer(&scene, GPU_TOOLBAR, toolbar);
     for (unsigned i = 0; i < d->count; ++i)
         if (!d->windows[i].minimized && gpu_window(d, &scene, &d->windows[i]) < 0)
+            return -1;
+    for (unsigned i = 0; i < SOLIN_WINDOW_POPUP_MAX; ++i)
+        if (popup_visible(d, &d->popups[i]) && gpu_window(d, &scene, &d->popups[i]) < 0)
             return -1;
     if (d->menu_open) {
         struct rect panel = menu_panel(d);
@@ -879,9 +921,16 @@ static bool activate_window(struct desktop *d, unsigned id, bool raise)
     bool restored = previous && previous->fullscreen && change_fullscreen(d, previous, false);
     struct rect previous_title = previous ? titlebar(previous->frame) : (struct rect){0};
     if (d->focused != id) {
+        unsigned old_focus = d->focused;
         send(d->focused, (solin_gui_event_t){.type = SOLIN_WINDOW_FOCUS, .value = SOLIN_GUI_RELEASE});
         d->focused = id;
         send(id, (solin_gui_event_t){.type = SOLIN_WINDOW_FOCUS, .value = SOLIN_GUI_PRESS});
+        for (unsigned i = 0; i < SOLIN_WINDOW_POPUP_MAX; ++i) {
+            const struct window *w = &d->popups[i];
+            if (w->id && (w->popup_parent == old_focus || w->popup_parent == id) &&
+                !repaint(d, w->frame))
+                return false;
+        }
     }
     if (target) {
         target->minimized = false;
@@ -1006,6 +1055,19 @@ static void identify_window(struct desktop *d, struct window *w, long pid, long 
     }
 }
 
+static struct rect place_frame(struct desktop *d, struct rect frame)
+{
+    /* A frame fitted to the display has no horizontal room to move. */
+    if (frame.w == d->width) {
+        frame.x = 0;
+        if (frame.h <= d->height - BAR)
+            frame.y = min(frame.y, d->height - frame.h);
+    }
+    frame.x = max(32 - frame.w, min(d->width - 32, frame.x));
+    frame.y = max(BAR, min(d->height - TITLE_HEIGHT, frame.y));
+    return frame;
+}
+
 static bool restore_layout(struct desktop *d, struct window *w,
                            const struct desktop_session_window *saved)
 {
@@ -1022,9 +1084,9 @@ static bool restore_layout(struct desktop *d, struct window *w,
     }
     int minimum = w->minimum.width ? MIN_RESIZABLE_FRAME_WIDTH : MIN_FRAME_WIDTH;
     struct rect frame = {saved->x, saved->y, max(minimum, width + 2), height + TITLE_HEIGHT + 1};
-    frame.x = changed_display ? max(0, min(d->width - frame.w, frame.x)) :
-                               max(32 - frame.w, min(d->width - 32, frame.x));
-    frame.y = max(BAR, min(d->height - TITLE_HEIGHT, frame.y));
+    if (changed_display)
+        frame.x = max(0, min(d->width - frame.w, frame.x));
+    frame = place_frame(d, frame);
     if (width == w->width && frame.h == w->frame.h) {
         w->frame = frame;
     } else if (!resize_frame(w, frame, width)) {
@@ -1104,8 +1166,62 @@ static bool add(struct desktop *d, const struct solin_window_manager_event *even
     return focus(d, w->id);
 }
 
+static bool update_popup(struct desktop *d, const struct solin_window_manager_event *event)
+{
+    struct window *w = find_popup(d, event->id);
+    if (!w)
+        for (unsigned i = 0; i < SOLIN_WINDOW_POPUP_MAX; ++i) {
+            if (!d->popups[i].id) {
+                w = &d->popups[i];
+                w->texture_slot = SOLIN_WINDOW_MAX + i;
+                break;
+            }
+        }
+    if (!w)
+        return true;
+    struct rect old = w->frame;
+    w->id = event->id;
+    w->popup_parent = event->popup.parent;
+    w->popup_flags = event->popup.flags;
+    w->frame = (struct rect){event->popup.position.x, event->popup.position.y,
+                             event->window.width, event->window.height};
+    w->texture_width = 0;
+    return repaint(d, old.w ? cover(old, w->frame) : w->frame);
+}
+
+static bool configure_window(struct desktop *d, const struct solin_window_manager_event *event)
+{
+    struct window *w = lookup(d, event->id);
+    if (!w)
+        return true;
+    struct rect old = w->frame;
+    w->width = event->window.width;
+    w->minimum = event->minimum;
+    w->frame.w = max(w->minimum.width ? MIN_RESIZABLE_FRAME_WIDTH : MIN_FRAME_WIDTH, w->width + 2);
+    w->frame.h = event->window.height + TITLE_HEIGHT + 1;
+    w->frame.x = max(0, min(w->frame.x, d->width - w->frame.w));
+    w->frame.y = max(BAR, min(w->frame.y, d->height - w->frame.h));
+    w->texture_width = 0;
+    place(w);
+    return w->minimized || repaint(d, cover(old, w->frame));
+}
+
 static bool remove_window(struct desktop *d, unsigned id)
 {
+    struct window *popup = find_popup(d, id);
+    if (popup) {
+        struct rect old = popup->frame;
+        if (d->gpu >= 0 && graphics_delete(d->gpu, GPU_SURFACE_BASE + popup->texture_slot) < 0)
+            cpu_compositor(d);
+        *popup = (struct window){0};
+        if (d->capture == id) {
+            d->capture = 0;
+            d->capture_buttons = 0;
+        }
+        if (d->hovered == id)
+            d->hovered = 0;
+        return repaint(d, old);
+    }
     struct window *w = lookup(d, id);
     if (!w)
         return true;
@@ -1121,6 +1237,8 @@ static bool remove_window(struct desktop *d, unsigned id)
     --d->count;
     if (d->dragged == id)
         d->dragged = 0;
+    if (d->hovered == id)
+        d->hovered = 0;
     if (d->capture == id) {
         d->capture = 0;
         d->capture_buttons = 0;
@@ -1138,8 +1256,11 @@ static bool repaint_surface(struct desktop *d, unsigned id, struct solin_window_
 {
     struct window *w = lookup(d, id);
     if (!w)
+        w = find_popup(d, id);
+    if (!w)
         return true;
-    if (w->minimized || (d->fullscreen && d->fullscreen != id)) {
+    if (w->popup_parent ? !popup_visible(d, w) :
+        w->minimized || (d->fullscreen && d->fullscreen != id)) {
         w->texture_width = 0;
         return true;
     }
@@ -1435,6 +1556,8 @@ static unsigned hit(struct desktop *d, int x, int y)
 static void send_pointer(struct desktop *d, unsigned id, solin_gui_event_t event)
 {
     const struct window *w = lookup(d, id);
+    if (!w)
+        w = find_popup(d, id);
     if (w) {
         struct rect area = content(w);
         event.x -= area.x;
@@ -1459,8 +1582,9 @@ static bool move_pointer(struct desktop *d, int x, int y)
         if (d->resize_edges) {
             resize(d, drag, x, y);
         } else {
-            drag->frame.x = max(32 - former.w, min(d->width - 32, x - d->drag_dx));
-            drag->frame.y = max(BAR, min(d->height - TITLE_HEIGHT, y - d->drag_dy));
+            drag->frame.x = x - d->drag_dx;
+            drag->frame.y = y - d->drag_dy;
+            drag->frame = place_frame(d, drag->frame);
             place(drag);
         }
         return repaint(d, cover(cover(former, drag->frame), cover(old, now)));
@@ -1502,6 +1626,13 @@ static bool pointer_button(struct desktop *d, solin_gui_event_t event)
     if (d->capture) {
         d->capture_buttons |= bit;
         send_pointer(d, d->capture, event);
+        return true;
+    }
+    unsigned popup = pointer_popup(d);
+    if (popup) {
+        d->capture = popup;
+        d->capture_buttons |= bit;
+        send_pointer(d, popup, event);
         return true;
     }
     if (d->fullscreen) {
@@ -1675,16 +1806,26 @@ static bool hardware(struct desktop *d, solin_gui_event_t event)
         return desktop_key(d, event);
     if (!move_pointer(d, event.x, event.y))
         return false;
+    unsigned target = 0;
+    if (!d->menu_open && !d->dragged) {
+        target = d->capture ? d->capture : pointer_popup(d);
+        if (!target) {
+            const struct window *w = lookup(d, hit(d, event.x, event.y));
+            if (w && contains(content(w), event.x, event.y))
+                target = w->id;
+        }
+    }
+    if (d->hovered != target) {
+        solin_gui_event_t leave = event;
+        leave.type = SOLIN_WINDOW_POINTER_LEAVE;
+        send_pointer(d, d->hovered, leave);
+        d->hovered = target;
+    }
     if (event.type == SOLIN_GUI_BUTTON)
         return pointer_button(d, event);
     if (d->menu_open)
         return menu_select(d, menu_hit(d, event.x, event.y));
-    if (!d->dragged) {
-        unsigned id = d->capture ? d->capture : hit(d, event.x, event.y);
-        const struct window *w = lookup(d, id);
-        if (d->capture || (w && contains(content(w), event.x, event.y)))
-            send_pointer(d, id, event);
-    }
+    send_pointer(d, target, event);
     return true;
 }
 
@@ -1721,6 +1862,8 @@ static bool dispatch(struct desktop *d, const struct solin_window_manager_event 
 {
     switch (event->type) {
     case SOLIN_WINDOW_ADDED: return add(d, event);
+    case SOLIN_WINDOW_POPUP: return update_popup(d, event);
+    case SOLIN_WINDOW_CONFIGURED: return configure_window(d, event);
     case SOLIN_WINDOW_REMOVED: return remove_window(d, event->id);
     case SOLIN_WINDOW_DAMAGE: return repaint_surface(d, event->id, event->damage);
     case SOLIN_WINDOW_HARDWARE: return hardware(d, event->input);

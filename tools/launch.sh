@@ -3,6 +3,17 @@ set -eu
 
 disk=/data/solin.img
 sample=/usr/share/solin/hello.elf
+factory_kernels=/usr/share/solin/factory-kernels.sha256
+
+factory_kernel() {
+    digest=$(sha256sum "$1") || return 1
+    if grep -q "^${digest%% *} " "$factory_kernels"; then
+        return 0
+    fi
+    # GCC's temporary object names can differ across otherwise identical builds.
+    canonical=$(LC_ALL=C sed -zE 's/^cc[[:alnum:]]{6}\.o$/ccXXXXXX.o/' "$1" | sha256sum) || return 1
+    awk -v digest="${canonical%% *}" '$3 == digest { found = 1; exit } END { exit !found }' "$factory_kernels"
+}
 
 # The entry point holds the volume lock across disk edits and QEMU execution.
 # Stage offline edits beside the image so a failed install leaves it intact.
@@ -28,15 +39,16 @@ edit_disk() (
         *:0) solin-seed "$pending" existing-userland || exit 1 ;;
         *:1) solin-seed "$pending" existing-shell || exit 1 ;;
         *:2) solin-seed "$pending" existing-native || exit 1 ;;
-        *:3|*:4|*:5|*:6|*:7|*:8|*:9|*:10|*:11|*:12|*:13|*:14|*:15|*:16|*:17|*:18|*:19|*:20|*:21|*:22|*:23|*:24|*:25|*:26|*:27|*:28|*:29|*:30|*:31|*:32|*:33|*:34)
+        *:[3-9]|*:1[0-9]|*:2[0-9]|*:3[0-9]|*:40|*:41|*:42|*:43)
             solin-seed "$pending" "stock-v$release" || exit 1 ;;
-        *:35) ;;
+        *:44) disktool mark-release "$pending" || exit 1 ;;
+        *:45) ;;
         *) echo "Unsupported system release $release." >&2; exit 1 ;;
     esac
     if [ "$(stat -c %s "$pending")" = 134217728 ]; then
         disktool boot-seed "$pending" /solin.elf || exit 1
     fi
-    if [ "$release" -ge 3 ] && [ "$release" -lt 35 ] && [ "$bytes" != 134217728 ]; then
+    if [ "$release" -ge 3 ] && [ "$release" -lt 44 ] && [ "$bytes" != 134217728 ]; then
         # A previous upgrade may already have moved the confirmed kernel to B.
         # Only rotate factory slots, preserving custom kernels and managed releases.
         slot=$(disktool factory-upgrade-slot "$pending") || exit 1
@@ -44,11 +56,9 @@ edit_disk() (
             other=a
             [ "$slot" = b ] || other=b
             disktool extract "$pending" "/boot/kernel-$slot.elf" > "$pending.dependency" || exit 1
-            active=$(sha256sum "$pending.dependency") || exit 1
-            if grep -q "^${active%% *} " /usr/share/solin/factory-kernels.sha256; then
+            if factory_kernel "$pending.dependency"; then
                 if disktool extract "$pending" "/boot/kernel-$other.elf" > "$pending.dependency"; then
-                    previous=$(sha256sum "$pending.dependency") || exit 1
-                    if ! grep -q "^${previous%% *} " /usr/share/solin/factory-kernels.sha256; then
+                    if ! factory_kernel "$pending.dependency"; then
                         slot=
                     fi
                 else
@@ -66,6 +76,14 @@ edit_disk() (
                         32) backup=/data/solin-before-v33.img ;;
                         33) backup=/data/solin-before-v34.img ;;
                         34) backup=/data/solin-before-v35.img ;;
+                        35) backup=/data/solin-before-v36.img ;;
+                        36) backup=/data/solin-before-v37.img ;;
+                        37) backup=/data/solin-before-v38.img ;;
+                        38) backup=/data/solin-before-v39.img ;;
+                        39) backup=/data/solin-before-v40.img ;;
+                        40) backup=/data/solin-before-v41.img ;;
+                        41) backup=/data/solin-before-v42.img ;;
+                        42|43) backup=/data/solin-before-v44.img ;;
                     esac
                     if [ ! -e "$backup" ]; then
                         ln "$disk" "$backup" || exit 1
@@ -134,10 +152,40 @@ edit_disk() (
                 ./etc/ssh/ssh_config|./etc/ssl/cert.pem|./etc/ssl/certs/ca-certificates.crt)
                     disktool source "$pending" "/${file#./}" "$tree/${file#./}" || exit 1
                     continue ;;
+                ./usr/share/mime/*|./usr/share/icons/hicolor/*)
+                    disktool source "$pending" "/${file#./}" "$tree/${file#./}" || exit 1
+                    continue ;;
+                ./usr/lib/gdk-pixbuf-2.0/2.10.0/loaders.cache)
+                    cache=/${file#./}
+                    if disktool extract "$pending" "$cache" > "$pending.dependency"; then
+                        if ! grep -q '^"svg" ' "$pending.dependency"; then
+                            printf '\n' >> "$pending.dependency" || exit 1
+                            cat "$tree/${file#./}" >> "$pending.dependency" || exit 1
+                            disktool install-file "$pending" "$cache" "$pending.dependency" || exit 1
+                        fi
+                    else
+                        [ "$?" = 3 ] || exit 1
+                        disktool install-file "$pending" "$cache" "$tree/${file#./}" || exit 1
+                    fi
+                    continue ;;
             esac
             install_dependency "/${file#./}" "$tree/${file#./}" "$operation" || exit 1
         done
     )
+    galculator=/usr/share/solin/galculator.elf
+    if [ "$1" = install-galculator ]; then
+        install_tree /usr/share/solin/gtk-support || exit 1
+    elif [ "$release" -lt 45 ]; then
+        if disktool extract "$pending" /bin/galculator > "$pending.dependency"; then
+            previous=$(sha256sum "$pending.dependency") || exit 1
+            install_tree /usr/share/solin/gtk-support || exit 1
+            if [ "${previous%% *}" = f7bff4805138a85c215ab54acfc3b3326d21efd0dee3dc5a2c0d49459e9d4bfa ]; then
+                disktool install "$pending" /bin/galculator "$galculator" || exit 1
+            fi
+        else
+            [ "$?" = 3 ] || exit 1
+        fi
+    fi
     assets=/linux-apps
     case "$1" in
         install-xedit) assets=/linux-xapps; apps="xedit" ;;
@@ -145,6 +193,7 @@ edit_disk() (
         install-xterm) assets=/linux-xapps; apps="busybox dash xterm" ;;
         install-xapps) assets=/linux-xapps; apps="busybox dash xmessage xterm xedit" ;;
         install-xeyes) assets=/linux-xeyes; apps="xeyes" ;;
+        install-galculator) assets=/linux-gtk; apps="galculator" ;;
         install-linux-apps) apps="tar sqlite3 curl" ;;
         install-tar|install-sqlite3|install-curl) apps=${1#install-} ;;
         install-dash) assets=/linux-dev-apps; apps="busybox dash" ;;
@@ -182,10 +231,12 @@ edit_disk() (
                     disktool install "$pending" /usr/lib/ssh/sftp-server "$assets/bin/$app" || exit 1 ;;
                 *:busybox|install-xterm:dash|install-xapps:dash|install-make:dash|install-git:dash|install-git-https:dash|install-dropbear:dash|install-python3:sqlite3)
                     install_dependency "/bin/$app" "$assets/bin/$app" install || exit 1 ;;
+                install-galculator:galculator)
+                    disktool install "$pending" /bin/galculator "$galculator" || exit 1 ;;
                 *) disktool install "$pending" "/bin/$app" "$assets/bin/$app" || exit 1 ;;
             esac
             case "$app" in
-                xterm|xmessage|xedit|xeyes) solin-seed "$pending" register-app "$app" || exit 1 ;;
+                xterm|xmessage|xedit|xeyes|galculator) solin-seed "$pending" register-app "$app" || exit 1 ;;
                 git)
                     # Alpine Git dispatches its SSH transport helpers by argv[0].
                     for helper in git-upload-pack git-receive-pack; do
@@ -276,7 +327,7 @@ edit_disk() (
 )
 
 case ${1:-} in
-    install-film|install-xmessage|install-xterm|install-xedit|install-xapps|install-xeyes|install-linux-apps|install-tar|install-sqlite3|install-curl|install-linux-dev-apps|install-dash|install-make|install-git|install-nginx|install-runtime-curl|install-git-https|install-python3|install-runtime-apps|install-dropbear|install-ssh-client|install-rsync|install-tmux) edit_disk "$1"; exit ;;
+    install-film|install-xmessage|install-xterm|install-xedit|install-xapps|install-xeyes|install-galculator|install-linux-apps|install-tar|install-sqlite3|install-curl|install-linux-dev-apps|install-dash|install-make|install-git|install-nginx|install-runtime-curl|install-git-https|install-python3|install-runtime-apps|install-dropbear|install-ssh-client|install-rsync|install-tmux) edit_disk "$1"; exit ;;
 esac
 if [ "${1:-}" = install-htop ]; then
     edit_disk install-htop
@@ -294,9 +345,24 @@ case $(stat -c %s "$disk") in
     8192|532480|67141632) edit_disk upgrade ;;
     *)
         release=$(disktool release "$disk")
-        if [ "$release" != 35 ]; then edit_disk upgrade; fi
+        if [ "$release" != 45 ]; then edit_disk upgrade; fi
         ;;
 esac
+if [ "${1:-}" = gui-hvf-viewer ]; then
+    resolution=${SOLIN_RESOLUTION:-}
+    if [ -z "$resolution" ]; then
+        resolution=640x480
+        # The stock Scientific keypad needs 717 pixels before the window border.
+        if disktool extract "$disk" /bin/galculator >/dev/null 2>&1; then
+            resolution=1024x768
+        fi
+    fi
+    printf '%s\n' "$resolution" > /host/resolution
+    cp /usr/share/solin/ram-mib /host/ram-mib
+    cp /boot.elf /host/boot.pending
+    mv /host/boot.pending /host/boot.elf
+    exec python3 /usr/local/bin/solin-gui-server
+fi
 qemu=qemu-system-aarch64
 # Docker publishes this port only on the host's loopback interface.
 ssh_channel=,hostfwd=tcp:0.0.0.0:2222-10.0.2.15:22

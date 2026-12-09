@@ -186,9 +186,21 @@ To repeat the desktop SSH tests, run `make build` and `uv run tests/ssh_desktop.
 
 ## Run the graphical desktop
 
-Run `make gui` and leave the terminal open. It prints a local **Solin desktop** link and opens it in your default browser on macOS and Linux desktops. The browser connects directly to the VM through noVNC, without a password. The terminal keeps the serial shell. Both interfaces use the same SolinFS disk as `make run`.
+Run `make gui` and leave the terminal open. It prints a local **Solin desktop** link and opens it in your default browser on macOS and Linux desktops. The browser connects to the VM through noVNC, without a password. The terminal keeps the serial shell.
 
-Docker assigns free localhost ports for the browser and raw VNC. For example, `make gui SOLIN_VOLUME=solin-gui-data SOLIN_VNC_PORT=5901` uses that disk and reserves 5901 for native VNC clients. Use the printed **Solin desktop** link in a browser. To choose a fixed browser port, add `SOLIN_WEB_PORT=6081`. Set `SOLIN_GUI_OPEN=0` to print the link without opening a browser.
+On Apple silicon, `make gui` uses macOS hardware virtualization with Solin's native QEMU build, an HVF-capable `qemu-system-aarch64` on your PATH, or UTM in `/Applications`. It opens the host-backed disk in `~/Solin-HVF` and serves the browser viewer through Docker. On first use it copies the existing `solin-data` disk if present. Shut down the source VM before that first launch.
+
+For the same VNC refresh behavior as the Docker GUI, build Solin's native QEMU once. The launcher then prefers that build automatically on Apple silicon.
+
+```sh
+brew install python pkgconf ninja glib pixman jpeg-turbo libpng dtc
+make build-hvf
+make gui
+```
+
+Use `make gui SOLIN_ACCEL=tcg` to open the Docker GUI on the `solin-data` volume used by `make run`. The launcher also selects the Docker GUI for named volumes, shared films, forwarded SSH, peers, and Metal. Add `SOLIN_VOLUME="$HOME/Solin-HVF"` to a command to use the host-backed disk with the Docker GUI or a package installer.
+
+The launcher assigns free localhost ports for the browser and raw VNC. For example, `make gui SOLIN_VOLUME=solin-gui-data SOLIN_VNC_PORT=5901` uses that disk and reserves 5901 for native VNC clients. Use the printed **Solin desktop** link in a browser. To choose a fixed browser port, add `SOLIN_WEB_PORT=6081`. Set `SOLIN_GUI_OPEN=0` to print the link without opening a browser.
 
 ![Solin desktop with notes.txt selected in Files and Hello from Solin visible in Editor](docs/desktop.png)
 
@@ -264,7 +276,30 @@ To edit a file with the stock ARM64 **xedit**, select a text file in **Files**, 
 
 ![Stock ARM64 xedit confirming that it saved the edited SolinFS file](docs/desktop-xedit.png)
 
-The native desktop supports six simultaneous windows. The VirtIO GPU display defaults to 640×480. Use `make gui SOLIN_RESOLUTION=1024x768` for the larger desktop. The default VM has 400 MiB of RAM. Files and Editor uses a US keyboard layout, printable ASCII glyphs and a 48 KiB limit per text file. Tab moves between controls, Enter activates the selected control, and Ctrl+S saves. Editor checks for changes on disk before overwriting a file.
+The native desktop supports six simultaneous windows. The standard VirtIO GPU display is 640×480. Use `make gui SOLIN_RESOLUTION=1024x768` for the larger desktop. The default VM has 768 MiB of RAM. Files and Editor uses a US keyboard layout, printable ASCII glyphs and a 48 KiB limit per text file. Tab moves between controls, Enter activates the selected control, and Ctrl+S saves. Editor checks for changes on disk before overwriting a file.
+
+### Galculator
+
+For the default hardware-accelerated desktop on Apple silicon, boot `make gui` once to prepare the disk and power it off. Then install the ARM64 GTK 3 build of Galculator and launch the desktop.
+
+```sh
+make install-galculator SOLIN_VOLUME="$HOME/Solin-HVF"
+make gui
+```
+
+For the Docker GUI, use the same named volume for both commands, for example `SOLIN_VOLUME=solin-gui-data`.
+
+Choose **Applications → Galculator**. Try `6 * 7` and press Return. The build verifies the upstream source archive and the installer installs the shared libraries, UI resources, and fonts. Galculator uses the default VM's 64 MiB Linux address window and Solin's X11 display. In GUI sessions, Solin defaults GTK 3 to image surfaces so widgets can draw locally before sending pixels to X11.
+
+On the hardware-accelerated desktop, `make gui` selects 1024×768 when Galculator is installed. **Scientific Mode** fits at its native size, and the browser starts at 1:1. For the Docker GUI, select that resolution with `make gui SOLIN_RESOLUTION=1024x768`. You can still select 640×480 explicitly for the compact desktop.
+
+To copy a different named Docker volume into a new host-backed disk, shut down its VM and choose an absolute path for the new disk.
+
+```sh
+make gui SOLIN_ACCEL=hvf SOLIN_VOLUME="$HOME/Solin-GUI" SOLIN_IMPORT_VOLUME=solin-gui-data
+```
+
+Later launches can use the same disk path with `SOLIN_IMPORT_VOLUME` omitted.
 
 ### Fonts and text size
 
@@ -407,6 +442,8 @@ python3 tests/gui_breakout_fps.py --headed --build guest-built
 
 The test steers the paddle through noVNC and reads the visible canvas once per browser animation frame. A frame counts when the guest frame number advances and the ball, paddle, or bricks visibly change. The report includes the slowest second, frame intervals, key-to-paddle latency, and score. The guest-built test compiles and boots the kernel and user programs inside Solin and checks their installed hashes before playing.
 
+On Apple silicon, add `--accel hvf` to measure the native QEMU build.
+
 On an Apple M5 Max, foreground Chrome showed the following results with the default 640×480 software-rendered desktop. Each run lasted 61 seconds and included at least 60 seconds of active play. The average includes time spent relaunching the ball.
 
 | Display | Solin build | Distinct visible frames | Average FPS | Frames in slowest second | Median key-to-paddle |
@@ -445,7 +482,7 @@ python3 tests/gui_breakout.py --screenshots /tmp/solin-breakout
 
 ### Play a movie
 
-Run `make gui`. In **Files**, open **movies**, select **demo.mpg**, then choose **Open**. The ten-second clip has a moving landscape, a frame counter and a flash with a short tone every second. Click **Pause**, press Space to resume, and choose **Replay** when the clip ends. Press **F** to enter fullscreen. **Esc** restores the window, and **Esc** in the window closes the player. The movie keeps its aspect ratio and playhead during the transition. **Applications → Movie Player** opens the same clip.
+Run `make gui SOLIN_ACCEL=tcg` to use the movie player's browser audio. In **Files**, open **movies**, select **demo.mpg**, then choose **Open**. The ten-second clip has a moving landscape, a frame counter and a flash with a short tone every second. Click **Pause**, press Space to resume, and choose **Replay** when the clip ends. Press **F** to enter fullscreen. **Esc** restores the window, and **Esc** in the window closes the player. The movie keeps its aspect ratio and playhead during the transition. **Applications → Movie Player** opens the same clip.
 
 ![Movie Player showing the demo landscape opened from Files](docs/desktop-movie.png)
 
@@ -783,7 +820,7 @@ solin# busybox sh -c '/bin/busybox cat /message | /bin/busybox wc -c'
 
 `busybox ls -1 --color=never /lib` lists the installed loader and library. Both the replacement and the executables survive a cold boot.
 
-**Compatibility limits.** The default VM has 400 MiB of RAM and gives each Linux process a 32 MiB address window. Smaller builds use an 8 MiB window and need at least 114 MiB of RAM. Use the default build for the distribution applications below. The kernel supports fixed-address executables at the GNU and LLD layouts, position-independent executables with an interpreter, private file and anonymous mappings, a 512 KiB guarded Linux stack, thread-local storage for musl pthreads, and ARM64 floating-point and vector registers. It translates file descriptors, directory reads, pipes, fork-style `clone`, the shared-memory vfork used by musl's `posix_spawn`, executable interpreter scripts, `pselect6`, `execve`, `wait4`, and child-exit signal handlers, including the `SA_SIGINFO` form. Linux threads share memory and file descriptors and each uses one of the fifteen task slots. Futex wait and wake support musl's thread synchronization. `/proc` lists process leaders and currently reports a thread count of one per process. SolinFS path and file limits still apply. Unknown Linux system calls return `-ENOSYS`. Process-shared memory mappings, general signal handling and IPv6 sockets remain outside this subset. Start a new executable from a single-threaded process. Glibc programs and the full BusyBox applet collection are unverified.
+**Compatibility limits.** The default VM has 768 MiB of RAM and gives each Linux process a 64 MiB address window. Builds with 384–767 MiB use a 32 MiB address window. Smaller builds use an 8 MiB window and need at least 114 MiB of RAM. Use the default build for the distribution applications below. The kernel supports fixed-address executables at the GNU and LLD layouts, position-independent executables with an interpreter, private file and anonymous mappings, a 512 KiB guarded Linux stack, thread-local storage for musl pthreads, and ARM64 floating-point and vector registers. It translates file descriptors, directory reads, pipes, fork-style `clone`, the shared-memory vfork used by musl's `posix_spawn`, executable interpreter scripts, `pselect6`, `execve`, `wait4`, and child-exit signal handlers, including the `SA_SIGINFO` form. Linux threads share memory and file descriptors and each uses one of the fifteen task slots. Futex wait and wake support musl's thread synchronization. `/proc` lists process leaders and currently reports a thread count of one per process. SolinFS path and file limits still apply. Unknown Linux system calls return `-ENOSYS`. Process-shared memory mappings, general signal handling and IPv6 sockets remain outside this subset. Start a new executable from a single-threaded process. Glibc programs and the full BusyBox applet collection are unverified.
 
 ### Run interactive htop
 
@@ -920,7 +957,7 @@ The suite runs on the factory release and on a matched kernel and userland built
 
 Append `&` to an external command to launch a background job. For example, `spin &` starts a CPU-bound loop and prints its PID. Run `ps`, then `kill PID` using the number it reports. A foreground `spin` can be interrupted with Ctrl-C.
 
-The 100 Hz scheduler shares one CPU among up to fifteen tasks. Init, the service supervisor and the interactive shell normally occupy three slots, leaving up to twelve for jobs and pipeline stages. In the 400 MiB build, five compact memory regions hold native programs and ten larger regions can hold either Linux or native programs. Linux threads share their process’s memory. Each process has private registers, memory, and a zero-initialized bump-allocated heap that is reclaimed on exit. Only the foreground process group can read the serial console. Ctrl-C interrupts the foreground pipeline. Background output shares that console with the shell.
+The 100 Hz scheduler shares one CPU among up to fifteen tasks. Init, the service supervisor and the interactive shell normally occupy three slots, leaving up to twelve for jobs and pipeline stages. In the default build, five compact memory regions hold native programs and ten larger regions can hold either Linux or native programs. Linux threads share their process’s memory. Each process has private registers, memory, and a zero-initialized bump-allocated heap that is reclaimed on exit. Only the foreground process group can read the serial console. Ctrl-C interrupts the foreground pipeline. Background output shares that console with the shell.
 
 ## Edit, compile, and run inside Solin
 
@@ -1248,7 +1285,23 @@ Updates write changed blocks before publishing a checksummed checkpoint. Two alt
 
 `make run` and `make install` use the Docker volume `solin-data`. Files survive reboot, shutdown, and image rebuilds. To use a separate disk, pass the same `SOLIN_VOLUME=solin-second` to both targets.
 
-The launcher converts earlier disk formats offline, including the previous 64-entry filesystem. It migrates into a temporary image and replaces the original after conversion and installation succeed. Upgrades refresh recognized stock tools and sources, preserve user replacements and deletions, and add the SDK and userland sources. When the confirmed kernel and any previous kernel are recognized factory versions, the launcher can stage the new kernel for a trial boot from either slot. It saves the complete pre-upgrade disk before rotating those slots. For a release 29 disk the backup is `/data/solin-before-v30.img`. For a release 28 disk the backup is `/data/solin-before-v29.img`. For a release 26 or 27 disk the backup is `/data/solin-before-v28.img`. The backup for a release 25 disk is `/data/solin-before-v26.img`. Earlier disks use `/data/solin-before-v25.img`. Custom kernels, pending trials and guest-managed releases keep their existing boot selection. Release 30 updates the factory kernel, native desktop applications, and guest-build sources for font rendering and saved text size. Release 31 refreshes the desktop and its font sources on existing factory disks, keeping the release 30 kernel and the saved text-size setting. Release 32 adds the kernel support for SSH sessions and a boot-time address for the launcher’s SSH network. Upgrading a recognized release 30 or 31 factory kernel saves the old disk at `/data/solin-before-v32.img`. Release 33 adds the SFTP and user credential support and updates the guest linker for the larger kernel. A recognized release 32 factory kernel gets a trial upgrade with a backup at `/data/solin-before-v33.img`. Re-run `make install-dropbear` on a stopped SSH disk to install the SFTP executable and updated service script. On a managed disk, boot the rebuilt release 33 kernel to enable dev access. Release 34 adds the local stream socket pairs used by rsync. A recognized release 33 factory kernel gets a trial upgrade with a backup at `/data/solin-before-v34.img`. On a guest-managed disk, rebuild and activate the matched release to use the new kernel support. Release 35 adds pathname Unix sockets, descriptor passing and terminal job-control changes for SSH workstations. Upgrading a recognized release 34 factory kernel saves the previous disk at `/data/solin-before-v35.img`.
+The launcher converts earlier disk formats offline, including the previous 64-entry filesystem. It migrates into a temporary image and replaces the original after conversion and installation succeed. Upgrades refresh recognized stock tools and sources, preserve user replacements and deletions, and add the SDK and userland sources. When the confirmed kernel and any previous kernel are recognized factory versions, the launcher can stage the new kernel for a trial boot from either slot. It saves the complete pre-upgrade disk before rotating those slots. For a release 29 disk the backup is `/data/solin-before-v30.img`. For a release 28 disk the backup is `/data/solin-before-v29.img`. For a release 26 or 27 disk the backup is `/data/solin-before-v28.img`. The backup for a release 25 disk is `/data/solin-before-v26.img`. Earlier disks use `/data/solin-before-v25.img`. Custom kernels, pending trials and guest-managed releases keep their existing boot selection. Release 30 updates the factory kernel, native desktop applications, and guest-build sources for font rendering and saved text size. Release 31 refreshes the desktop and its font sources on existing factory disks, keeping the release 30 kernel and the saved text-size setting. Release 32 adds the kernel support for SSH sessions and a boot-time address for the launcher’s SSH network. Upgrading a recognized release 30 or 31 factory kernel saves the old disk at `/data/solin-before-v32.img`. Release 33 adds the SFTP and user credential support and updates the guest linker for the larger kernel. A recognized release 32 factory kernel gets a trial upgrade with a backup at `/data/solin-before-v33.img`. Re-run `make install-dropbear` on a stopped SSH disk to install the SFTP executable and updated service script. On a managed disk, boot the rebuilt release 33 kernel to enable dev access. Release 34 adds the local stream socket pairs used by rsync. A recognized release 33 factory kernel gets a trial upgrade with a backup at `/data/solin-before-v34.img`. On a guest-managed disk, rebuild and activate the matched release to use the new kernel support. Release 35 adds pathname Unix sockets, descriptor passing and terminal job-control changes for SSH workstations. Upgrading a recognized release 34 factory kernel saves the previous disk at `/data/solin-before-v35.img`. Release 36 adds a larger Linux address window and X11 support for Galculator. Upgrading a recognized release 35 factory kernel saves the previous disk at `/data/solin-before-v36.img`. Release 37 makes the X11 server wait for socket readiness and batches contiguous SolinFS reads. Upgrading a recognized release 36 factory kernel saves the previous disk at `/data/solin-before-v37.img`.
+
+Release 38 keeps transient GTK popups attached to their app and handles the X11 requests Galculator uses to dismiss tooltips and open menus. Upgrading a recognized release 37 factory kernel saves the previous disk at `/data/solin-before-v38.img`.
+
+Release 39 presents the first X11 frame together with its window and batches subsequent drawing into updates to the affected region. Upgrading a recognized release 38 factory kernel saves the previous disk at `/data/solin-before-v39.img`.
+
+Release 40 speeds up Linux app startup by batching file verification, reducing work in memory mapping, and polling the X11 server less often before a window opens. Upgrading a recognized release 39 factory kernel saves the previous disk at `/data/solin-before-v40.img`.
+
+Release 41 adds an Apple silicon hardware-accelerated GUI mode and supports atomic memory access for Linux apps on that backend. Upgrading a recognized release 40 factory kernel saves the previous disk at `/data/solin-before-v41.img`.
+
+Release 42 supports resizing an existing X11 window when requested by the app. A window wider than the desktop is scaled to fit, including Galculator's Scientific Mode on the 640×480 desktop. Upgrading a recognized release 41 factory kernel saves the previous disk at `/data/solin-before-v42.img`.
+
+Release 43 smooths fitted X11 windows when scaling and keeps full-width windows inside the desktop when they move.
+
+Release 44 increases X11 property and pixel backing capacity for GTK dialogs and installs the MIME data GTK uses to load PNG icons. Upgrading a recognized release 42 or 43 factory kernel saves the previous disk at `/data/solin-before-v44.img`. The launcher adds the GTK support files to disks that already have Galculator.
+
+Release 45 installs the GdkPixbuf SVG loader for Galculator's icons and fixes a memory leak when closing its Preferences dialog. Existing stock Galculator installs pick up both fixes the next time Solin starts.
 
 ## How it boots
 

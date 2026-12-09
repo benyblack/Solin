@@ -1,0 +1,189 @@
+#!/bin/sh
+set -eu
+
+if [ "$(uname -s)-$(uname -m)" != Darwin-arm64 ]; then
+    echo "SOLIN_ACCEL=hvf requires an Apple silicon Mac." >&2
+    exit 1
+fi
+default_disk=
+case ${SOLIN_VOLUME:-} in
+    '') SOLIN_VOLUME=$HOME/Solin-HVF; default_disk=1 ;;
+    /*) ;;
+    *) echo "Set SOLIN_VOLUME to an absolute directory for the host-backed Solin disk." >&2; exit 1 ;;
+esac
+if [ -n "${SOLIN_FILM:-}${SOLIN_SSH_PORT:-}${SOLIN_PEER:-}" ] ||
+   [ "${SOLIN_GPU:-off}" = metal ]; then
+    echo "Use the Docker GUI for film, SSH, peers, or Metal." >&2
+    exit 1
+fi
+case ${SOLIN_RESOLUTION:-} in
+    ''|640x480|1024x768) ;;
+    *) echo "SOLIN_RESOLUTION accepts 640x480 or 1024x768." >&2; exit 1 ;;
+esac
+
+qemu=${SOLIN_QEMU:-}
+qemu_data=
+solin_qemu="$HOME/Library/Application Support/Solin"
+if [ -z "$qemu" ] && [ -x "$solin_qemu/qemu-system-aarch64" ] &&
+   [ -r "$solin_qemu/keymaps/en-us" ] &&
+   "$solin_qemu/qemu-system-aarch64" -accel help 2>/dev/null | grep -Fxq hvf; then
+    qemu=$solin_qemu/qemu-system-aarch64
+    qemu_data=$solin_qemu
+fi
+if [ -z "$qemu" ]; then
+    candidate=$(command -v qemu-system-aarch64 || :)
+    if [ -n "$candidate" ] && "$candidate" -accel help 2>/dev/null | grep -Fxq hvf; then
+        qemu=$candidate
+    fi
+fi
+utm=/Applications/UTM.app/Contents
+frameworks=$utm/Frameworks
+qemu_library=$frameworks/qemu-aarch64-softmmu.framework/qemu-aarch64-softmmu
+if [ -z "$qemu" ] && [ ! -f "$qemu_library" ]; then
+    if [ "${1:-}" = auto ]; then
+        echo "No HVF-capable QEMU or UTM found. Using the Docker GUI." >&2
+        # Pass an empty volume through so Docker uses its named default disk.
+        if [ -n "$default_disk" ]; then SOLIN_VOLUME=; fi
+        SOLIN_VOLUME="$SOLIN_VOLUME" SOLIN_ACCEL=tcg exec sh tools/gui.sh
+    fi
+    echo "Run make build-hvf, install UTM, or set SOLIN_QEMU to an HVF-capable qemu-system-aarch64." >&2
+    exit 1
+fi
+
+scratch=$(mktemp -d)
+viewer=
+guest=
+cleanup() {
+    if [ -n "$guest" ]; then
+        kill "$guest" 2>/dev/null || :
+        wait "$guest" 2>/dev/null || :
+    fi
+    if [ -n "$viewer" ]; then docker rm -f "$viewer" >/dev/null 2>&1 || :; fi
+    rm -rf "$scratch"
+}
+trap cleanup EXIT
+trap 'exit 1' HUP INT TERM
+
+if [ -z "$qemu" ]; then
+    export SOLIN_QEMU_LIBRARY="$qemu_library"
+    qemu=$scratch/qemu
+    xcrun cc -O2 "-Wl,-rpath,$frameworks" tools/qemu-host.c -o "$qemu"
+    codesign -s - --entitlements tools/qemu-hvf.entitlements "$qemu"
+    qemu_data=$utm/Resources/qemu
+fi
+set --
+if [ -n "$qemu_data" ]; then set -- -L "$qemu_data"; fi
+
+image=${SOLIN_TEST_IMAGE:-solin-vm}
+mkdir -p "$SOLIN_VOLUME"
+volume=$(cd "$SOLIN_VOLUME" && pwd -P)
+if [ ! -f "$volume/solin.img" ]; then
+    import_volume=${SOLIN_IMPORT_VOLUME:-}
+    optional_import=
+    if [ -z "$import_volume" ] && [ -n "$default_disk" ] &&
+       docker volume inspect solin-data >/dev/null 2>&1; then
+        import_volume=solin-data
+        optional_import=1
+    fi
+    seed_disk() {
+        docker run --rm --network none -v "$volume:/host-data" \
+            --env "SOLIN_OPTIONAL_IMPORT=$optional_import" "$@" --entrypoint flock "$image" \
+            --no-fork --nonblock /host-data/.solin.lock sh -ec '
+                if [ ! -e /host-data/solin.img ]; then
+                    source=/data/solin.img
+                    if [ -d /import ]; then
+                        exec 9>/import/.solin.lock
+                        flock --nonblock 9 || { echo "Stop the source Solin VM before importing its disk." >&2; exit 1; }
+                        if [ -f /import/solin.img ] || [ -z "$SOLIN_OPTIONAL_IMPORT" ]; then
+                            source=/import/solin.img
+                        fi
+                    fi
+                    pending=$(mktemp /host-data/.solin-seed.XXXXXX)
+                    trap "rm -f \"\$pending\"" EXIT
+                    cp --sparse=always "$source" "$pending"
+                    sync -f "$pending"
+                    mv "$pending" /host-data/solin.img
+                    sync -f /host-data
+                fi'
+    }
+    if [ -n "$import_volume" ]; then
+        docker volume inspect "$import_volume" >/dev/null
+        seed_disk -v "$import_volume:/import"
+    else
+        seed_disk
+    fi
+fi
+
+vnc=${SOLIN_VNC_PORT:-$(python3 -c 'import socket
+with socket.socket() as sock:
+    sock.bind(("127.0.0.1", 0))
+    print(sock.getsockname()[1])')}
+case "$vnc" in
+    ''|*[!0-9]*) echo "SOLIN_VNC_PORT must be between 5900 and 65535." >&2; exit 1 ;;
+esac
+if [ "$vnc" -lt 5900 ] || [ "$vnc" -gt 65535 ]; then
+    echo "SOLIN_VNC_PORT must be between 5900 and 65535." >&2
+    exit 1
+fi
+
+# The viewer holds the same Docker volume lock as the software VM until QEMU exits.
+viewer=$(docker create -v "$volume:/data" -v "$scratch:/host" \
+    --publish "127.0.0.1:${SOLIN_WEB_PORT:-}:6080" \
+    --env SOLIN_VNC_HOST=host.docker.internal --env "SOLIN_VNC_BACKEND_PORT=$vnc" \
+    --env "SOLIN_RESOLUTION=${SOLIN_RESOLUTION:-}" \
+    "$image" gui-hvf-viewer)
+docker start "$viewer" >/dev/null
+for attempt in $(seq 1 200); do
+    [ ! -f "$scratch/boot.elf" ] || break
+    if [ "$(docker inspect -f '{{.State.Running}}' "$viewer")" != true ]; then
+        docker logs "$viewer" >&2
+        echo "Could not prepare the Solin disk for hardware acceleration." >&2
+        exit 1
+    fi
+    sleep 0.1
+done
+[ -f "$scratch/boot.elf" ] || { echo "The Solin viewer did not prepare the boot image." >&2; exit 1; }
+
+resolution=${SOLIN_RESOLUTION:-640x480}
+if [ -f "$scratch/resolution" ]; then resolution=$(cat "$scratch/resolution"); fi
+case "$resolution" in
+    640x480) xres=640; yres=480; viewer_resize=scale ;;
+    1024x768) xres=1024; yres=768; viewer_resize=off ;;
+    *) echo "Invalid display resolution from the Solin viewer." >&2; exit 1 ;;
+esac
+
+disk=$(printf '%s' "$volume/solin.img" | sed 's/,/,,/g')
+exec 3<&0
+"$qemu" "$@" -machine virt,gic-version=2,highmem-ecam=off -accel hvf -cpu host \
+    -device i6300esb,addr=1 -action watchdog=reset -smp 1 -m "$(cat "$scratch/ram-mib")M" \
+    -nodefaults -display none -serial stdio -monitor none -nic none \
+    -global virtio-mmio.force-legacy=false \
+    -drive "if=none,id=storage,file=$disk,format=raw,cache=writethrough" \
+    -device virtio-blk-device,drive=storage \
+    -object rng-random,id=entropy,filename=/dev/urandom -device virtio-rng-device,rng=entropy \
+    -device "virtio-gpu-device,xres=$xres,yres=$yres" \
+    -device virtio-keyboard-device -device virtio-tablet-device \
+    -vnc "127.0.0.1:$((vnc - 5900))" -kernel "$scratch/boot.elf" <&3 3<&- &
+guest=$!
+exec 3<&-
+
+web=$(docker port "$viewer" 6080/tcp)
+url="http://$web/vnc.html?autoconnect=1&resize=$viewer_resize"
+if python3 -c 'import socket, sys, time
+for _ in range(100):
+    try:
+        with socket.create_connection(("127.0.0.1", int(sys.argv[1])), timeout=0.25):
+            sys.exit(0)
+    except OSError:
+        time.sleep(0.05)
+sys.exit(1)' "$vnc"; then
+    printf '\nSolin desktop: %s\nVNC: 127.0.0.1:%s\nAcceleration: HVF\nDisk: %s\n\n' "$url" "$vnc" "$volume"
+    if [ "${SOLIN_GUI_OPEN:-1}" = 1 ]; then
+        open "$url" </dev/null >/dev/null 2>&1 || :
+    fi
+else
+    echo "QEMU did not start its VNC listener." >&2
+    exit 1
+fi
+wait "$guest"
+guest=

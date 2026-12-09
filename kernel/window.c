@@ -25,7 +25,9 @@ struct window_arena {
 struct surface {
     uint64_t owner;
     unsigned id, x11_class;
-    bool added, removed, closing, resized, fullscreen, wants_fullscreen, fullscreen_request;
+    unsigned popup_parent, popup_flags;
+    bool popup_changed, configure_changed;
+    bool added, staged, removed, closing, resized, fullscreen, wants_fullscreen, fullscreen_request;
     bool gpu_lost;
     unsigned pending_text_size; /* Zero or the latest size enum value plus one. */
     struct solin_window_gpu_surface gpu, presented_gpu;
@@ -59,7 +61,8 @@ static struct window_arena backing, staging;
 static struct solin_display_size screen;
 static unsigned next_id;
 static unsigned next_surface;
-static struct surface surfaces[SOLIN_WINDOW_MAX];
+enum { SURFACE_COUNT = SOLIN_WINDOW_MAX + SOLIN_WINDOW_POPUP_MAX };
+static struct surface surfaces[SURFACE_COUNT];
 static int pointer_x = SOLIN_DISPLAY_WIDTH / 2;
 static int pointer_y = SOLIN_DISPLAY_HEIGHT / 2;
 static unsigned pointer_buttons;
@@ -68,7 +71,7 @@ static bool prefer_input;
 size_t window_memory_reserved(void)
 {
     size_t bytes = 0;
-    for (unsigned i = 0; i < SOLIN_WINDOW_MAX; ++i)
+    for (unsigned i = 0; i < SURFACE_COUNT; ++i)
         bytes += PLANE_COUNT * surfaces[i].storage.plane_bytes;
     return bytes;
 }
@@ -85,7 +88,7 @@ static unsigned *arena_allocate(struct window_arena arena, size_t bytes)
     uintptr_t end = arena.base + arena.bytes;
     for (uintptr_t position = arena.base; position <= end && bytes <= end - position;) {
         uintptr_t next = position;
-        for (unsigned i = 0; i < SOLIN_WINDOW_MAX; ++i) {
+        for (unsigned i = 0; i < SURFACE_COUNT; ++i) {
             const struct window_storage *storage = &surfaces[i].storage;
             uintptr_t start = (uintptr_t)storage->pixels;
             uintptr_t limit = start + PLANE_COUNT * storage->plane_bytes;
@@ -126,7 +129,7 @@ bool window_manager_owns(uint64_t pid)
 
 static struct surface *find(unsigned long id, bool pending_removal)
 {
-    for (unsigned i = 0; id && i < SOLIN_WINDOW_MAX; ++i)
+    for (unsigned i = 0; id && i < SURFACE_COUNT; ++i)
         if (surfaces[i].id == id && (pending_removal || !surfaces[i].removed))
             return &surfaces[i];
     return NULL;
@@ -185,7 +188,7 @@ void window_process_exit(uint64_t pid)
     }
     if (clipboard_bridge == pid)
         set_clipboard_bridge(0);
-    for (unsigned i = 0; i < SOLIN_WINDOW_MAX; ++i)
+    for (unsigned i = 0; i < SURFACE_COUNT; ++i)
         if (surfaces[i].owner == pid && !surfaces[i].removed)
             remove_window(&surfaces[i]);
 }
@@ -223,7 +226,15 @@ static void latch_damage(struct surface *surface)
         copy_pixels(surface, SCENE, COMMITTED, surface->damage);
 }
 
-static long open_window(uint64_t pid, unsigned long x11_class, uintptr_t address, uintptr_t min_address)
+static bool popup_position_valid(struct solin_window_position position)
+{
+    /* Accept the full X11 coordinate range and keep compositor arithmetic in range. */
+    return position.x >= -32768 && position.x <= 32767 &&
+           position.y >= -32768 && position.y <= 32767;
+}
+
+static long open_window(uint64_t pid, unsigned long x11_class, uintptr_t address, uintptr_t min_address,
+                        unsigned long parent_id, uintptr_t position_address, bool staged)
 {
     struct solin_window_open request;
     if (x11_class > SOLIN_WINDOW_X11_EDIT || !user_range(address, sizeof(request), false))
@@ -242,8 +253,20 @@ static long open_window(uint64_t pid, unsigned long x11_class, uintptr_t address
             return SOLIN_DISPLAY_INVALID;
     }
     request.title[sizeof(request.title) - 1] = 0;
+    struct solin_window_popup popup = {0};
+    if (parent_id) {
+        const struct surface *parent = find(parent_id, false);
+        if (!parent || parent->owner != pid || parent->popup_parent ||
+            !user_range(position_address, sizeof(popup), false))
+            return SOLIN_DISPLAY_INVALID;
+        memcpy(&popup, (const void *)position_address, sizeof(popup));
+        if (!popup_position_valid(popup.position) || (popup.flags & ~SOLIN_POPUP_POINTER_PASSTHROUGH))
+            return SOLIN_DISPLAY_INVALID;
+    }
 
-    for (unsigned i = 0; i < SOLIN_WINDOW_MAX; ++i) {
+    unsigned first = parent_id ? SOLIN_WINDOW_MAX : 0;
+    unsigned end = parent_id ? SURFACE_COUNT : SOLIN_WINDOW_MAX;
+    for (unsigned i = first; i < end; ++i) {
         struct surface *surface = &surfaces[i];
         if (surface->id)
             continue;
@@ -257,6 +280,10 @@ static long open_window(uint64_t pid, unsigned long x11_class, uintptr_t address
         surface->id = id;
         surface->owner = pid;
         surface->x11_class = x11_class;
+        surface->popup_parent = parent_id;
+        surface->popup_flags = popup.flags;
+        surface->staged = staged;
+        surface->position = popup.position;
         surface->window = request;
         surface->minimum = minimum;
         surface->storage = storage;
@@ -265,16 +292,16 @@ static long open_window(uint64_t pid, unsigned long x11_class, uintptr_t address
     return SOLIN_DISPLAY_UNAVAILABLE;
 }
 
-static long resize_surface(struct surface *surface, uintptr_t address, unsigned long mode)
+static long resize_geometry(struct surface *surface, struct solin_window_geometry geometry,
+                            unsigned long mode)
 {
-    struct solin_window_geometry geometry;
-    if (!user_range(address, sizeof(geometry), false) || mode > SOLIN_WINDOW_RESIZE_RESTORE ||
+    if (mode > SOLIN_WINDOW_RESIZE_RESTORE ||
         (mode == SOLIN_WINDOW_RESIZE_NORMAL && (!surface->minimum.width || surface->fullscreen)))
         return SOLIN_DISPLAY_INVALID;
-    memcpy(&geometry, (const void *)address, sizeof(geometry));
     unsigned width = geometry.size.width, height = geometry.size.height;
     if (!width || !height || width < surface->minimum.width || height < surface->minimum.height ||
-        width > screen.width || height > screen.height)
+        width > screen.width || height > screen.height ||
+        (surface->popup_parent && !popup_position_valid(geometry.position)))
         return SOLIN_DISPLAY_INVALID;
 
     unsigned old_width = surface->window.width, old_height = surface->window.height;
@@ -313,6 +340,15 @@ static long resize_surface(struct surface *surface, uintptr_t address, unsigned 
     return 0;
 }
 
+static long resize_surface(struct surface *surface, uintptr_t address, unsigned long mode)
+{
+    struct solin_window_geometry geometry;
+    if (!user_range(address, sizeof(geometry), false))
+        return SOLIN_DISPLAY_INVALID;
+    memcpy(&geometry, (const void *)address, sizeof(geometry));
+    return resize_geometry(surface, geometry, mode);
+}
+
 static void union_damage(struct solin_window_rect *out, struct solin_window_rect rect)
 {
     if (!out->width) {
@@ -347,7 +383,7 @@ static void lose_gpu_surface(struct surface *surface)
 static void disable_gpu_windows(void)
 {
     manager_gpu = 0;
-    for (unsigned i = 0; i < SOLIN_WINDOW_MAX; ++i) {
+    for (unsigned i = 0; i < SURFACE_COUNT; ++i) {
         struct surface *surface = &surfaces[i];
         if (surface->gpu.source || surface->presented_gpu.source) {
             lose_gpu_surface(surface);
@@ -378,6 +414,7 @@ static long publish_gpu_surface(struct surface *surface, uintptr_t address)
     surface->gpu_lost = false;
     union_damage(&surface->damage, damage);
     discard_pending(surface);
+    surface->staged = false;
     return 0;
 }
 
@@ -430,6 +467,7 @@ static long transfer_pixels(struct surface *surface, uintptr_t address, unsigned
             surface->gpu_lost = false;
             union_damage(&surface->damage, surface->pending);
             surface->pending.width = 0;
+            surface->staged = false;
         }
     }
     return opaque_only ? 1 : 0;
@@ -554,7 +592,8 @@ static long read_event(struct surface *surface, uintptr_t address, bool wait)
 
 static bool surface_pending(const struct surface *surface)
 {
-    return surface->id && (!surface->added || surface->removed ||
+    return surface->id && !surface->staged && (!surface->added || surface->removed ||
+                           surface->popup_changed ||
                            surface->fullscreen_request || surface->files_new ||
                            surface->files_drop_notify || surface->damage.width);
 }
@@ -575,7 +614,7 @@ bool window_ready(uint64_t pid, unsigned long op, unsigned long id)
         return true;
     if (manager_gpu && !gpu_stream_alive(manager_gpu))
         return true;
-    for (unsigned i = 0; i < SOLIN_WINDOW_MAX; ++i)
+    for (unsigned i = 0; i < SURFACE_COUNT; ++i)
         if (surface_pending(&surfaces[i]) ||
             (surfaces[i].gpu.source && !gpu_stream_alive(surfaces[i].gpu.source)))
             return true;
@@ -615,28 +654,48 @@ static long manage_event(uintptr_t address, bool poll)
         event.type = SOLIN_WINDOW_MANAGER_GPU_LOST;
         result = 1;
     }
-    for (unsigned i = 0; i < SOLIN_WINDOW_MAX; ++i)
+    for (unsigned i = 0; i < SURFACE_COUNT; ++i)
         if (surfaces[i].gpu.source && !gpu_stream_alive(surfaces[i].gpu.source))
             lose_gpu_surface(&surfaces[i]);
     if (!result && prefer_input)
         result = read_hardware(&event);
     /* An animated window must not postpone events from the other slots. */
-    for (unsigned i = 0; result <= 0 && i < SOLIN_WINDOW_MAX; ++i) {
-        unsigned slot = (next_surface + i) % SOLIN_WINDOW_MAX;
+    for (unsigned i = 0; result <= 0 && i < SURFACE_COUNT; ++i) {
+        unsigned slot = (next_surface + i) % SURFACE_COUNT;
         struct surface *surface = &surfaces[slot];
         if (!surface_pending(surface))
             continue;
-        next_surface = (slot + 1) % SOLIN_WINDOW_MAX;
+        next_surface = (slot + 1) % SURFACE_COUNT;
         event.id = surface->id;
         result = 1;
+        if (!surface->added && surface->damage.width) {
+            /* The initial geometry and pixels enter the compositor together. */
+            latch_damage(surface);
+            surface->damage.width = 0;
+        }
         if (surface->removed) {
             event.type = SOLIN_WINDOW_REMOVED;
             memset(surface, 0, sizeof(*surface));
+        } else if (surface->popup_parent && (!surface->added || surface->popup_changed)) {
+            event.type = SOLIN_WINDOW_POPUP;
+            event.window = surface->window;
+            event.popup = (struct solin_window_popup){
+                surface->popup_parent, surface->position, surface->popup_flags,
+            };
+            surface->added = true;
+            surface->popup_changed = false;
         } else if (!surface->added) {
             event.type = SOLIN_WINDOW_ADDED;
             event.window = surface->window;
             event.minimum = surface->minimum;
             surface->added = true;
+        } else if (surface->configure_changed && surface->damage.width) {
+            event.type = SOLIN_WINDOW_CONFIGURED;
+            event.window = surface->window;
+            event.minimum = surface->minimum;
+            surface->configure_changed = false;
+            latch_damage(surface);
+            surface->damage.width = 0;
         } else if (surface->fullscreen_request) {
             surface->fullscreen_request = false;
             event.type = SOLIN_WINDOW_FULLSCREEN_REQUEST;
@@ -728,7 +787,7 @@ static long files_call(struct surface *surface, uintptr_t operation, uintptr_t v
         return 0;
     }
     if (operation == SOLIN_FILES_CHANGED) {
-        for (unsigned i = 0; i < SOLIN_WINDOW_MAX; ++i)
+        for (unsigned i = 0; i < SURFACE_COUNT; ++i)
             if (surfaces[i].files && &surfaces[i] != surface && !surfaces[i].removed)
                 surfaces[i].files_changed = true;
         return 0;
@@ -790,8 +849,10 @@ long window_syscall(unsigned long op, unsigned long id, unsigned long a0, unsign
     }
     if (!manager)
         return SOLIN_DISPLAY_UNAVAILABLE;
-    if (op == SOLIN_WINDOW_OPEN)
-        return open_window(pid, id, a0, a1);
+    if (op == SOLIN_WINDOW_OPEN || op == SOLIN_WINDOW_OPEN_STAGED)
+        return open_window(pid, id, a0, a1, 0, 0, op == SOLIN_WINDOW_OPEN_STAGED);
+    if (op == SOLIN_WINDOW_OPEN_POPUP)
+        return id ? open_window(pid, 0, a0, 0, id, a1, true) : SOLIN_DISPLAY_INVALID;
     if (op == SOLIN_WINDOW_MANAGER_EVENT)
         return manager == pid && a1 <= 1 ? manage_event(a0, a1 != 0) : SOLIN_DISPLAY_INVALID;
     if (op == SOLIN_WINDOW_MANAGER_OWNER) {
@@ -908,6 +969,38 @@ long window_syscall(unsigned long op, unsigned long id, unsigned long a0, unsign
     if (surface->owner != pid)
         return SOLIN_DISPLAY_INVALID;
     switch (op) {
+    case SOLIN_WINDOW_CONFIGURE: {
+        struct solin_window_configuration request;
+        struct solin_window_geometry geometry = {.position = surface->position};
+        if (surface->popup_parent || surface->fullscreen ||
+            !user_range(a0, sizeof(request), false))
+            return SOLIN_DISPLAY_INVALID;
+        memcpy(&request, (const void *)a0, sizeof(request));
+        if ((!request.minimum.width != !request.minimum.height) ||
+            request.minimum.width > request.size.width || request.minimum.height > request.size.height)
+            return SOLIN_DISPLAY_INVALID;
+        geometry.size = request.size;
+        struct solin_display_size old_minimum = surface->minimum;
+        surface->minimum = request.minimum;
+        long result = resize_geometry(surface, geometry, SOLIN_WINDOW_RESIZE_RESTORE);
+        if (result) {
+            surface->minimum = old_minimum;
+        } else {
+            surface->resized = false;
+            surface->configure_changed = surface->added;
+        }
+        return result;
+    }
+    case SOLIN_WINDOW_POPUP_GEOMETRY: {
+        if (!surface->popup_parent)
+            return SOLIN_DISPLAY_INVALID;
+        long result = resize_surface(surface, a0, SOLIN_WINDOW_RESIZE_RESTORE);
+        if (!result) {
+            surface->resized = false;
+            surface->popup_changed = true;
+        }
+        return result;
+    }
     case SOLIN_WINDOW_FILES:
         return files_call(surface, a0, a1);
     case SOLIN_WINDOW_GPU_AVAILABLE:

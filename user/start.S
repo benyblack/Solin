@@ -35,6 +35,7 @@ syscall dir_entry, SOLIN_SYS_DIR_ENTRY
 syscall file_stat, SOLIN_SYS_FILE_STAT
 syscall file_stat_long_raw, SOLIN_SYS_FILE_STAT_LONG
 syscall user_alloc, SOLIN_SYS_ALLOC
+syscall user_alloc_arena, SOLIN_SYS_ALLOC_ARENA
 syscall fd_open, SOLIN_SYS_FD_OPEN
 syscall fd_read, SOLIN_SYS_FD_READ
 syscall fd_write, SOLIN_SYS_FD_WRITE
@@ -43,6 +44,7 @@ syscall fd_pipe, SOLIN_SYS_FD_PIPE
 syscall fd_isatty, SOLIN_SYS_FD_ISATTY
 syscall fd_size, SOLIN_SYS_FD_SIZE
 syscall fd_nonblock, SOLIN_SYS_FD_NONBLOCK
+syscall fd_wait, SOLIN_SYS_FD_WAIT
 syscall process_spawn, SOLIN_SYS_SPAWN
 syscall process_wait, SOLIN_SYS_WAIT
 syscall process_kill, SOLIN_SYS_KILL

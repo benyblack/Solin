@@ -1,5 +1,6 @@
 """Serve noVNC and carry the guest's dedicated PCM console to browser viewers."""
 import asyncio
+import os
 from pathlib import Path
 import struct
 import sys
@@ -23,9 +24,10 @@ def check_origin(request):
 
 async def viewer(request):
     page = (NOVNC / "vnc.html").read_text()
-    script = '<script src="/solin-audio.js" defer></script>'
-    return web.Response(text=page.replace("</head>", f"{script}\n</head>", 1),
-                        content_type="text/html")
+    if "audio" in request.app.router:
+        script = '<script src="/solin-audio.js" defer></script>'
+        page = page.replace("</head>", f"{script}\n</head>", 1)
+    return web.Response(text=page, content_type="text/html")
 
 
 async def audio_script(request):
@@ -35,7 +37,8 @@ async def audio_script(request):
 async def vnc(request):
     check_origin(request)
     try:
-        reader, writer = await asyncio.open_connection("127.0.0.1", 5900)
+        reader, writer = await asyncio.open_connection(
+            os.getenv("SOLIN_VNC_HOST", "127.0.0.1"), int(os.getenv("SOLIN_VNC_BACKEND_PORT", "5900")))
     except OSError as error:
         raise web.HTTPServiceUnavailable() from error
     ws = web.WebSocketResponse(protocols=("binary",), compress=False)
@@ -161,18 +164,19 @@ class Audio:
         await asyncio.gather(task, return_exceptions=True)
 
 
-def main(path):
-    audio = Audio(path)
+def main(path=None):
     app = web.Application()
-    app.cleanup_ctx.append(audio.services)
     app.router.add_get("/", viewer)
     app.router.add_get("/vnc.html", viewer)
-    app.router.add_get("/solin-audio.js", audio_script)
     app.router.add_get("/websockify", vnc)
-    app.router.add_get("/audio", audio.websocket)
+    if path:
+        audio = Audio(path)
+        app.cleanup_ctx.append(audio.services)
+        app.router.add_get("/solin-audio.js", audio_script)
+        app.router.add_get("/audio", audio.websocket, name="audio")
     app.router.add_static("/", NOVNC)
     web.run_app(app, host="0.0.0.0", port=6080, print=None, access_log=None)
 
 
 if __name__ == "__main__":
-    main(sys.argv[1])
+    main(sys.argv[1] if len(sys.argv) > 1 else None)

@@ -11,6 +11,7 @@ import re
 import shutil
 import statistics
 import subprocess
+from tempfile import TemporaryDirectory
 import time
 
 from playwright.async_api import async_playwright
@@ -369,7 +370,7 @@ async def run(args):
     mac_chrome = Path("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome")
     if not executable and mac_chrome.exists():
         executable = mac_chrome
-    os.environ.update(SOLIN_RESOLUTION="640x480", SOLIN_GPU=args.gpu,
+    os.environ.update(SOLIN_RESOLUTION="640x480", SOLIN_ACCEL=args.accel, SOLIN_GPU=args.gpu,
                       SOLIN_GPU_WINDOWS="", SOLIN_GPU_LOG="")
     flags = ["--mute-audio"]
     if args.window_position:
@@ -378,7 +379,11 @@ async def run(args):
         browser = await playwright.chromium.launch(executable_path=executable, headless=not args.headed,
                                                     args=flags)
         try:
-            with volume() as disk:
+            storage = TemporaryDirectory(prefix="solin-fps-") if args.accel == "hvf" else volume()
+            with storage as disk:
+                if args.accel == "hvf" and (args.build == "guest-built" or args.multitasking):
+                    with gui(disk):
+                        pass  # Prepare the host-backed disk for the offline build or install.
                 if args.build == "guest-built":
                     build_guest(disk)
                 if args.multitasking:
@@ -394,6 +399,7 @@ def main():
     parser.add_argument("--headed", action="store_true", help="Use a foreground Chromium window")
     parser.add_argument("--window-position", help="Place the headed window on a particular display (X,Y)")
     parser.add_argument("--gpu", choices=("off", "metal"), default="off")
+    parser.add_argument("--accel", choices=("tcg", "hvf"), default="tcg")
     parser.add_argument("--build", choices=("factory", "guest-built"), default="factory")
     parser.add_argument("--multitasking", action="store_true",
                         help="Play with an unsaved Editor draft, live htop, and Movie Player open")
@@ -401,6 +407,8 @@ def main():
     parser.add_argument("--screenshots", type=Path)
     parser.add_argument("--samples", type=Path, help="Write raw browser samples as JSON")
     args = parser.parse_args()
+    if args.accel == "hvf" and args.gpu == "metal":
+        parser.error("--accel hvf currently uses the software-rendered guest display")
     if args.window_position and (not args.headed or not re.fullmatch(r"-?\d+,-?\d+", args.window_position)):
         parser.error("--window-position requires --headed and a comma-separated X,Y pair")
     if args.screenshots:

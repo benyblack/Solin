@@ -51,7 +51,7 @@ def upgrade(old_image, occupied_slots=False):
         original = image_digest(volume, "solin.img")
         shell_tools.IMAGE = IMAGE
         with boot(volume) as sh:
-            if old_release < 35:
+            if old_release < 44:
                 assert "Booting trial kernel." in sh.startup, sh.startup
             if old_release in (26, 27, 28, 29, 30, 31):
                 assets = (("desktop.elf", "/bin/desktop"), ("terminal.elf", "/bin/terminal"),
@@ -63,7 +63,7 @@ def upgrade(old_image, occupied_slots=False):
                         IMAGE, "/usr/share/solin/" + source,
                     ], text=True).split()[0]
                     assert sh("pkg digest " + installed).strip() == expected, installed
-            if old_release in (32, 33, 34):
+            if old_release in (32, 33, 34, 35, 36, 37, 40):
                 expected = subprocess.check_output(["docker", "run", "--rm", "--entrypoint", "sha256sum",
                                                     IMAGE, "/usr/share/solin/kernel/user.c"], text=True).split()[0]
                 assert sh("pkg digest /kernel/user.c").strip() == expected
@@ -74,6 +74,32 @@ def upgrade(old_image, occupied_slots=False):
                     expected = subprocess.check_output(
                         ["docker", "run", "--rm", "--entrypoint", "sha256sum", IMAGE,
                          "/usr/share/solin/" + source], text=True).split()[0]
+                    assert sh("pkg digest " + installed).strip() == expected, installed
+            if old_release in (35, 36, 37):
+                programs = ("desktop", "xserver")
+                if old_release == 35:
+                    programs += ("build-kernel",)
+                for program in programs:
+                    expected = subprocess.check_output(
+                        ["docker", "run", "--rm", "--entrypoint", "sha256sum", IMAGE,
+                         "/usr/share/solin/" + program + ".elf"], text=True).split()[0]
+                    assert sh("pkg digest /bin/" + program).strip() == expected, program
+            if old_release in (38, 39, 41):
+                assets = (("xserver.elf", "/bin/xserver"), ("user/xserver.c", "/user/xserver.c"))
+                sources = ("kernel/window.c", "include/window_abi.h") if old_release in (38, 41) else (
+                    "kernel/store.c", "kernel/user.c")
+                for source, installed in assets + tuple((path, "/" + path) for path in sources):
+                    expected = subprocess.check_output(
+                        ["docker", "run", "--rm", "--entrypoint", "sha256sum", IMAGE,
+                         "/usr/share/solin/" + source], text=True).split()[0]
+                    assert sh("pkg digest " + installed).strip() == expected, installed
+            if old_release in (42, 43):
+                for source, installed in (("desktop.elf", "/bin/desktop"),
+                                          ("xserver.elf", "/bin/xserver"),
+                                          ("include/api.h", "/include/api.h")):
+                    expected = subprocess.check_output(
+                        ["docker", "run", "--rm", "--entrypoint", "sha256sum",
+                         IMAGE, "/usr/share/solin/" + source], text=True).split()[0]
                     assert sh("pkg digest " + installed).strip() == expected, installed
             assert sh("cat /upgrade-note") == "original\n"
             assert sh("cat /kernel/banner.h").strip() == '#define SOLIN_BANNER "Saved banner"'
@@ -107,12 +133,17 @@ def upgrade(old_image, occupied_slots=False):
             assert sh("cat /upgrade-note") == "original\n" and "consistent" in sh("fsck")
         if old_release < 16:
             assert image_digest(volume, "solin-before-v16.img") == original
-        if occupied_slots and old_release < 35:
+        if occupied_slots and old_release < 44:
             backup = {25: "solin-before-v26.img", 26: "solin-before-v28.img",
                       27: "solin-before-v28.img", 28: "solin-before-v29.img",
                       29: "solin-before-v30.img", 30: "solin-before-v32.img",
                       31: "solin-before-v32.img", 32: "solin-before-v33.img",
-                      33: "solin-before-v34.img", 34: "solin-before-v35.img"}.get(old_release, "solin-before-v25.img")
+                      33: "solin-before-v34.img", 34: "solin-before-v35.img",
+                      35: "solin-before-v36.img", 36: "solin-before-v37.img",
+                      37: "solin-before-v38.img", 38: "solin-before-v39.img",
+                      39: "solin-before-v40.img", 40: "solin-before-v41.img",
+                      41: "solin-before-v42.img", 42: "solin-before-v44.img",
+                      43: "solin-before-v44.img"}.get(old_release, "solin-before-v25.img")
             assert image_digest(volume, backup) == original
     finally:
         shell_tools.IMAGE = IMAGE
