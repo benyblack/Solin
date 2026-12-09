@@ -14,6 +14,7 @@ enum {
     MSS_OPTION_BYTES = 4,
     MSS_DEFAULT = 536,
     MSS_MAX = IPV4_PAYLOAD_MAX - TCP_HEADER,
+    INITIAL_FLIGHT_SEGMENTS = 4,
     RETRY_INITIAL_MS = 300,
     RETRY_MAX_MS = 2000,
     ACK_RETRY_MS = 100,
@@ -48,14 +49,13 @@ struct tcp_socket {
     uint64_t accept_order;
     bool loopback;
 
-    uint32_t send_unacked, send_highest, receive_next;
+    uint32_t send_unacked, send_next, send_highest, receive_next;
     uint32_t window_sequence, window_ack;
     unsigned peer_window, mss;
     bool receive_fin, send_fin_acked, passive_close;
 
     unsigned receive_head, receive_count;
-    uint8_t send_buffer[MSS_MAX];
-    unsigned send_count, send_flags, retry_ms;
+    unsigned send_head, send_count, send_flags, flight_limit, retry_ms;
     uint64_t send_deadline, retry_at, close_deadline;
     uint64_t probe_deadline, probe_at;
     bool write_blocked, waiting_for_window, ack_pending;
@@ -78,15 +78,19 @@ struct tcp_time_wait {
 static struct tcp_socket sockets[TCP_SOCKET_COUNT];
 static uint8_t *receive_buffers;
 static unsigned receive_capacity;
+static uint8_t *send_buffers;
+static unsigned send_capacity;
 static struct tcp_time_wait closed_connections[TIME_WAIT_COUNT];
 static unsigned next_port = EPHEMERAL_FIRST;
 static uint32_t next_sequence;
 static uint64_t next_accept_order;
 
-void tcp_init_buffers(void *storage, unsigned capacity)
+void tcp_init_buffers(void *receive, unsigned receive_bytes, void *send, unsigned send_bytes)
 {
-    receive_buffers = storage;
-    receive_capacity = capacity;
+    receive_buffers = receive;
+    receive_capacity = receive_bytes;
+    send_buffers = send;
+    send_capacity = send_bytes;
 }
 
 static unsigned read16(const uint8_t *data)
@@ -119,6 +123,11 @@ static unsigned smaller(unsigned a, unsigned b)
 static uint8_t *receive_storage(struct tcp_socket *socket)
 {
     return receive_buffers + (socket - sockets) * receive_capacity;
+}
+
+static uint8_t *send_storage(struct tcp_socket *socket)
+{
+    return send_buffers + (socket - sockets) * send_capacity;
 }
 
 static void append_received(struct tcp_socket *socket, const void *data, unsigned count)
@@ -214,28 +223,59 @@ static void fail(struct tcp_socket *socket, int error)
     }
 }
 
-static void transmit(struct tcp_socket *socket, uint64_t now)
+static bool transmit_segment(struct tcp_socket *socket, uint32_t sequence, unsigned flags,
+                             const uint8_t *data, unsigned size)
 {
-    unsigned flags = socket->send_flags;
-    unsigned size = smaller(socket->send_count, socket->peer_window);
-    if (size)
-        flags |= PSH;
-    int result = send_segment(socket, socket->send_unacked, flags, socket->send_buffer, size);
+    int result = send_segment(socket, sequence, flags, data, size);
     if (result == SOLIN_NET_INVALID || result == SOLIN_NET_UNREACHABLE ||
         result == SOLIN_NET_DOWN || result == SOLIN_NET_NO_DEVICE ||
         result == SOLIN_NET_ADDRESS_NOT_AVAILABLE) {
         fail(socket, result);
-        return;
     }
-    if (result >= 0) {
-        uint32_t end = socket->send_unacked + size + !!(flags & (SYN | FIN));
-        if (before(socket->send_highest, end))
-            socket->send_highest = end;
-        if (flags & ACK)
-            socket->ack_pending = false;
-    }
+    if (result < 0)
+        return false;
+    uint32_t end = sequence + size + !!(flags & (SYN | FIN));
+    if (before(socket->send_highest, end))
+        socket->send_highest = end;
+    if (flags & ACK)
+        socket->ack_pending = false;
+    return true;
+}
+
+static void transmit(struct tcp_socket *socket, uint64_t now)
+{
+    transmit_segment(socket, socket->send_unacked, socket->send_flags, NULL, 0);
     socket->retry_at = after_ms(now, socket->retry_ms);
     socket->retry_ms = smaller(socket->retry_ms * 2, RETRY_MAX_MS);
+}
+
+static void transmit_data(struct tcp_socket *socket, uint64_t now)
+{
+    if (socket->send_next != socket->send_unacked && now >= socket->retry_at) {
+        /* Restart at the oldest unacknowledged byte on loss. Keep SND.MAX
+           so a cumulative ACK for the original flight remains acceptable. */
+        socket->send_next = socket->send_unacked;
+        socket->flight_limit = socket->mss;
+        socket->retry_ms = smaller(socket->retry_ms * 2, RETRY_MAX_MS);
+    }
+    unsigned sent = socket->send_next - socket->send_unacked;
+    if (!sent && now < socket->retry_at)
+        return;
+    unsigned limit = smaller(socket->send_count, smaller(socket->peer_window, socket->flight_limit));
+    uint8_t *buffer = send_storage(socket);
+    while (sent < limit) {
+        unsigned head = (socket->send_head + sent) & (send_capacity - 1);
+        unsigned size = smaller(socket->mss, smaller(limit - sent, send_capacity - head));
+        if (!transmit_segment(socket, socket->send_next, ACK | PSH, buffer + head, size)) {
+            if (!sent)
+                socket->retry_at = after_ms(now, ACK_RETRY_MS);
+            return;
+        }
+        if (!sent)
+            socket->retry_at = after_ms(now, socket->retry_ms);
+        socket->send_next += size;
+        sent += size;
+    }
 }
 
 static void reset_retry(struct tcp_socket *socket, uint64_t now)
@@ -298,6 +338,8 @@ static void poll_socket(struct tcp_socket *socket, uint64_t now)
     } else if (transmit_waiting(socket)) {
         if (now >= socket->send_deadline)
             fail(socket, SOLIN_NET_TIMED_OUT);
+        else if (socket->send_count)
+            transmit_data(socket, now);
         else if (now >= socket->retry_at)
             transmit(socket, now);
     }
@@ -661,7 +703,7 @@ long tcp_write(struct tcp_socket *socket, const void *buffer, size_t count)
         return bytes;
     }
     uint64_t now = timer_ticks();
-    if (transmit_waiting(socket) || !socket->peer_window) {
+    if (socket->send_count == send_capacity || !socket->peer_window) {
         socket->write_blocked = true;
         if (!socket->peer_window)
             wait_for_window(socket, now);
@@ -669,14 +711,19 @@ long tcp_write(struct tcp_socket *socket, const void *buffer, size_t count)
     }
 
     socket->write_blocked = false;
-    if (count > socket->mss)
-        count = socket->mss;
-    count = smaller(count, socket->peer_window);
-    memcpy(socket->send_buffer, buffer, count);
-    socket->send_count = count;
-    queue_segment(socket, ACK, now);
-    transmit(socket, now);
-    return socket->state == TCP_FAILED ? socket->error : (long)count;
+    unsigned available = send_capacity - socket->send_count;
+    unsigned bytes = count < available ? count : available;
+    uint8_t *storage = send_storage(socket);
+    unsigned tail = (socket->send_head + socket->send_count) & (send_capacity - 1);
+    unsigned first = smaller(bytes, send_capacity - tail);
+    memcpy(storage + tail, buffer, first);
+    if (bytes > first)
+        memcpy(storage, (const uint8_t *)buffer + first, bytes - first);
+    if (!socket->send_count)
+        reset_retry(socket, now);
+    socket->send_count += bytes;
+    transmit_data(socket, now);
+    return socket->state == TCP_FAILED ? socket->error : (long)bytes;
 }
 
 bool tcp_ready(const struct tcp_socket *socket, bool writing)
@@ -687,7 +734,7 @@ bool tcp_ready(const struct tcp_socket *socket, bool writing)
         if (socket->loopback)
             return !socket->loopback_peer ||
                    receive_space(socket->loopback_peer);
-        return !transmit_waiting(socket) && socket->peer_window;
+        return socket->send_count < send_capacity && socket->peer_window;
     }
     return socket->receive_count || socket->receive_fin;
 }
@@ -791,7 +838,8 @@ static void receive_syn(struct tcp_socket *listener, const struct tcp_segment *s
 static void finish_handshake(struct tcp_socket *socket, const struct tcp_segment *segment)
 {
     socket->state = TCP_CONNECTED;
-    socket->send_unacked = segment->ack;
+    socket->send_next = socket->send_unacked = segment->ack;
+    socket->flight_limit = smaller(INITIAL_FLIGHT_SEGMENTS * socket->mss, send_capacity);
     socket->send_flags = 0;
     socket->peer_window = segment->window;
     socket->window_sequence = segment->sequence;
@@ -862,10 +910,16 @@ static void acknowledge(struct tcp_socket *socket, const struct tcp_segment *seg
             socket->send_flags = 0;
         } else {
             socket->send_count -= acked;
-            memmove(socket->send_buffer, socket->send_buffer + acked, socket->send_count);
+            socket->send_head = (socket->send_head + acked) & (send_capacity - 1);
+            socket->flight_limit = smaller(socket->flight_limit + acked, send_capacity);
+            if (before(socket->send_next, segment->ack))
+                socket->send_next = segment->ack;
         }
-        if (transmit_waiting(socket))
+        if (transmit_waiting(socket)) {
             reset_retry(socket, now);
+            if (socket->send_next != socket->send_unacked)
+                socket->retry_at = after_ms(now, socket->retry_ms);
+        }
     }
     if (before(socket->window_sequence, segment->sequence) ||
         (socket->window_sequence == segment->sequence && !before(segment->ack, socket->window_ack))) {
@@ -876,6 +930,7 @@ static void acknowledge(struct tcp_socket *socket, const struct tcp_segment *seg
         if (socket->waiting_for_window) {
             if (reopened) {
                 socket->waiting_for_window = false;
+                socket->send_next = socket->send_unacked;
                 reset_retry(socket, now);
             } else {
                 socket->probe_deadline = after_ms(now, TIMEOUT_MS);

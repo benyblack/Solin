@@ -46,15 +46,15 @@ edit_disk() (
         *:0) solin-seed "$pending" existing-userland || exit 1 ;;
         *:1) solin-seed "$pending" existing-shell || exit 1 ;;
         *:2) solin-seed "$pending" existing-native || exit 1 ;;
-        *:[3-9]|*:[1-4][0-9]|*:50|*:51|*:52|*:53)
+        *:[3-9]|*:[1-4][0-9]|*:50|*:51|*:52|*:53|*:54)
             solin-seed "$pending" "stock-v$release" || exit 1 ;;
-        *:54) ;;
+        *:55) ;;
         *) echo "Unsupported system release $release." >&2; exit 1 ;;
     esac
     if [ "$(stat -c %s "$pending")" = 134217728 ]; then
         disktool boot-seed "$pending" /solin.elf || exit 1
     fi
-    if [ "$release" -ge 3 ] && [ "$release" -lt 54 ] && [ "$bytes" != 134217728 ]; then
+    if [ "$release" -ge 3 ] && [ "$release" -lt 55 ] && [ "$bytes" != 134217728 ]; then
         # A previous upgrade may already have moved the confirmed kernel to B.
         # Only rotate factory slots, preserving custom kernels and managed releases.
         slot=$(disktool factory-upgrade-slot "$pending") || exit 1
@@ -96,6 +96,7 @@ edit_disk() (
                         51) backup=/data/solin-before-v52.img ;;
                         52) backup=/data/solin-before-v53.img ;;
                         53) backup=/data/solin-before-v54.img ;;
+                        54) backup=/data/solin-before-v55.img ;;
                     esac
                     if [ ! -e "$backup" ]; then
                         ln "$disk" "$backup" || exit 1
@@ -371,7 +372,7 @@ case $(stat -c %s "$disk") in
     8192|532480|67141632) edit_disk upgrade ;;
     *)
         release=$(disktool release "$disk")
-        if [ "$release" != 54 ]; then edit_disk upgrade; fi
+        if [ "$release" != 55 ]; then edit_disk upgrade; fi
         ;;
 esac
 if [ "${1:-}" = gui-hvf-viewer ] || [ "${1:-}" = gui-hvf-prepare ]; then

@@ -1413,6 +1413,12 @@ reads consecutive ranges ahead with a bounded 128 KiB buffer. The launcher
 backs up recognized release 53 factory disks at `/data/solin-before-v54.img`
 before trying the new kernel.
 
+Release 55 lets TCP keep several data segments in flight. The sender retains
+unacknowledged bytes for retransmission and reduces its flight limit after a
+timeout. This cuts the time mpv spends sending compressed video to the host
+decoder. The launcher backs up recognized release 54 factory disks at
+`/data/solin-before-v55.img` before trying the new kernel.
+
 ## How it boots
 
 QEMU loads a small bootstrap ELF, `/boot.elf`. The loader mounts the Solin filesystem, reads the selected kernel file from `/boot`, verifies its checksum and ELF load ranges, and transfers control to its entry point. Installation writes the inactive slot before publishing a pending trial. The trial becomes the confirmed kernel when init’s foreground shell reaches its first terminal read. If a candidate hangs first, QEMU’s watchdog resets the VM after about ten seconds. An interrupted or failed trial returns to the previous confirmed kernel on the next boot. User files stay on the same filesystem.

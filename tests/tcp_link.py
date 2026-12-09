@@ -29,6 +29,7 @@ class Link:
         self.lost_fin = False
         self.lost = None
         self.lost_ack = False
+        self.multiple_in_flight = False
         self.copies = 0
         self.zero_window = False
         self.zero_ack = None
@@ -69,6 +70,9 @@ class Link:
             if (seq, data) == self.lost:
                 self.copies += 1
                 print("retransmission", self.copies, flush=True)
+            elif not self.copies and not self.multiple_in_flight:
+                self.multiple_in_flight = True
+                print("multiple data segments in flight", flush=True)
         if not from_a and src == BULK_PORT and flags & 16:
             if (self.lost and not self.lost_ack and not data and
                     ack == (self.lost[0] + len(self.lost[1])) & 0xffffffff):

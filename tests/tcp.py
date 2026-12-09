@@ -158,7 +158,7 @@ def reliability(a, b, log):
     assert a("echo live | wc -l") == "1\n" and b("touch /resume") == ""
     wait_text(lambda: b("cat /rx.log"), "131072 bytes verified", timeout=60)
     wait_text(lambda: a("cat /tx.log"), "131072 bytes verified")
-    for marker in ("dropped first data", "dropped first data ACK", "retransmission 2",
+    for marker in ("dropped first data", "multiple data segments in flight", "dropped first data ACK", "retransmission 2",
                    "dropped SYN-ACK", "dropped FIN", "dropped window update",
                    "received window probe", "receive window reopened"):
         assert marker in log.read_text(), (marker, log.read_text())

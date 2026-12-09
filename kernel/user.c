@@ -131,10 +131,13 @@ struct address_space {
 enum {
     TCP_BUFFER_ROOM = (TABLES_SIZE - SOLIN_PROCESS_MAX * sizeof(struct address_space) -
                        PROGRAM_MAX - SECONDARY_STACK_BYTES) / TCP_SOCKET_COUNT,
-    TCP_BUFFER_BYTES = TCP_BUFFER_ROOM >= TCP_RECEIVE_MAX ? TCP_RECEIVE_MAX :
-                       TCP_BUFFER_ROOM >= 32 * 1024 ? 32 * 1024 : 16 * 1024,
+    TCP_SEND_BYTES = TCP_BUFFER_ROOM >= TCP_RECEIVE_MAX + TCP_SEND_MAX ? TCP_SEND_MAX : 8 * 1024,
+    TCP_RECEIVE_ROOM = TCP_BUFFER_ROOM - TCP_SEND_BYTES,
+    TCP_RECEIVE_BYTES = TCP_RECEIVE_ROOM >= TCP_RECEIVE_MAX ? TCP_RECEIVE_MAX :
+                        TCP_RECEIVE_ROOM >= 32 * 1024 ? 32 * 1024 : 16 * 1024,
 };
-#define TCP_RECEIVE_BASE (SECONDARY_STACK_TOP - SECONDARY_STACK_BYTES - TCP_SOCKET_COUNT * TCP_BUFFER_BYTES)
+#define TCP_RECEIVE_BASE (SECONDARY_STACK_TOP - SECONDARY_STACK_BYTES - TCP_SOCKET_COUNT * TCP_RECEIVE_BYTES)
+#define TCP_SEND_BASE (TCP_RECEIVE_BASE - TCP_SOCKET_COUNT * TCP_SEND_BYTES)
 
 /* This layout is also used by the exception vectors in user_entry.S. */
 struct user_context {
@@ -239,7 +242,7 @@ static _Alignas(SOLIN_PAGE_SIZE) struct {
 static struct address_space *const process_tables = (void *)TABLES_BASE;
 /* File and kernel-install scratch occupy the end of the page-table region. */
 static uint8_t *const image = (void *)(POOL_BASE - PROGRAM_MAX);
-_Static_assert(TABLES_BASE + SOLIN_PROCESS_MAX * sizeof(struct address_space) <= TCP_RECEIVE_BASE,
+_Static_assert(TABLES_BASE + SOLIN_PROCESS_MAX * sizeof(struct address_space) <= TCP_SEND_BASE,
                "page tables, TCP buffers, CPU stack and file scratch must fit");
 static struct process processes[SOLIN_PROCESS_MAX];
 struct cpu_state {
@@ -346,7 +349,7 @@ void user_init(void)
         processes[i].tables = &process_tables[i];
 
     user_enable_translation();
-    tcp_init_buffers((void *)TCP_RECEIVE_BASE, TCP_BUFFER_BYTES);
+    tcp_init_buffers((void *)TCP_RECEIVE_BASE, TCP_RECEIVE_BYTES, (void *)TCP_SEND_BASE, TCP_SEND_BYTES);
 }
 
 void *user_display_backing(size_t bytes)
